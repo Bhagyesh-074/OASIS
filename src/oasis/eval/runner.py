@@ -38,6 +38,7 @@ from oasis.api.routes_runs import broadcast_run_event
 from oasis.db.models import (
     AgentInstanceRecord,
     AgentOutputRecord,
+    BudgetEventRecord,
     Database,
     DecisionLogRecord,
     RunRecord,
@@ -309,6 +310,9 @@ class BenchmarkRunner:
         framework: str = "langgraph",
         job_id: str | None = None,
         run_id: str | None = None,
+        *,
+        retry_of_run_id: str | None = None,
+        replay_session_id: str | None = None,
     ) -> RunRecord:
         """Execute a single benchmark run under the specified arm and budget."""
         if arm not in _EXECUTABLE_ARMS and arm not in _UNAVAILABLE_ARMS:
@@ -329,7 +333,8 @@ class BenchmarkRunner:
                 raise ValueError(f"Run {run_id!r} cannot start from status {existing.status!r}")
             try:
                 worker = asyncio.create_task(self._execute_run(
-                    task, arm, seed, run_budget, framework, job_id, run_id, control, existing
+                    task, arm, seed, run_budget, framework, job_id, run_id, control, existing,
+                    retry_of_run_id, replay_session_id,
                 ))
                 try:
                     return await asyncio.shield(worker)
@@ -358,6 +363,8 @@ class BenchmarkRunner:
         run_id: str,
         control: RunControl,
         existing: RunRecord | None,
+        retry_of_run_id: str | None,
+        replay_session_id: str | None,
     ) -> RunRecord:
         budget_state = BudgetState(run_budget)
 
@@ -378,6 +385,8 @@ class BenchmarkRunner:
             framework=framework,
             mode=self.mode,
             budget_json=budget_dict,
+            retry_of_run_id=retry_of_run_id,
+            replay_session_id=replay_session_id,
             status="running",
             started_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         )
@@ -435,6 +444,7 @@ class BenchmarkRunner:
                     agent_id=ag_id,
                     run_id=run_id,
                     role=r["role"],
+                    role_slot=r["role"],
                     template_id=r.get("template_id", "fast_cheap"),
                     model=r.get("model", "gpt-4o-mini-2024-07-18"),
                     temperature=r.get("temperature", 0.2),
@@ -503,6 +513,8 @@ class BenchmarkRunner:
             )
             return {
                 "agent_id": current_ag_id,
+                "role_slot": role_name,
+                "call_id": response["_accounting"]["call_id"],
                 "content": response.get("content", ""),
                 "accounting": response["_accounting"],
                 "prompt_sha": response["_prompt_sha"],
@@ -514,7 +526,15 @@ class BenchmarkRunner:
             })
             events = adapter.run(runnable, task_prompt)
             while not control.cancelled.is_set():
-                event = await asyncio.to_thread(next, events, None)
+                controller = gw.admission_controller
+                before = len(controller.events)
+                try:
+                    event = await asyncio.to_thread(next, events, None)
+                finally:
+                    for admission in controller.events[before:]:
+                        budget_event = BudgetEventRecord.model_validate(admission)
+                        self.db.insert_budget_event(budget_event)
+                        broadcast_run_event(run_id, "budget_event", budget_event.model_dump(mode="json"))
                 if event is None:
                     break
                 role_name = event["agent"]
@@ -538,6 +558,7 @@ class BenchmarkRunner:
                     content=content,
                     content_sha=content_sha,
                     prompt_sha=prompt_sha,
+                    call_id=event["call_id"],
                     tokens_in=accounting["tokens_in"],
                     tokens_out=accounting["tokens_out"],
                     cost_usd=accounting["cost_usd"],
@@ -660,6 +681,8 @@ class BenchmarkRunner:
         semaphore = asyncio.Semaphore(limit)
         all_results: list[RunRecord] = []
 
+        replay_session_id = str(ulid.ULID()) if self.mode == "replay" else None
+
         # Build grid
         grid: list[tuple[TaskRecord, str, int]] = []
         for task in tasks:
@@ -678,6 +701,7 @@ class BenchmarkRunner:
                         budget=budget,
                         job_id=job_id,
                         run_id=run_id,
+                        replay_session_id=replay_session_id,
                     )
                 except Exception as exc:  # noqa: BLE001 — each matrix cell must return a terminal record.
                     logger.error("Matrix run %s failed before finalization (%s)", run_id, type(exc).__name__)
@@ -691,6 +715,7 @@ class BenchmarkRunner:
                             seed=seed_num,
                             framework="langgraph",
                             mode=self.mode,
+                            replay_session_id=replay_session_id,
                             budget_json=(budget or load_budget_profile("moderate")).model_dump(),
                             status="failed",
                             status_detail=f"execution_error: {type(exc).__name__}",

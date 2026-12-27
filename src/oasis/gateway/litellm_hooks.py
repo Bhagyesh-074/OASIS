@@ -30,6 +30,7 @@ changing any call site.
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Callable
 from typing import Any
 
@@ -278,6 +279,7 @@ def post_call_hook(
 
     accounting = {
         "prompt_sha": prompt_sha,
+        "call_id": req.get("call_id"),
         "model": model,
         "tokens_in": tokens_in,
         "tokens_out": tokens_out,
@@ -300,6 +302,7 @@ def post_call_hook(
             tokens_out=tokens_out,
             cost_usd=cost_usd,
             latency_ms=latency_ms,
+            call_id=req.get("call_id"),
             run_id=req.get("run_id", ""),
             agent_id=req.get("agent_id", ""),
             purpose=purpose,
@@ -665,6 +668,7 @@ class Gateway:
 
         call_data: dict[str, Any] = {
             "model": model,
+            "call_id": str(uuid.uuid4()),
             "messages": list(messages),
             "temperature": temperature,
             "tool_schema": tool_schema,

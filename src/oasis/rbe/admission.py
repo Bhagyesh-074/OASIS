@@ -523,6 +523,7 @@ class AdmissionController:
 
         event: dict[str, Any] = {
             "event_id": str(uuid.uuid4()),
+            "call_id": call_data.get("call_id"),
             "run_id": str(run_id),
             "step": int(step),
             "dimension": dim,
@@ -542,6 +543,7 @@ class AdmissionController:
             decision=f"admit_{verdict.value}",
             inputs={
                 "model": model_before,
+                "call_id": event["call_id"],
                 "dimension": dim,
                 "projected": float(projected.get(dim, 0.0)),
                 "remaining": remaining_val,
@@ -557,6 +559,8 @@ class AdmissionController:
         self,
         estimated_tokens: int,
         estimated_cost_usd: float,
+        *,
+        event_id: str | None = None,
     ) -> bool:
         """Reserve budget for a replacement handoff (ADR-007).
 
@@ -596,6 +600,7 @@ class AdmissionController:
                 component="RBE",
                 decision="handoff_budget_granted",
                 inputs={
+                    "event_id": event_id,
                     "estimated_tokens": estimated_tokens,
                     "estimated_cost_usd": estimated_cost_usd,
                 },
@@ -610,6 +615,7 @@ class AdmissionController:
             component="RBE",
             decision="replacement_denied_budget",
             inputs={
+                "event_id": event_id,
                 "estimated_tokens": estimated_tokens,
                 "estimated_cost_usd": estimated_cost_usd,
                 "remaining_tokens": rem_tokens,

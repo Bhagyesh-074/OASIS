@@ -562,6 +562,11 @@ async def test_replay_run_reads_cache_without_overwriting_it(tmp_path: Path) -> 
     stored = db.get_agent_outputs(result.run_id)
     assert len(stored) == 1
     assert stored[0].content == response["content"]
+    audit = json.loads((cache_dir / "replay" / "replay-job.jsonl").read_text("utf8"))
+    assert stored[0].call_id == audit["call_id"]
+    assert stored[0].call_id is not None
+    assert db.get_budget_events(result.run_id)[0].call_id == stored[0].call_id
+    assert result.replay_session_id == result.run_id
 
 
 @pytest.mark.asyncio

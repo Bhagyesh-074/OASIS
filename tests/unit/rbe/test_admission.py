@@ -139,6 +139,7 @@ class TestBudgetEventSchemaCompliance:
         # Check required columns from DATABASE.md
         required_cols = {
             "event_id",
+            "call_id",
             "run_id",
             "step",
             "dimension",

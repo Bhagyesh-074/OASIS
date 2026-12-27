@@ -7,23 +7,17 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Literal, Protocol, runtime_checkable
 
-Outcome = Literal["executed", "denied_budget", "denied_cap", "unsupported_adapter"]
+Outcome = Literal["executed", "pending", "denied_budget", "denied_cap", "unsupported_adapter"]
 SwapMode = Literal["immediate", "boundary"]
 
 VALID_OUTCOMES: frozenset[str] = frozenset(
-    {"executed", "denied_budget", "denied_cap", "unsupported_adapter"}
+    {"executed", "pending", "denied_budget", "denied_cap", "unsupported_adapter"}
 )
 VALID_SWAP_MODES: frozenset[str] = frozenset({"immediate", "boundary"})
 
 # NOTE (ADR-007): Interference denials MUST be counted from
 # ReplacementEvent.outcome ('denied_budget', 'denied_cap', 'unsupported_adapter'),
 # NEVER by counting DecisionLog decision names across RBE and RE.
-#
-# NOTE (DATABASE.md schema gap): `swap_mode` ('immediate' | 'boundary' | None) and
-# `template_id` (present on agent_instance in DATABASE.md) are tracked on
-# ReplacementEvent; the schema owner must add `swap_mode` (and decide on
-# `template_id` normalization vs denormalization) to the `replacement_event` table
-# before DB persistence is wired.
 
 
 def _check_finite_float(name: str, value: float) -> float:
@@ -58,7 +52,7 @@ class ReplacementEvent:
     in_agent_id:
         Identifier of the replacement agent, or ``None`` on denial/unsupported.
     outcome:
-        One of ``executed``, ``denied_budget``, ``denied_cap``, ``unsupported_adapter``.
+        One of ``pending``, ``executed``, ``denied_budget``, ``denied_cap``, ``unsupported_adapter``.
     trigger_dimension:
         Breached score dimension that triggered the flag (FR-16).
     trigger_value:
@@ -82,8 +76,8 @@ class ReplacementEvent:
         Selected substitute template ID from ``config/templates.yaml`` when
         selection occurred (FR-16), or ``None`` when denied by cap beforehand.
     swap_mode:
-        ``"immediate"`` or ``"boundary"`` on ``outcome == "executed"``; ``None`` on
-        non-executed outcomes. *(Pending schema addition in ``docs/DATABASE.md``.)*
+        ``"immediate"`` or ``"boundary"`` for an applied swap. Pending swaps use
+        boundary mode. Denials use None.
     created_at:
         ISO-8601 UTC timestamp of event creation.
     """
@@ -105,6 +99,7 @@ class ReplacementEvent:
     quality_after: float | None = None
     template_id: str | None = None
     swap_mode: SwapMode | None = None
+    output_id: str | None = None
     created_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
 
     def __post_init__(self) -> None:
@@ -134,18 +129,20 @@ class ReplacementEvent:
         if not isinstance(self.created_at, str) or not self.created_at.strip():
             raise ValueError("created_at must not be blank")
 
-        if self.outcome == "executed":
+        if self.outcome in ("executed", "pending"):
+            if self.outcome == "pending" and self.swap_mode != "boundary":
+                raise ValueError("Pending swaps require boundary mode")
             if not isinstance(self.in_agent_id, str) or not self.in_agent_id.strip():
-                raise ValueError("executed outcome requires non-blank in_agent_id")
+                raise ValueError("pending or executed outcome requires non-blank in_agent_id")
             if self.swap_mode not in VALID_SWAP_MODES:
                 raise ValueError(
-                    f"executed outcome requires swap_mode in {sorted(VALID_SWAP_MODES)}; "
+                    f"pending or executed outcome requires swap_mode in {sorted(VALID_SWAP_MODES)}; "
                     f"got {self.swap_mode!r}"
                 )
         else:
             if self.swap_mode is not None:
                 raise ValueError(
-                    f"non-executed outcome {self.outcome!r} must have swap_mode=None; "
+                    f"denied outcome {self.outcome!r} must have swap_mode=None; "
                     f"got {self.swap_mode!r}"
                 )
 
@@ -189,13 +186,13 @@ class ReplacementEventSink(Protocol):
         """Persist a new replacement event."""
         ...  # pragma: no cover
 
+    def confirm(self, event_id: str) -> None:
+        """Mark a pending boundary swap as executed."""
+        ...
+
     def set_quality_after(self, event_id: str, value: float) -> None:
         """Populate ``quality_after`` for a previously written event (H4)."""
         ...  # pragma: no cover
-
-
-# TODO: Add SqliteReplacementEventSink implementing ReplacementEventSink against
-#       oasis.db once Vidish's schema writer supports replacement_event + swap_mode.
 
 
 class InMemoryReplacementEventSink:
@@ -212,12 +209,20 @@ class InMemoryReplacementEventSink:
         self._index_by_id[event.event_id] = len(self._events)
         self._events.append(event)
 
+    def confirm(self, event_id: str) -> None:
+        event = self.get(event_id)
+        if event.outcome != "pending":
+            raise ValueError("Expected a pending replacement")
+        self._events[self._index_by_id[event_id]] = replace(event, outcome="executed")
+
     def set_quality_after(self, event_id: str, value: float) -> None:
         """Set ``quality_after`` on the stored event identified by *event_id*."""
         checked = _check_finite_float("quality_after", value)
         idx = self._index_by_id.get(event_id)
         if idx is None:
             raise KeyError(f"Unknown replacement event_id: {event_id!r}")
+        if self._events[idx].outcome != "executed" or self._events[idx].quality_after is not None:
+            raise ValueError("Expected an applied swap without a follow-up score")
         updated = replace(self._events[idx], quality_after=checked)
         self._events[idx] = updated
 
