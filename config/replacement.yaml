@@ -1,0 +1,9 @@
+# Replacement Engine configuration (FR-16, FR-20, NFR-4).
+max_replacements_per_run: 2  # PLACEHOLDER: tune
+dimension_to_templates:
+  relevance: [accurate_slow, fast_cheap]  # PLACEHOLDER: tune
+  factuality: [accurate_slow]  # PLACEHOLDER: tune
+  adherence: [accurate_slow]  # PLACEHOLDER: tune
+  completeness: [accurate_slow]  # PLACEHOLDER: tune
+  efficiency: [fast_cheap]  # PLACEHOLDER: tune
+  composite: [accurate_slow, fast_cheap]  # PLACEHOLDER: tune
