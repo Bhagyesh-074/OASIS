@@ -270,14 +270,22 @@ class CompiledStateGraph:
                 target_node = LangGraphAgentNode(name=next_target, role=next_target)
                 self.nodes[next_target] = target_node
 
-            agent_event = target_node.execute(self.state)
+            complete_turn = self.config.get("complete_turn")
+            if complete_turn is None:
+                agent_event = target_node.execute(self.state)
+            else:
+                agent_event = {
+                    "agent": target_node.name,
+                    "role": target_node.role,
+                    "step": self.step_count,
+                    **complete_turn(target_node.name),
+                }
             self.state["messages"].append(agent_event)
             self.state["accumulated_data"].append(f"data_from_{target_node.name}_at_step_{self.step_count}")
 
             yield {
-                "agent": target_node.name,
+                **agent_event,
                 "node": target_node.name,
-                "content": agent_event["content"],
                 "state": dict(self.state),
                 "step": self.step_count,
             }

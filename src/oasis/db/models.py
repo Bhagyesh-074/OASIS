@@ -427,19 +427,23 @@ class Database:
         status: str,
         status_detail: str | None = None,
         ended_at: str | None = None,
-    ) -> None:
-        """Update run status and optional status detail / completion timestamp."""
+    ) -> bool:
+        """Advance an open run once. Terminal results are immutable."""
+        if status in ("completed", "cancelled", "halted_budget", "failed") and ended_at is None:
+            ended_at = datetime.datetime.now(datetime.UTC).isoformat()
         with self._write_lock, self.get_connection() as conn:
-            conn.execute(
+            cursor = conn.execute(
                 """
                 UPDATE run
                 SET status = ?,
                     status_detail = COALESCE(?, status_detail),
                     ended_at = COALESCE(?, ended_at)
-                WHERE run_id = ?;
+                WHERE run_id = ? AND status IN ('queued', 'running')
+                    AND (status = 'queued' OR ? != 'running');
                 """,
-                (status, status_detail, ended_at, run_id),
+                (status, status_detail, ended_at, run_id, status),
             )
+            return cursor.rowcount == 1
 
     def finalize_run(
         self,
@@ -471,7 +475,7 @@ class Database:
                     orchestration_ms = ?,
                     quality_composite = ?,
                     compliant_all = ?
-                WHERE run_id = ?;
+                WHERE run_id = ? AND status IN ('queued', 'running');
                 """,
                 (
                     status,

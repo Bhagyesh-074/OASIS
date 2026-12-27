@@ -389,6 +389,7 @@ class Gateway:
         purpose: str = "productive",
         budget_state: Any = None,
         return_on_halt: bool = False,
+        check_dispatch: Callable[[], None] | None = None,
     ) -> None:
         self._sink = sink
         self._llm = llm
@@ -399,6 +400,7 @@ class Gateway:
         self._purpose = purpose
         self._budget_state = budget_state
         self._return_on_halt = return_on_halt
+        self._check_dispatch = check_dispatch
 
         if admission_controller is not None:
             self._admission_controller = admission_controller
@@ -728,6 +730,8 @@ class Gateway:
             call_data.get("temperature", 0.0),
             call_data.get("tool_schema"),
         )
+        if self._check_dispatch is not None:
+            self._check_dispatch()
         response = self._execute(call_data)
 
         # ---- POST-CALL HOOK ----

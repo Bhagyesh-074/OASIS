@@ -44,6 +44,7 @@ from oasis.db.models import (
     TaskRecord,
     TeamConfigRecord,
 )
+from oasis.eval.lifecycle import RunCancelled, RunControl, own_run
 from oasis.gateway._hash import hash_request
 from oasis.gateway.fake_llm import FakeLLM
 from oasis.gateway.jsonl_sink import JSONLSink
@@ -320,36 +321,47 @@ class BenchmarkRunner:
         run_id = run_id or str(ulid.ULID())
         run_budget = budget or load_budget_profile("moderate")
 
-        # 1. Check cumulative spend ceiling (NFR-3)
-        if self.db.get_cumulative_spend() >= self.spend_ceiling_usd:
-            existing_run = self.db.get_run(run_id)
-            if existing_run is not None:
-                self.db.update_run_status(
-                    run_id,
-                    status="failed",
-                    status_detail="global_spend_limit",
-                )
-                final_run = self.db.get_run(run_id)
-                assert final_run is not None
-                return final_run
-            halted_run = RunRecord(
-                run_id=run_id,
-                task_id=task.task_id,
-                job_id=job_id,
-                arm=arm,
-                seed=seed,
-                framework=framework,
-                mode=self.mode,
-                budget_json=run_budget.model_dump(),
-                status="failed",
-                status_detail="global_spend_limit",
-            )
-            self.db.create_run(halted_run)
-            return halted_run
+        with own_run(self.db, run_id) as control:
+            existing = self.db.get_run(run_id)
+            if existing is not None and existing.status == "cancelled":
+                return existing
+            if existing is not None and existing.status != "queued":
+                raise ValueError(f"Run {run_id!r} cannot start from status {existing.status!r}")
+            try:
+                worker = asyncio.create_task(self._execute_run(
+                    task, arm, seed, run_budget, framework, job_id, run_id, control, existing
+                ))
+                try:
+                    return await asyncio.shield(worker)
+                except asyncio.CancelledError:
+                    # The provider thread can still finish. Account for its response before teardown.
+                    control.request_cancel()
+                    await asyncio.shield(worker)
+                    raise
+            except Exception as exc:
+                with control.lock:
+                    status = "cancelled" if control.cancelled.is_set() else "failed"
+                    if self.db.update_run_status(
+                        run_id, status, status_detail=f"execution_error: {type(exc).__name__}"
+                    ):
+                        broadcast_run_event(run_id, "run_completed", {"run_id": run_id, "status": status})
+                raise
 
+    async def _execute_run(
+        self,
+        task: TaskRecord,
+        arm: str,
+        seed: int,
+        run_budget: Budget,
+        framework: str,
+        job_id: str | None,
+        run_id: str,
+        control: RunControl,
+        existing: RunRecord | None,
+    ) -> RunRecord:
         budget_state = BudgetState(run_budget)
 
-        # 2. Create the run before planning so estimator decisions can be linked to it.
+        # Create the run before planning so estimator decisions can be linked to it.
         t0_orch = time.perf_counter()
         budget_dict = {
             "max_tokens": run_budget.max_tokens,
@@ -369,15 +381,20 @@ class BenchmarkRunner:
             status="running",
             started_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         )
-        existing_run = self.db.get_run(run_id)
-        if existing_run is None:
+        if existing is None:
             self.db.create_run(run_record)
-        elif existing_run.status == "queued":
-            self.db.update_run_status(run_id, status="running")
-        else:
-            raise ValueError(
-                f"Run {run_id!r} cannot start from status {existing_run.status!r}"
-            )
+        elif not self.db.update_run_status(run_id, status="running"):
+            raise ValueError(f"Run {run_id!r} is no longer queued")
+
+        if control.cancelled.is_set() or self.db.get_cumulative_spend() >= self.spend_ceiling_usd:
+            with control.lock:
+                status = "cancelled" if control.cancelled.is_set() else "failed"
+                detail = "Cancelled by user request" if status == "cancelled" else "global_spend_limit"
+                self.db.update_run_status(run_id, status, status_detail=detail)
+            broadcast_run_event(run_id, "run_completed", {"run_id": run_id, "status": status})
+            final_run = self.db.get_run(run_id)
+            assert final_run is not None
+            return final_run
 
         decision_log = DecisionLog(run_id, InMemorySink())
         try:
@@ -389,12 +406,11 @@ class BenchmarkRunner:
                 decision_log=decision_log,
             )
         except Exception as exc:
-            self.db.update_run_status(
-                run_id,
-                status="failed",
-                status_detail=f"planning_error: {type(exc).__name__}",
-                ended_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            )
+            with control.lock:
+                status = "cancelled" if control.cancelled.is_set() else "failed"
+                self.db.update_run_status(run_id, status, status_detail=f"planning_error: {type(exc).__name__}")
+                decision_log.seal()
+            broadcast_run_event(run_id, "run_completed", {"run_id": run_id, "status": status})
             logger.error("Run %s failed during planning (%s)", run_id, type(exc).__name__)
             raise
 
@@ -411,8 +427,8 @@ class BenchmarkRunner:
 
         # Record initial agent instances
         agent_instances: dict[str, str] = {}
-        for idx, r in enumerate(roles):
-            ag_id = f"ag_{run_id[-6:]}_{idx+1}"
+        for r in roles:
+            ag_id = str(ulid.ULID())
             agent_instances[r["role"]] = ag_id
             self.db.insert_agent_instance(
                 AgentInstanceRecord(
@@ -433,6 +449,7 @@ class BenchmarkRunner:
         gw = Gateway(
             sink=sink,
             llm=llm_backend,
+            check_dispatch=control.check_dispatch,
             decision_log=decision_log,
             budget_state=budget_state,
             run_id=run_id,
@@ -449,60 +466,68 @@ class BenchmarkRunner:
         task_prompt = task.statement
         prior_outputs: list[tuple[str, str]] = []
 
+        def complete_turn(role_name: str, subtask: str | None = None) -> dict[str, Any]:
+            control.check_dispatch()
+            current_ag_id = agent_instances.get(role_name)
+            if current_ag_id is None:
+                raise RuntimeError(f"Adapter emitted unknown agent role {role_name!r}")
+
+            role_config = next(
+                (role for role in roles if role.get("role") == role_name),
+                {},
+            )
+            system_prompt = role_config.get(
+                "system_prompt",
+                f"You are the {role_name} agent. Work on the task and use prior agent output where helpful.",
+            )
+            context = "\n\n".join(
+                f"{name}: {content}" for name, content in prior_outputs
+            )
+            user_content = f"Task:\n{task_prompt}"
+            if subtask:
+                user_content += f"\n\nCurrent subtask:\n{subtask}"
+            if context:
+                user_content += f"\n\nPrior agent outputs:\n{context}"
+            call_messages = [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content},
+            ]
+            model = role_config.get(
+                "model",
+                os.environ.get("OASIS_MODEL_DEFAULT", "gpt-4o-mini-2024-07-18"),
+            )
+            temperature = float(role_config.get("temperature", 0.2))
+
+            response = gw.call(
+                model=model, messages=call_messages, temperature=temperature, agent_id=current_ag_id
+            )
+            return {
+                "agent_id": current_ag_id,
+                "content": response.get("content", ""),
+                "accounting": response["_accounting"],
+                "prompt_sha": response["_prompt_sha"],
+            }
+
         try:
-            runnable = adapter.build({"roles": roles, "topology": "hub_and_spoke"})
-            for event in adapter.run(runnable, task_prompt):
-                role_name = event.get("agent", "researcher")
+            runnable = adapter.build({
+                "roles": roles, "topology": "hub_and_spoke", "complete_turn": complete_turn,
+            })
+            events = adapter.run(runnable, task_prompt)
+            while not control.cancelled.is_set():
+                event = await asyncio.to_thread(next, events, None)
+                if event is None:
+                    break
+                role_name = event["agent"]
                 if role_name == "supervisor":
                     continue
+                current_ag_id = event["agent_id"]
+                if agent_instances.get(role_name) != current_ag_id:
+                    raise RuntimeError(f"Unexpected agent for role {role_name!r}")
                 step += 1
-                current_ag_id = agent_instances.get(role_name)
-                if current_ag_id is None:
-                    raise RuntimeError(f"Adapter emitted unknown agent role {role_name!r}")
-
-                role_config = next(
-                    (role for role in roles if role.get("role") == role_name),
-                    {},
-                )
-                system_prompt = role_config.get(
-                    "system_prompt",
-                    f"You are the {role_name} agent. Work on the task and use prior agent output where helpful.",
-                )
-                context = "\n\n".join(
-                    f"{name}: {content}" for name, content in prior_outputs
-                )
-                user_content = f"Task:\n{task_prompt}"
-                if event.get("task"):
-                    user_content += f"\n\nCurrent subtask:\n{event['task']}"
-                if context:
-                    user_content += f"\n\nPrior agent outputs:\n{context}"
-                call_messages = [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_content},
-                ]
-                model = role_config.get(
-                    "model",
-                    os.environ.get("OASIS_MODEL_DEFAULT", "gpt-4o-mini-2024-07-18"),
-                )
-                temperature = float(role_config.get("temperature", 0.2))
-
-                try:
-                    resp = await asyncio.to_thread(
-                        gw.call,
-                        model=model,
-                        messages=call_messages,
-                        temperature=temperature,
-                        agent_id=current_ag_id,
-                    )
-                except GatewayHaltError:
-                    status = "halted_budget"
-                    status_detail = "Halted by RBE admission control"
-                    break
-
-                content = resp.get("content", "")
-                accounting = resp["_accounting"]
+                content = event["content"]
+                accounting = event["accounting"]
                 content_sha = hashlib.sha256(content.encode("utf-8")).hexdigest()
-                prompt_sha = resp["_prompt_sha"]
+                prompt_sha = event["prompt_sha"]
                 out_id = str(ulid.ULID())
 
                 output_rec = AgentOutputRecord(
@@ -521,6 +546,11 @@ class BenchmarkRunner:
                 self.db.insert_agent_output(output_rec)
                 prior_outputs.append((role_name, content))
 
+        except RunCancelled:
+            status = "cancelled"
+        except GatewayHaltError:
+            status = "halted_budget"
+            status_detail = "Halted by RBE admission control"
         except ReplayCacheMissError as exc:
             status = "failed"
             status_detail = f"cache_miss_in_replay: {exc}"
@@ -563,22 +593,27 @@ class BenchmarkRunner:
         wall_ok = wall_ms / 1000.0 <= run_budget.max_wall_seconds
         compliant_all = tokens_ok and cost_ok and calls_ok and wall_ok
 
-        self.db.finalize_run(
-            run_id=run_id,
-            totals={
-                "tokens": tot_tokens,
-                "cost_usd": tot_cost,
-                "calls": tot_calls,
-                "supervision_tokens": budget_state.supervision_tokens,
-                "supervision_cost_usd": budget_state.supervision_cost_usd,
-            },
-            compliant_all=compliant_all,
-            quality_composite=None,
-            status=status,
-            status_detail=status_detail,
-            wall_ms=wall_ms,
-            orchestration_ms=orch_ms,
-        )
+        with control.lock:
+            if control.cancelled.is_set():
+                status = "cancelled"
+                status_detail = status_detail or "Cancelled by user request"
+            decision_log.seal()
+            self.db.finalize_run(
+                run_id=run_id,
+                totals={
+                    "tokens": tot_tokens,
+                    "cost_usd": tot_cost,
+                    "calls": tot_calls,
+                    "supervision_tokens": budget_state.supervision_tokens,
+                    "supervision_cost_usd": budget_state.supervision_cost_usd,
+                },
+                compliant_all=compliant_all,
+                quality_composite=None,
+                status=status,
+                status_detail=status_detail,
+                wall_ms=wall_ms,
+                orchestration_ms=orch_ms,
+            )
 
         broadcast_run_event(run_id, "run_completed", {"run_id": run_id, "status": status, "compliant": compliant_all})
         final_run = self.db.get_run(run_id)
@@ -662,13 +697,15 @@ class BenchmarkRunner:
                             ended_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                         )
                         self.db.create_run(existing)
-                    else:
+                    elif existing.status in ("queued", "running"):
                         self.db.update_run_status(
                             run_id,
                             status="failed",
                             status_detail=f"execution_error: {type(exc).__name__}",
                             ended_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                         )
+                    else:
+                        return existing
                     broadcast_run_event(
                         run_id,
                         "run_completed",

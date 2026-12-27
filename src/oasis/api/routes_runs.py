@@ -55,13 +55,13 @@ async def _execute_single_run(run_id: str, request: RunCreateRequest) -> None:
 
     task = db.get_task(run.task_id)
     if task is None:
-        db.update_run_status(
+        if db.update_run_status(
             run_id,
             status="failed",
             status_detail=f"Task {run.task_id!r} no longer exists",
             ended_at=datetime.datetime.now(datetime.UTC).isoformat(),
-        )
-        broadcast_run_event(run_id, "run_completed", {"run_id": run_id, "status": "failed"})
+        ):
+            broadcast_run_event(run_id, "run_completed", {"run_id": run_id, "status": "failed"})
         return
 
     try:
@@ -79,22 +79,22 @@ async def _execute_single_run(run_id: str, request: RunCreateRequest) -> None:
         )
     except NotImplementedError as exc:
         logger.info("Run %s rejected by runner: %s", run_id, exc)
-        db.update_run_status(
+        if db.update_run_status(
             run_id,
             status="failed",
             status_detail=str(exc),
             ended_at=datetime.datetime.now(datetime.UTC).isoformat(),
-        )
-        broadcast_run_event(run_id, "run_completed", {"run_id": run_id, "status": "failed"})
+        ):
+            broadcast_run_event(run_id, "run_completed", {"run_id": run_id, "status": "failed"})
     except Exception as exc:  # noqa: BLE001 — background tasks must leave queued runs terminal.
         logger.error("Run %s failed in background (%s)", run_id, type(exc).__name__)
-        db.update_run_status(
+        if db.update_run_status(
             run_id,
             status="failed",
             status_detail=f"execution_error: {type(exc).__name__}",
             ended_at=datetime.datetime.now(datetime.UTC).isoformat(),
-        )
-        broadcast_run_event(run_id, "run_completed", {"run_id": run_id, "status": "failed"})
+        ):
+            broadcast_run_event(run_id, "run_completed", {"run_id": run_id, "status": "failed"})
 
 
 @router.post("/v1/runs", status_code=202, response_model=RunCreateResponse)
@@ -321,19 +321,21 @@ def get_run_decisions(run_id: str) -> DecisionListResponse:
 
 
 @router.post("/v1/runs/{run_id}/cancel", response_model=CancelRunResponse)
-def cancel_run(run_id: str) -> CancelRunResponse:
-    """Cancel a running or queued run (API_SPEC.md)."""
+async def cancel_run(run_id: str) -> CancelRunResponse:
+    """Return the committed result, including for a repeated or late request."""
+    from oasis.eval.lifecycle import request_cancellation
+
     db = Database()
+    committed = await request_cancellation(db, run_id)
     run = db.get_run(run_id)
-    if not run:
+    if run is None:
         raise HTTPException(
             status_code=404,
             detail={"code": "run_not_found", "message": f"Run '{run_id}' not found"},
         )
-
-    db.update_run_status(run_id, status="cancelled", status_detail="Cancelled by user request")
-    broadcast_run_event(run_id, "run_completed", {"run_id": run_id, "status": "cancelled"})
-    return CancelRunResponse(run_id=run_id, status="cancelled")
+    if committed:
+        broadcast_run_event(run_id, "run_completed", {"run_id": run_id, "status": run.status})
+    return CancelRunResponse.model_validate({"run_id": run_id, "status": run.status})
 
 
 @router.get("/v1/runs/{run_id}/events")
