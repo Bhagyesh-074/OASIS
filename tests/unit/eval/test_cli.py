@@ -10,6 +10,7 @@ import pytest
 
 from oasis.db.models import RunRecord, TaskRecord
 from oasis.eval import __main__ as eval_cli
+from oasis.eval import manifest as run_metadata
 
 
 @pytest.mark.asyncio
@@ -123,7 +124,7 @@ async def test_reproduction_writes_null_quality_and_run_manifest(
         lambda *args, **kwargs: SimpleNamespace(stdout="commit-sha\n"),
     )
     monkeypatch.setattr(
-        eval_cli.importlib.metadata,
+        run_metadata.importlib.metadata,
         "version",
         lambda distribution: f"{distribution}-version",
     )

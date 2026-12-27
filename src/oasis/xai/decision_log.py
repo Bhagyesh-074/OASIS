@@ -18,8 +18,7 @@ Schema matching docs/DATABASE.md::
     )
 
 Persistence is delegated to a :class:`DecisionSink` protocol so that the
-in-memory implementation used by tests can be swapped for a DB-backed sink
-once ``oasis.db`` exposes a writer (owned by Vidish).
+runner can use ``oasis.db.sinks.SQLiteDecisionSink`` and tests can use an in-memory sink.
 """
 
 from __future__ import annotations
@@ -125,10 +124,6 @@ class InMemorySink:
         """Clear the in-memory buffer."""
         self._records.clear()
 
-
-# TODO: DB-backed sink implementing DecisionSink against oasis.db.
-#       Vidish's schema is not built yet — add SqliteDecisionSink once
-#       db/models.py exposes a decision_log writer.
 
 
 # ---------------------------------------------------------------------------

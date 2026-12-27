@@ -85,7 +85,7 @@ class InjectedFailure:
     detected_at_step: int | None = None
     detected_by_layer: str | None = None
 
-    # --- In-Memory Only Provenance Fields (NOT IN DB SCHEMA) ---
+    # Mutation provenance persisted by the SQLite injection sink.
     scope_key: str = ""
     original_sha256: str = ""
     corrupted_sha256: str = ""

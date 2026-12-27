@@ -121,9 +121,6 @@ class MemoryStore(Protocol):
         ...  # pragma: no cover
 
 
-# TODO: Add SqliteMemoryStore implementing MemoryStore against oasis.db once
-#       db/ schema writers expose config_memory (with task_id column) persistence.
-
 
 class InMemoryMemoryStore:
     """In-memory :class:`MemoryStore` preserving single-model and uniform vector length."""
