@@ -1,9 +1,9 @@
 """Typed accessors and repository over the SQLite schema in docs/DATABASE.md.
 
-Implements all 13 tables:
+Implements the following tables:
 task, run, team_config, agent_instance, agent_output, score, budget_event,
 replacement_event, config_memory, decision_log, injected_failure, oracle_sweep,
-judge_validation.
+judge_validation, injection_detection.
 
 Operational constraints (docs/DATABASE.md):
 - WAL mode, foreign_keys=ON, busy_timeout=5000.
@@ -19,10 +19,19 @@ import json
 import sqlite3
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import ulid
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    Json,
+    StrictBool,
+    StrictFloat,
+    StrictInt,
+    model_validator,
+)
 
 from oasis.db.migrate import get_db_path, init_connection
 
@@ -65,6 +74,10 @@ class RunRecord(BaseModel):
     budget_json: str | dict[str, Any]
     status: str = "queued"
     job_id: str | None = None
+    attempt_id: str = Field(default_factory=lambda: str(ulid.ULID()), min_length=1)
+    retry_of_run_id: str | None = None
+    oracle_k: int | None = Field(default=None, ge=1, le=5, strict=True)
+    replay_session_id: str | None = None
     status_detail: str | None = None
     started_at: str | None = None
     ended_at: str | None = None
@@ -78,6 +91,18 @@ class RunRecord(BaseModel):
     quality_composite: float | None = None
     compliant_all: int | None = None
     manifest_json: str | dict[str, Any] = "{}"
+
+    @model_validator(mode="after")
+    def check_identity(self) -> RunRecord:
+        if self.oracle_k is not None and self.arm != "oracle":
+            raise ValueError("oracle_k requires the oracle arm")
+        if self.mode == "replay" and self.replay_session_id is None:
+            self.replay_session_id = self.run_id
+        if self.mode != "replay" and self.replay_session_id is not None:
+            raise ValueError("replay_session_id requires replay mode")
+        if self.retry_of_run_id == self.run_id:
+            raise ValueError("A run cannot retry itself")
+        return self
 
 
 class TeamConfigRecord(BaseModel):
@@ -105,6 +130,7 @@ class AgentInstanceRecord(BaseModel):
     agent_id: str = Field(default_factory=lambda: str(ulid.ULID()))
     run_id: str
     role: str
+    role_slot: str | None = None
     template_id: str
     model: str
     temperature: float
@@ -125,6 +151,7 @@ class AgentOutputRecord(BaseModel):
     content: str
     content_sha: str
     prompt_sha: str
+    call_id: str | None = None
     purpose: str = "productive"
     tokens_in: int | None = None
     tokens_out: int | None = None
@@ -140,6 +167,7 @@ class ScoreRecord(BaseModel):
     score_id: str = Field(default_factory=lambda: str(ulid.ULID()))
     output_id: str
     layer: str
+    details_json: dict[str, Any] | Json[dict[str, Any]] | None = None
     relevance: float | None = None
     factuality: float | None = None
     adherence: float | None = None
@@ -163,6 +191,7 @@ class BudgetEventRecord(BaseModel):
     run_id: str
     dimension: str
     action: str
+    call_id: str | None = None
     justification: str
     step: int | None = None
     projected: float | None = None
@@ -183,10 +212,14 @@ class ReplacementEventRecord(BaseModel):
     run_id: str
     step: int
     out_agent_id: str
-    outcome: str
+    outcome: Literal["pending", "executed", "cancelled", "denied_budget", "denied_cap", "unsupported_adapter"]
     trigger_dimension: str
     justification: str
     in_agent_id: str | None = None
+    output_id: str | None = None
+    template_id: str | None = None
+    candidate_agent_id: str | None = None
+    swap_mode: Literal["immediate", "boundary"] | None = None
     trigger_value: float | None = None
     threshold: float | None = None
     window_size: int | None = None
@@ -198,6 +231,23 @@ class ReplacementEventRecord(BaseModel):
         default_factory=lambda: datetime.datetime.now(datetime.UTC).isoformat()
     )
 
+    @model_validator(mode="after")
+    def map_candidate(self) -> ReplacementEventRecord:
+        if self.outcome == "pending" and self.in_agent_id:
+            if self.candidate_agent_id and self.candidate_agent_id != self.in_agent_id:
+                raise ValueError("Conflicting replacement candidates")
+            self.candidate_agent_id = self.in_agent_id
+            self.in_agent_id = None
+        if self.outcome != "executed" and self.in_agent_id is not None:
+            raise ValueError("Only applied swaps have an incoming agent")
+        if self.outcome == "pending" and (not self.candidate_agent_id or self.swap_mode != "boundary"):
+            raise ValueError("A pending request needs a boundary candidate")
+        return self
+
+    @property
+    def denied(self) -> bool:
+        return self.outcome in ("denied_budget", "denied_cap", "unsupported_adapter")
+
 
 class ConfigMemoryRecord(BaseModel):
     """Stored validated configuration in Configuration Memory."""
@@ -206,6 +256,7 @@ class ConfigMemoryRecord(BaseModel):
 
     mem_id: str = Field(default_factory=lambda: str(ulid.ULID()))
     source_run_id: str
+    task_id: str
     domain: str
     statement: str
     embedding: bytes
@@ -251,6 +302,18 @@ class InjectedFailureRecord(BaseModel):
     detected: int = 0
     detected_at_step: int | None = None
     detected_by_layer: str | None = None
+    scope_key: str | None = None
+    original_sha256: str | None = None
+    corrupted_sha256: str | None = None
+    mutation_detail: dict[str, Any] | Json[dict[str, Any]] | None = None
+    token_overlap: float | None = None
+
+
+class DetectionRecord(BaseModel):
+    inj_id: str
+    layer: Literal["l1_embed", "l2_judge", "l3_verifier"]
+    observation: Literal["detected", "missed", "unevaluated", "inapplicable", "failed"]
+    step: int | None = Field(default=None, ge=0)
 
 
 class OracleSweepRecord(BaseModel):
@@ -261,6 +324,8 @@ class OracleSweepRecord(BaseModel):
     task_id: str
     k: int
     seed: int
+    sweep_id: str = "legacy"
+    run_id: str | None = None
     quality: float
     cost_usd: float
     tokens: int | None = None
@@ -282,9 +347,27 @@ class JudgeValidationRecord(BaseModel):
     judge_score: float
     judge_model: str
     rubric_version: str
+    label_type: Literal["legacy_numeric", "binary", "ordinal", "continuous"] = "legacy_numeric"
+    labels_json: dict[str, StrictBool | StrictInt | StrictFloat] | Json[dict[str, StrictBool | StrictInt | StrictFloat]] | None = None
+
     labelled_at: str = Field(
         default_factory=lambda: datetime.datetime.now(datetime.UTC).isoformat()
     )
+
+    @model_validator(mode="after")
+    def validate_labels(self) -> JudgeValidationRecord:
+        if self.label_type == "legacy_numeric" and self.labels_json is None:
+            return self
+        if self.labels_json is None or set(self.labels_json) != {"human_a", "human_b", "judge"}:
+            raise ValueError("Expected two human labels and a judge label")
+        expected = {"binary": bool, "ordinal": int, "continuous": float, "legacy_numeric": float}
+        if any(type(v) is not expected[self.label_type] for v in self.labels_json.values()):
+            raise ValueError("Label values must match label_type")
+        if [float(self.labels_json[k]) for k in ("human_a", "human_b", "judge")] != [
+            self.human_a, self.human_b, self.judge_score
+        ]:
+            raise ValueError("Label values disagree with stored scores")
+        return self
 
 
 # =====================================================================
@@ -382,8 +465,9 @@ class Database:
                     budget_json, status, status_detail, started_at, ended_at,
                     total_tokens, total_cost_usd, total_calls, wall_ms,
                     supervision_tokens, supervision_cost_usd, orchestration_ms,
-                    quality_composite, compliant_all, manifest_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    quality_composite, compliant_all, manifest_json,
+                    attempt_id, retry_of_run_id, oracle_k, replay_session_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """,
                 (
                     run.run_id,
@@ -408,6 +492,10 @@ class Database:
                     run.quality_composite,
                     run.compliant_all,
                     _to_json_str(run.manifest_json),
+                    run.attempt_id,
+                    run.retry_of_run_id,
+                    run.oracle_k,
+                    run.replay_session_id,
                 ),
             )
 
@@ -560,8 +648,9 @@ class Database:
                 """
                 INSERT INTO agent_instance (
                     agent_id, run_id, role, template_id, model, temperature,
-                    active_from_step, active_to_step, replaces_agent_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    active_from_step, active_to_step, replaces_agent_id,
+                    role_slot
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """,
                 (
                     agent.agent_id,
@@ -573,6 +662,7 @@ class Database:
                     agent.active_from_step,
                     agent.active_to_step,
                     agent.replaces_agent_id,
+                    agent.role_slot,
                 ),
             )
 
@@ -603,10 +693,11 @@ class Database:
         with self._write_lock, self.get_connection() as conn:
             conn.execute(
                 """
-                INSERT OR REPLACE INTO agent_output (
+                INSERT INTO agent_output (
                     output_id, run_id, agent_id, step, content, content_sha,
-                    prompt_sha, purpose, tokens_in, tokens_out, cost_usd, latency_ms
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    prompt_sha, purpose, tokens_in, tokens_out, cost_usd, latency_ms,
+                    call_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """,
                 (
                     output.output_id,
@@ -621,6 +712,7 @@ class Database:
                     output.tokens_out,
                     output.cost_usd,
                     output.latency_ms,
+                    output.call_id,
                 ),
             )
 
@@ -639,11 +731,12 @@ class Database:
         with self._write_lock, self.get_connection() as conn:
             conn.execute(
                 """
-                INSERT OR REPLACE INTO score (
+                INSERT INTO score (
                     score_id, output_id, layer, relevance, factuality, adherence,
                     completeness, efficiency, composite, scorer_model, rubric_version,
-                    cost_usd, computed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    cost_usd, computed_at,
+                    details_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """,
                 (
                     score.score_id,
@@ -659,6 +752,7 @@ class Database:
                     score.rubric_version,
                     score.cost_usd,
                     score.computed_at,
+                    _to_json_str(score.details_json) if score.details_json is not None else None,
                 ),
             )
 
@@ -697,8 +791,9 @@ class Database:
                 """
                 INSERT INTO budget_event (
                     event_id, run_id, step, dimension, action, projected, remaining,
-                    model_before, model_after, justification, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    model_before, model_after, justification, created_at,
+                    call_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """,
                 (
                     event.event_id,
@@ -712,6 +807,7 @@ class Database:
                     event.model_after,
                     event.justification,
                     event.created_at,
+                    event.call_id,
                 ),
             )
 
@@ -726,18 +822,34 @@ class Database:
             return [BudgetEventRecord(**dict(row)) for row in cursor.fetchall()]
 
     def insert_replacement_event(self, event: ReplacementEventRecord) -> None:
-        """Record a replacement event (executed or denied)."""
+        """Persist the domain event, keeping pending candidates outside the active roster."""
         if not event.justification or not event.justification.strip():
             raise ValueError("FR-24 Invariant: justification string cannot be empty")
         with self._write_lock, self.get_connection() as conn:
+            owner = conn.execute("SELECT run_id FROM agent_instance WHERE agent_id = ?", (event.out_agent_id,)).fetchone()
+            if owner is None or owner[0] != event.run_id:
+                raise ValueError("Replacement must reference an agent in the same run")
+            if event.output_id is not None:
+                output = conn.execute(
+                    "SELECT run_id, agent_id FROM agent_output WHERE output_id = ?", (event.output_id,)
+                ).fetchone()
+                if output is None or tuple(output) != (event.run_id, event.out_agent_id):
+                    raise ValueError("Replacement must reference the outgoing agent's output")
+            if event.outcome == "executed":
+                incoming = conn.execute(
+                    "SELECT run_id FROM agent_instance WHERE agent_id = ?", (event.in_agent_id,)
+                ).fetchone()
+                if incoming is None or incoming[0] != event.run_id:
+                    raise ValueError("Applied replacement requires a successor in the same run")
             conn.execute(
                 """
                 INSERT INTO replacement_event (
                     event_id, run_id, step, out_agent_id, in_agent_id, outcome,
                     trigger_dimension, trigger_value, threshold, window_size,
                     handoff_tokens, handoff_cost_usd, quality_before, quality_after,
-                    justification, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    justification, created_at,
+                    template_id, swap_mode, candidate_agent_id, output_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """,
                 (
                     event.event_id,
@@ -756,8 +868,45 @@ class Database:
                     event.quality_after,
                     event.justification,
                     event.created_at,
+                    event.template_id,
+                    event.swap_mode,
+                    event.candidate_agent_id,
+                    event.output_id,
                 ),
             )
+
+    def set_replacement_quality_after(self, event_id: str, value: float) -> None:
+        with self._write_lock, self.get_connection() as conn:
+            cursor = conn.execute(
+                """UPDATE replacement_event SET quality_after = ?
+                   WHERE event_id = ? AND outcome = 'executed' AND quality_after IS NULL""",
+                (value, event_id),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("Expected an applied swap without a follow-up score")
+
+    def resolve_pending_replacement(self, event_id: str, *, applied: bool) -> None:
+        """Resolve a boundary request once, after the successor exists in the same run."""
+        with self._write_lock, self.get_connection() as conn:
+            cursor = conn.execute(
+                """UPDATE replacement_event SET outcome = ?,
+                    in_agent_id = CASE WHEN ? THEN candidate_agent_id END
+                    WHERE event_id = ? AND outcome = 'pending'
+                    AND (NOT ? OR EXISTS (
+                        SELECT 1 FROM agent_instance a
+                        WHERE a.agent_id = candidate_agent_id AND a.run_id = replacement_event.run_id
+                    ))""",
+                ("executed" if applied else "cancelled", applied, event_id, applied),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("Expected a pending replacement and a registered successor")
+
+    def get_replacement_event(self, event_id: str) -> ReplacementEventRecord:
+        with self.get_connection() as conn:
+            row = conn.execute("SELECT * FROM replacement_event WHERE event_id = ?", (event_id,)).fetchone()
+            if row is None:
+                raise KeyError(event_id)
+            return ReplacementEventRecord(**dict(row))
 
     def get_replacement_events(self, run_id: str) -> list[ReplacementEventRecord]:
         """Get all replacement events for a run."""
@@ -813,13 +962,17 @@ class Database:
     def insert_config_memory(self, memory: ConfigMemoryRecord) -> None:
         """Store validated configuration into memory."""
         with self._write_lock, self.get_connection() as conn:
+            source = conn.execute("SELECT task_id FROM run WHERE run_id = ?", (memory.source_run_id,)).fetchone()
+            if source is None or source[0] != memory.task_id:
+                raise ValueError("Memory task must match its source run")
             conn.execute(
                 """
                 INSERT INTO config_memory (
                     mem_id, source_run_id, domain, statement, embedding,
                     embed_model, complexity_json, budget_json, config_json,
-                    quality, cost_usd, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    quality, cost_usd, created_at,
+                    task_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """,
                 (
                     memory.mem_id,
@@ -834,6 +987,7 @@ class Database:
                     memory.quality,
                     memory.cost_usd,
                     memory.created_at,
+                    memory.task_id,
                 ),
             )
 
@@ -872,8 +1026,9 @@ class Database:
                 """
                 INSERT INTO injected_failure (
                     inj_id, run_id, output_id, agent_id, step, failure_type,
-                    severity, detected, detected_at_step, detected_by_layer
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    severity, detected, detected_at_step, detected_by_layer,
+                    scope_key, original_sha256, corrupted_sha256, mutation_detail, token_overlap
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """,
                 (
                     inj.inj_id,
@@ -886,6 +1041,11 @@ class Database:
                     inj.detected,
                     inj.detected_at_step,
                     inj.detected_by_layer,
+                    inj.scope_key,
+                    inj.original_sha256,
+                    inj.corrupted_sha256,
+                    _to_json_str(inj.mutation_detail) if inj.mutation_detail is not None else None,
+                    inj.token_overlap,
                 ),
             )
 
@@ -894,18 +1054,33 @@ class Database:
         inj_id: str,
         detected: bool,
         detected_at_step: int,
-        detected_by_layer: str,
+        detected_by_layer: Literal["l1_embed", "l2_judge", "l3_verifier"],
     ) -> None:
-        """Record detection outcome for an injected failure."""
+        """Record one evaluated layer and preserve the first positive detection."""
+        if type(detected) is not bool:
+            raise TypeError("detected must be a boolean")
+        self.insert_detection(DetectionRecord(
+            inj_id=inj_id, layer=detected_by_layer,
+            observation="detected" if detected else "missed", step=detected_at_step,
+        ))
+
+    def insert_detection(self, record: DetectionRecord) -> None:
         with self._write_lock, self.get_connection() as conn:
             conn.execute(
-                """
-                UPDATE injected_failure
-                SET detected = ?, detected_at_step = ?, detected_by_layer = ?
-                WHERE inj_id = ?;
-                """,
-                (1 if detected else 0, detected_at_step, detected_by_layer, inj_id),
+                "INSERT INTO injection_detection (inj_id, layer, observation, step) VALUES (?, ?, ?, ?)",
+                (record.inj_id, record.layer, record.observation, record.step),
             )
+            if record.observation == "detected":
+                conn.execute(
+                    """UPDATE injected_failure SET detected = 1, detected_at_step = ?, detected_by_layer = ?
+                    WHERE inj_id = ? AND detected = 0""",
+                    (record.step, record.layer, record.inj_id),
+                )
+
+    def get_detections(self, inj_id: str) -> list[DetectionRecord]:
+        with self.get_connection() as conn:
+            rows = conn.execute("SELECT * FROM injection_detection WHERE inj_id = ? ORDER BY layer", (inj_id,))
+            return [DetectionRecord(**dict(row)) for row in rows]
 
     def get_injected_failures(self, run_id: str) -> list[InjectedFailureRecord]:
         """Fetch all injected failures for a run."""
@@ -920,11 +1095,18 @@ class Database:
     def insert_oracle_sweep(self, sweep: OracleSweepRecord) -> None:
         """Insert oracle sweep ground-truth point."""
         with self._write_lock, self.get_connection() as conn:
+            if sweep.run_id is not None:
+                row = conn.execute(
+                    "SELECT task_id, oracle_k, seed, job_id FROM run WHERE run_id = ?", (sweep.run_id,)
+                ).fetchone()
+                if row is None or tuple(row) != (sweep.task_id, sweep.k, sweep.seed, sweep.sweep_id):
+                    raise ValueError("Oracle point must match the run and sweep")
             conn.execute(
                 """
-                INSERT OR REPLACE INTO oracle_sweep (
-                    task_id, k, seed, quality, cost_usd, tokens, wall_ms
-                ) VALUES (?, ?, ?, ?, ?, ?, ?);
+                INSERT INTO oracle_sweep (
+                    task_id, k, seed, quality, cost_usd, tokens, wall_ms,
+                    run_id, sweep_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """,
                 (
                     sweep.task_id,
@@ -934,8 +1116,22 @@ class Database:
                     sweep.cost_usd,
                     sweep.tokens,
                     sweep.wall_ms,
+                    sweep.run_id,
+                    sweep.sweep_id,
                 ),
             )
+
+    def get_oracle_sweep(self, sweep_id: str) -> list[OracleSweepRecord]:
+        with self.get_connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM oracle_sweep WHERE sweep_id = ? ORDER BY task_id, k, seed, run_id", (sweep_id,)
+            )
+            return [OracleSweepRecord(**dict(row)) for row in rows]
+
+    def get_judge_validations(self, output_id: str) -> list[JudgeValidationRecord]:
+        with self.get_connection() as conn:
+            rows = conn.execute("SELECT * FROM judge_validation WHERE output_id = ?", (output_id,))
+            return [JudgeValidationRecord(**dict(row)) for row in rows]
 
     def insert_judge_validation(self, jv: JudgeValidationRecord) -> None:
         """Insert human-judge validation score."""
@@ -945,8 +1141,9 @@ class Database:
                 INSERT INTO judge_validation (
                     jv_id, output_id, domain, human_a, human_b,
                     human_a_id, human_b_id, judge_score, judge_model,
-                    rubric_version, labelled_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    rubric_version, labelled_at,
+                    label_type, labels_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """,
                 (
                     jv.jv_id,
@@ -960,6 +1157,8 @@ class Database:
                     jv.judge_model,
                     jv.rubric_version,
                     jv.labelled_at,
+                    jv.label_type,
+                    _to_json_str(jv.labels_json) if jv.labels_json is not None else None,
                 ),
             )
 
@@ -1003,8 +1202,8 @@ class Database:
         with self.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(query, tuple(params))
-            outcomes = [row[0] for row in cursor.fetchall()]
+            outcomes = [row[0] for row in cursor.fetchall() if row[0] not in ("pending", "cancelled")]
             if not outcomes:
                 return 0.0
-            denied_count = sum(1 for o in outcomes if o.startswith("denied"))
+            denied_count = sum(1 for o in outcomes if o.startswith("denied") or o == "unsupported_adapter")
             return denied_count / len(outcomes)

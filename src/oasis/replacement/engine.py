@@ -55,6 +55,8 @@ class HandoffBudgetNegotiator(Protocol):
         self,
         estimated_tokens: int,
         estimated_cost_usd: float,
+        *,
+        event_id: str | None = None,
     ) -> bool:
         """Reserve tokens and cost for a context handoff before executing a swap."""
         ...  # pragma: no cover
@@ -67,6 +69,7 @@ class _PendingBoundarySwap:
     in_agent_id: str
     event_id: str
     window_size: int
+    template_id: str
 
 
 @dataclass
@@ -202,6 +205,8 @@ class ReplacementEngine:
         self,
         *,
         step: int,
+        event_id: str,
+        output_id: str | None,
         out_agent_id: str,
         in_agent_id: str | None,
         outcome: str,
@@ -213,7 +218,8 @@ class ReplacementEngine:
         swap_mode: Literal["immediate", "boundary"] | None,
     ) -> ReplacementEvent:
         event = ReplacementEvent(
-            event_id=self._id_factory(),
+            event_id=event_id,
+            output_id=output_id,
             run_id=self._run_id,
             step=step,
             out_agent_id=out_agent_id,
@@ -241,6 +247,7 @@ class ReplacementEngine:
         runnable: Any,
         current_template_id: str,
         step: int = 0,
+        output_id: str | None = None,
         role_slot: str | None = None,
         context: Any = None,
         summary: str | None = None,
@@ -345,7 +352,8 @@ class ReplacementEngine:
             return None
 
         # a. Per-run replacement cap check (FR-20).
-        if self._swaps_done >= self._cfg.max_replacements_per_run:
+        event_id = self._id_factory()
+        if self._swaps_done + len(self._pending_by_slot) >= self._cfg.max_replacements_per_run:
             justification = (
                 f"Replacement denied for agent {out_agent_id!r} (slot {effective_slot!r}): "
                 f"run cap reached ({self._swaps_done}/{self._cfg.max_replacements_per_run} swaps); "
@@ -353,6 +361,8 @@ class ReplacementEngine:
             )
             event = self._write_event(
                 step=step,
+                event_id=event_id,
+                output_id=output_id,
                 out_agent_id=out_agent_id,
                 in_agent_id=None,
                 outcome="denied_cap",
@@ -367,6 +377,8 @@ class ReplacementEngine:
                 component="RE",
                 decision="replacement_denied_cap",
                 inputs={
+                    "event_id": event_id,
+                    "output_id": output_id,
                     "role_slot": effective_slot,
                     "out_agent_id": out_agent_id,
                     "swaps_done": self._swaps_done,
@@ -405,6 +417,8 @@ class ReplacementEngine:
             )
             event = self._write_event(
                 step=step,
+                event_id=event_id,
+                output_id=output_id,
                 out_agent_id=out_agent_id,
                 in_agent_id=None,
                 outcome="denied_cap",
@@ -419,6 +433,8 @@ class ReplacementEngine:
                 component="RE",
                 decision="replacement_denied_cap",
                 inputs={
+                    "event_id": event_id,
+                    "output_id": output_id,
                     "role_slot": effective_slot,
                     "out_agent_id": out_agent_id,
                     "current_template_id": clean_current_tid,
@@ -444,6 +460,8 @@ class ReplacementEngine:
             )
             event = self._write_event(
                 step=step,
+                event_id=event_id,
+                output_id=output_id,
                 out_agent_id=out_agent_id,
                 in_agent_id=None,
                 outcome="unsupported_adapter",
@@ -458,6 +476,8 @@ class ReplacementEngine:
                 component="RE",
                 decision="replacement_unsupported_adapter",
                 inputs={
+                    "event_id": event_id,
+                    "output_id": output_id,
                     "role_slot": effective_slot,
                     "out_agent_id": out_agent_id,
                     "template_id": choice.template_id,
@@ -493,6 +513,7 @@ class ReplacementEngine:
         granted = self._admission.request_handoff_budget(
             handoff.estimated_tokens,
             handoff.estimated_cost_usd,
+            event_id=event_id,
         )
         if not granted:
             justification = (
@@ -504,6 +525,8 @@ class ReplacementEngine:
             )
             event = self._write_event(
                 step=step,
+                event_id=event_id,
+                output_id=output_id,
                 out_agent_id=out_agent_id,
                 in_agent_id=None,
                 outcome="denied_budget",
@@ -520,6 +543,8 @@ class ReplacementEngine:
                 component="RE",
                 decision="replacement_aborted_budget",
                 inputs={
+                    "event_id": event_id,
+                    "output_id": output_id,
                     "role_slot": effective_slot,
                     "out_agent_id": out_agent_id,
                     "template_id": choice.template_id,
@@ -549,6 +574,8 @@ class ReplacementEngine:
             )
             event = self._write_event(
                 step=step,
+                event_id=event_id,
+                output_id=output_id,
                 out_agent_id=out_agent_id,
                 in_agent_id=None,
                 outcome="unsupported_adapter",
@@ -563,6 +590,8 @@ class ReplacementEngine:
                 component="RE",
                 decision="replacement_unsupported_adapter",
                 inputs={
+                    "event_id": event_id,
+                    "output_id": output_id,
                     "role_slot": effective_slot,
                     "out_agent_id": out_agent_id,
                     "template_id": choice.template_id,
@@ -578,13 +607,8 @@ class ReplacementEngine:
             )
             return event
 
-        # f. Swap succeeded (or queued cleanly for boundary swap).
-        self._used_templates.setdefault(effective_slot, set()).add(choice.template_id)
-        self._swaps_done += 1
-        self._slot_by_agent[effective_slot] = effective_slot
-        self._slot_by_agent[candidate_in_agent] = effective_slot
-        self._current_template_by_slot[effective_slot] = choice.template_id
-        self._current_template_by_agent[candidate_in_agent] = choice.template_id
+        if swap_mode == "immediate":
+            self._activate(effective_slot, candidate_in_agent, choice.template_id)
 
         if swap_mode == "immediate":
             justification = (
@@ -603,9 +627,11 @@ class ReplacementEngine:
 
         event = self._write_event(
             step=step,
+            event_id=event_id,
+            output_id=output_id,
             out_agent_id=out_agent_id,
             in_agent_id=candidate_in_agent,
-            outcome="executed",
+            outcome="executed" if swap_mode == "immediate" else "pending",
             flag_event=flag_event,
             handoff_tokens=handoff.estimated_tokens,
             handoff_cost_usd=handoff.estimated_cost_usd,
@@ -615,8 +641,10 @@ class ReplacementEngine:
         )
         self._decision_log.record(
             component="RE",
-            decision="replace_agent",
+            decision="replace_agent" if swap_mode == "immediate" else "replacement_pending",
             inputs={
+                "event_id": event_id,
+                "output_id": output_id,
                 "role_slot": effective_slot,
                 "out_agent_id": out_agent_id,
                 "in_agent_id": candidate_in_agent,
@@ -643,6 +671,7 @@ class ReplacementEngine:
         else:
             self._pending_by_slot[effective_slot] = _PendingBoundarySwap(
                 role_slot=effective_slot,
+                template_id=choice.template_id,
                 out_agent_id=out_agent_id,
                 in_agent_id=candidate_in_agent,
                 event_id=event.event_id,
@@ -650,6 +679,13 @@ class ReplacementEngine:
             )
 
         return event
+
+    def _activate(self, slot: str, agent_id: str, template_id: str) -> None:
+        self._used_templates.setdefault(slot, set()).add(template_id)
+        self._swaps_done += 1
+        self._slot_by_agent[agent_id] = slot
+        self._current_template_by_slot[slot] = template_id
+        self._current_template_by_agent[agent_id] = template_id
 
     def confirm_boundary_swap(self, out_agent_id: str, in_agent_id: str) -> None:
         """Finalize a boundary-deferred swap once the adapter applies it at a task boundary.
@@ -681,7 +717,16 @@ class ReplacementEngine:
                 f"in_agent_id={in_agent_id!r}"
             )
 
+        self._event_sink.confirm(matched_pending.event_id)
+        self._activate(matched_slot, in_agent_id, matched_pending.template_id)
         self._pending_by_slot.pop(matched_slot)
+        self._decision_log.record(
+            component="RE",
+            decision="replace_agent",
+            inputs={"event_id": matched_pending.event_id, "role_slot": matched_slot,
+                    "out_agent_id": out_agent_id, "in_agent_id": in_agent_id, "swap_mode": "boundary"},
+            justification=f"The adapter confirmed {in_agent_id} replaced {out_agent_id} at a task boundary.",
+        )
         self._rolling_window.reset(out_agent_id)
         self._active_post_swap[in_agent_id] = _PostSwapTracker(
             event_id=matched_pending.event_id,

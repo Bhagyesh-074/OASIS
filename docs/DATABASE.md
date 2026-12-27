@@ -4,6 +4,9 @@ Storage is SQLite (WAL mode, foreign_keys=ON) for structured records, plus appen
 Embeddings are stored as 384-float little-endian BLOBs from all-MiniLM-L6-v2. Free-form structures are TEXT holding JSON, validated at the application layer.
 
 Schema
+
+The numbered migrations in `src/oasis/db/schema` define the executable schema. Version 2 backfills memory task IDs from source runs and uses `legacy:<run_id>` for old attempts. It preserves historical sweep rows under `legacy` and leaves unknown swap modes and call IDs null. Each migration runs in a transaction with a foreign-key check before commit.
+
 ```sql
 -- ============ Benchmark definition ============
 CREATE TABLE task (
@@ -48,9 +51,13 @@ CREATE TABLE run (
   quality_composite REAL,
   compliant_all     INTEGER,            -- 0/1, derived
   manifest_json     TEXT NOT NULL,      -- git commit, model pins, lib versions, config hashes
-  UNIQUE (task_id, arm, seed, framework)
+  attempt_id TEXT NOT NULL UNIQUE,
+  retry_of_run_id TEXT REFERENCES run(run_id),
+  oracle_k INTEGER CHECK (oracle_k IS NULL OR (oracle_k BETWEEN 1 AND 5 AND arm = 'oracle')),
+  replay_session_id TEXT CHECK (replay_session_id IS NULL OR mode = 'replay')
 );
 CREATE INDEX idx_run_job ON run(job_id, arm);
+CREATE INDEX idx_run_cell ON run(job_id, task_id, arm, seed, framework, oracle_k, replay_session_id);
 
 -- ============ Configuration ============
 CREATE TABLE team_config (
@@ -75,7 +82,8 @@ CREATE TABLE agent_instance (
   temperature  REAL NOT NULL,
   active_from_step INTEGER NOT NULL,
   active_to_step   INTEGER,             -- NULL = active at run end
-  replaces_agent_id TEXT REFERENCES agent_instance(agent_id)
+  replaces_agent_id TEXT REFERENCES agent_instance(agent_id),
+  role_slot TEXT
 );
 CREATE INDEX idx_agent_run ON agent_instance(run_id);
 
@@ -87,12 +95,14 @@ CREATE TABLE agent_output (
   step         INTEGER NOT NULL,
   content      TEXT NOT NULL,
   content_sha  TEXT NOT NULL,
-  prompt_sha   TEXT NOT NULL,           -- join key into raw JSONL log
+  prompt_sha   TEXT NOT NULL,           -- request content hash
   purpose      TEXT NOT NULL CHECK (purpose IN ('productive','supervision')),
   tokens_in    INTEGER, tokens_out INTEGER,
   cost_usd     REAL, latency_ms INTEGER,
+  call_id TEXT,
   UNIQUE (run_id, agent_id, step)
 );
+CREATE UNIQUE INDEX idx_output_call ON agent_output(run_id, call_id);
 CREATE INDEX idx_output_run_step ON agent_output(run_id, step);
 
 -- Layers stored separately (FR-15): never collapse before storage
@@ -105,6 +115,7 @@ CREATE TABLE score (
   scorer_model TEXT, rubric_version TEXT,
   cost_usd     REAL DEFAULT 0,
   computed_at  TEXT NOT NULL,
+  details_json TEXT CHECK (details_json IS NULL OR layer = 'l3_verifier'),
   UNIQUE (output_id, layer)
 );
 
@@ -118,7 +129,8 @@ CREATE TABLE budget_event (
   projected    REAL, remaining REAL,
   model_before TEXT, model_after TEXT,
   justification TEXT NOT NULL,
-  created_at   TEXT NOT NULL
+  created_at   TEXT NOT NULL,
+  call_id TEXT
 );
 CREATE INDEX idx_budget_run_action ON budget_event(run_id, action);
 
@@ -127,21 +139,28 @@ CREATE TABLE replacement_event (
   run_id       TEXT NOT NULL REFERENCES run(run_id) ON DELETE CASCADE,
   step         INTEGER NOT NULL,
   out_agent_id TEXT NOT NULL REFERENCES agent_instance(agent_id),
-  in_agent_id  TEXT REFERENCES agent_instance(agent_id),   -- NULL when denied
+  in_agent_id  TEXT REFERENCES agent_instance(agent_id),   -- NULL until applied
   outcome      TEXT NOT NULL CHECK (outcome IN
-                 ('executed','denied_budget','denied_cap','unsupported_adapter')),
+                 ('executed','pending','cancelled','denied_budget','denied_cap','unsupported_adapter')),
   trigger_dimension TEXT NOT NULL,
   trigger_value REAL, threshold REAL, window_size INTEGER,
   handoff_tokens INTEGER, handoff_cost_usd REAL,
   quality_before REAL, quality_after REAL,   -- windowed means, for H4
   justification TEXT NOT NULL,
-  created_at   TEXT NOT NULL
+  created_at   TEXT NOT NULL,
+  template_id TEXT,
+  swap_mode TEXT CHECK (swap_mode IN ('immediate','boundary')),
+  candidate_agent_id TEXT,
+  output_id TEXT REFERENCES agent_output(output_id),
+  CHECK (outcome != 'pending' OR (swap_mode IS 'boundary' AND candidate_agent_id IS NOT NULL)),
+  CHECK (outcome = 'executed' OR in_agent_id IS NULL)
 );
 
 -- ============ Memory ============
 CREATE TABLE config_memory (
   mem_id       TEXT PRIMARY KEY,
   source_run_id TEXT NOT NULL REFERENCES run(run_id),
+  task_id TEXT NOT NULL REFERENCES task(task_id),
   domain       TEXT NOT NULL,
   statement    TEXT NOT NULL,
   embedding    BLOB NOT NULL,           -- 384 float32
@@ -179,7 +198,16 @@ CREATE TABLE injected_failure (
   severity     TEXT NOT NULL CHECK (severity IN ('subtle','moderate','gross')),
   detected     INTEGER NOT NULL DEFAULT 0,
   detected_at_step INTEGER,
-  detected_by_layer TEXT
+  detected_by_layer TEXT,
+  scope_key TEXT, original_sha256 TEXT, corrupted_sha256 TEXT,
+  mutation_detail TEXT, token_overlap REAL
+);
+CREATE TABLE injection_detection (
+  inj_id TEXT NOT NULL REFERENCES injected_failure(inj_id) ON DELETE CASCADE,
+  layer TEXT NOT NULL CHECK (layer IN ('l1_embed','l2_judge','l3_verifier')),
+  observation TEXT NOT NULL CHECK (observation IN ('detected','missed','unevaluated','inapplicable','failed')),
+  step INTEGER,
+  PRIMARY KEY (inj_id, layer)
 );
 CREATE INDEX idx_inj_type ON injected_failure(failure_type, detected);
 
@@ -189,8 +217,12 @@ CREATE TABLE oracle_sweep (
   seed         INTEGER NOT NULL,
   quality      REAL NOT NULL,
   cost_usd     REAL NOT NULL, tokens INTEGER, wall_ms INTEGER,
-  PRIMARY KEY (task_id, k, seed)
+  run_id TEXT UNIQUE REFERENCES run(run_id),
+  sweep_id TEXT NOT NULL,
+  PRIMARY KEY (sweep_id, task_id, k, seed, run_id)
 );
+
+CREATE UNIQUE INDEX idx_oracle_legacy ON oracle_sweep(sweep_id, task_id, k, seed) WHERE run_id IS NULL;
 
 CREATE TABLE judge_validation (
   jv_id        TEXT PRIMARY KEY,
@@ -200,15 +232,33 @@ CREATE TABLE judge_validation (
   human_a_id   TEXT NOT NULL, human_b_id TEXT NOT NULL,
   judge_score  REAL NOT NULL,
   judge_model  TEXT NOT NULL, rubric_version TEXT NOT NULL,
-  labelled_at  TEXT NOT NULL
+  labelled_at  TEXT NOT NULL,
+  label_type TEXT NOT NULL DEFAULT 'legacy_numeric'
+    CHECK (label_type IN ('legacy_numeric','binary','ordinal','continuous')),
+  labels_json TEXT
 );
 ```
 
+## Event and identity mappings
+
+| Source | SQLite record | API or event |
+| --- | --- | --- |
+| Runner | Each execution has its own run and attempt. A retry links to the preceding run. The job, task, arm, seed, framework, oracle size and replay session describe the condition. | Run detail exposes those IDs. A replay matrix shares one session ID. A standalone replay defaults to its run ID. |
+| Gateway and RBE | The call ID links accounting, admission, raw JSONL and the productive output. The role slot stays stable across agent instances. | `budget_event` carries the admission record. |
+| RTPM | One score per output and layer. L3 details hold verifier-specific JSON. | `score_computed` carries a single layer, its output ID and optional details. |
+| Replacement | A boundary request stores a candidate and remains pending until confirmed. The same event becomes executed with an incoming agent, or cancelled at teardown. Immediate swaps record execution on confirmation. | `replacement` carries the outcome and mode. `replacement_denied` carries the reason, including the budget decision name. |
+| Memory | `config_memory.task_id` must match the source run. | Retrieval can exclude a task across runs. |
+| Evaluation | Record each layer observation by injection ID. Keep the first positive layer in the legacy summary. Each oracle point links to a sweep and run. | Ground truth and blinded labels stay in evaluation storage. |
+
+The RBE decision `replacement_denied_budget` and the RE decision `replacement_aborted_budget` share one event ID. Count the `denied_budget` event once. Pending and cancelled requests do not count as executed or denied. A confirmed request retains its original trigger, template and handoff estimates.
+
+Typed labels use `labels_json` with `human_a`, `human_b` and `judge`. Binary values are booleans, ordinal values are integers and continuous values are floating-point numbers. Numeric columns retain their projections for existing analysis. Legacy numeric records can lack typed labels.
+
 Derived quantities
-oracle_k is the smallest k whose median quality lies within a documented tolerance (default 0.03) of the best median quality for that task; H1 and H5 are computed as regret against it. compliant_all is written at run finalisation by comparing totals against budget_json. Detection recall per failure type is COUNT(detected=1) / COUNT(*) grouped by failure_type and severity — reported disaggregated, never as a single aggregate, because a single number would be an artifact of the injection mix. replacement_suppression_rate is denied events over total flags, and is the primary interference statistic for the research question.
+oracle_k is the smallest k whose median quality lies within a documented tolerance (default 0.03) of the best median quality for that task; H1 and H5 are computed as regret against it. compliant_all is written at run finalisation by comparing totals against budget_json. Detection recall per failure type is COUNT(detected=1) / COUNT(*) grouped by failure_type and severity — reported disaggregated, never as a single aggregate, because a single number would be an artifact of the injection mix. replacement_suppression_rate is denied events over executed and denied events, and is the primary interference statistic for the research question.
 
 Raw log
-artifacts/llm_calls/{job_id}.jsonl, one object per call: {prompt_sha, run_id, agent_id, purpose, model, temperature, messages, response, tokens_in, tokens_out, cost_usd, latency_ms, ts}. This file is the replay cache and the reproducibility artifact; prompt_sha joins it to agent_output. Keys are scrubbed before release. Expected volume is roughly 40k–60k calls, a few hundred MB, gzipped for the artifact.
+artifacts/llm_calls/{job_id}.jsonl, one object per call: {call_id, prompt_sha, run_id, agent_id, purpose, model, temperature, messages, response, tokens_in, tokens_out, cost_usd, latency_ms, ts}. This file is the replay cache and the reproducibility artifact; call_id joins it to agent_output. A repeated prompt can have multiple calls. Keys are scrubbed before release. Expected volume is roughly 40k–60k calls, a few hundred MB, gzipped for the artifact.
 
 Operational notes
 SQLite handles the write volume comfortably at eight concurrent runs, but only with WAL enabled and a single writer connection; worker processes queue writes through an asyncio writer task rather than opening independent write connections. Migrations are plain numbered SQL files applied in order, since Alembic would be overhead for a project of this size. Nightly .backup copies go to artifacts/db_snapshots/.

@@ -1,5 +1,5 @@
 import React from 'react';
-import { Layers, CheckCircle2, AlertCircle } from 'lucide-react';
+import { Layers } from 'lucide-react';
 import { ScoreRecord } from '../types';
 
 interface LayeredScoresProps {
@@ -39,14 +39,13 @@ export const LayeredScores: React.FC<LayeredScoresProps> = ({ scores, finalCompo
                   <th className="py-2.5 px-3">Output / Score ID</th>
                   <th className="py-2.5 px-3">Layer</th>
                   <th className="py-2.5 px-3">Composite</th>
-                  <th className="py-2.5 px-3">Status</th>
+                  <th className="py-2.5 px-3">Verifier details</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/60">
-                {scores.map((sc, idx) => {
-                  const isPassing = sc.composite !== null && sc.composite >= 0.7;
+                {scores.map((sc) => {
                   return (
-                    <tr key={idx} className="hover:bg-slate-900/40 transition-colors">
+                    <tr key={sc.score_id} className="hover:bg-slate-900/40 transition-colors">
                       <td className="py-2.5 px-3 text-xs text-slate-400 font-mono">
                         {sc.output_id ? sc.output_id.substring(0, 10) + '...' : sc.score_id.substring(0, 10) + '...'}
                       </td>
@@ -67,15 +66,7 @@ export const LayeredScores: React.FC<LayeredScoresProps> = ({ scores, finalCompo
                         {sc.composite === null ? '—' : sc.composite.toFixed(3)}
                       </td>
                       <td className="py-2.5 px-3">
-                        {isPassing ? (
-                          <span className="inline-flex items-center gap-1 text-xs text-emerald-400">
-                            <CheckCircle2 className="w-3.5 h-3.5" /> Passing
-                          </span>
-                        ) : (
-                          <span className="inline-flex items-center gap-1 text-xs text-amber-400">
-                            <AlertCircle className="w-3.5 h-3.5" /> Flagged
-                          </span>
-                        )}
+                        {sc.details_json ? JSON.stringify(sc.details_json) : '—'}
                       </td>
                     </tr>
                   );

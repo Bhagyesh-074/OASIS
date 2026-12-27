@@ -73,7 +73,7 @@ class FakeAdmission:
         self.requests: list[tuple[int, float]] = []
 
     def request_handoff_budget(
-        self, estimated_tokens: int, estimated_cost_usd: float
+        self, estimated_tokens: int, estimated_cost_usd: float, *, event_id: str | None = None
     ) -> bool:
         self.requests.append((estimated_tokens, estimated_cost_usd))
         if self.allow:
@@ -468,10 +468,10 @@ class TestReplacementEngine:
             role_slot="worker-slot",
         )
         assert ev_1 is not None
-        assert ev_1.outcome == "executed"
+        assert ev_1.outcome == "pending"
         assert ev_1.swap_mode == "boundary"
         assert ev_1.in_agent_id is not None
-        assert engine.swaps_done == 1
+        assert engine.swaps_done == 0
         assert "worker-slot" in engine.pending_slots
         # Outgoing agent window must NOT reset until confirm_boundary_swap
         assert rw.window_scores("worker-slot") == [0.2, 0.25, 0.3]
@@ -493,10 +493,12 @@ class TestReplacementEngine:
         assert len(adapter.swap_calls) == swaps_before
 
         re_decisions = [r.decision for r in xai_sink.records if r.component == "RE"]
-        assert re_decisions == ["replace_agent", "replacement_already_pending"]
+        assert re_decisions == ["replacement_pending", "replacement_already_pending"]
 
         # Confirm boundary swap -> clears PENDING, resets outgoing agent window, starts H4 tracker
         engine.confirm_boundary_swap("worker-slot", ev_1.in_agent_id)
+        assert engine.swaps_done == 1
+        assert events.get(ev_1.event_id).outcome == "executed"
         assert engine.pending_slots == set()
         assert rw.window_scores("worker-slot") == []
 

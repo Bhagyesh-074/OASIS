@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Literal, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 ScoreLayer = Literal["l1_embed", "l2_judge", "l3_verifier"]
 
@@ -50,6 +50,7 @@ class ScoreRecord:
     scorer_model: str | None = None
     rubric_version: str | None = None
     cost_usd: float = 0.0
+    details_json: dict[str, Any] | None = None
     computed_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
 
     def __post_init__(self) -> None:
@@ -62,6 +63,8 @@ class ScoreRecord:
                 f"Unknown layer {self.layer!r}; "
                 f"must be one of {sorted(VALID_SCORE_LAYERS)}"
             )
+        if self.details_json is not None and self.layer != "l3_verifier":
+            raise ValueError("Verifier details require the L3 layer")
         if not isinstance(self.computed_at, str) or not self.computed_at.strip():
             raise ValueError("computed_at must not be blank")
 

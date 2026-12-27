@@ -126,30 +126,16 @@ export const App: React.FC = () => {
             ...previous,
           ]);
         } else if (type === 'replacement' || type === 'replacement_denied') {
+          if (!data.event_id || !data.outcome || data.run_id !== currentRunId) return;
+          const event = data as ReplacementEvent;
           setReplacements((previous) => [
-            {
-              event_id: data.event_id || `rep_${Date.now()}`,
-              run_id: currentRunId,
-              incumbent_agent: data.incumbent_agent,
-              replacement_candidate: data.replacement_candidate,
-              trigger_reason: data.trigger_reason,
-              outcome: data.outcome || (type === 'replacement_denied' ? 'denied_adapter' : 'executed'),
-              justification: data.justification || 'No justification was provided.',
-              timestamp: new Date().toISOString(),
-            },
-            ...previous,
+            event, ...previous.filter((item) => item.event_id !== event.event_id),
           ]);
-        } else if (type === 'score_computed' && data.layer) {
-          const layer = data.layer;
+        } else if (type === 'score_computed' && data.layer && data.score_id && data.output_id) {
+          if (data.run_id !== currentRunId) return;
+          const score = data as ScoreRecord;
           setScores((previous) => [
-            {
-              score_id: data.score_id || `sc_${Date.now()}`,
-              output_id: data.output_id,
-              layer,
-              composite: data.composite ?? null,
-              timestamp: new Date().toISOString(),
-            },
-            ...previous,
+            score, ...previous.filter((item) => item.score_id !== score.score_id),
           ]);
         } else if (type === 'run_completed') {
           setIsLiveConnected(false);

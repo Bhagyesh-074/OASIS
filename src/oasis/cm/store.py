@@ -52,16 +52,12 @@ class MemoryEntry:
 
     Note on schema
     --------------
-    ``task_id`` is an extra field NOT present in ``docs/DATABASE.md``'s
-    ``config_memory`` DDL; it is carried explicitly here so H5 retrieval-side
-    exclusion (``exclude_task_ids``) prevents same-task leakage. The ``db/``
-    owner must add a ``task_id TEXT NOT NULL`` column to ``config_memory``
-    before wiring SQLite persistence.
+    The source task ID permits retrieval to exclude the same task across runs.
     """
 
     mem_id: str
     source_run_id: str
-    task_id: str  # EXTRA FIELD (not in docs/DATABASE.md yet): required for H5 task exclusion
+    task_id: str
     domain: str
     statement: str
     embedding: list[float]

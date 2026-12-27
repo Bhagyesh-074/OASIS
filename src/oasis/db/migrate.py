@@ -101,14 +101,24 @@ def apply_migrations(
                     continue
 
                 sql_script = filepath.read_text(encoding="utf-8")
-                # executescript automatically executes PRAGMAs & DDL
-                conn.executescript(sql_script)
-
-                now_utc = datetime.datetime.now(datetime.UTC).isoformat()
-                conn.execute(
-                    "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?);",
-                    (version, filepath.name, now_utc),
-                )
+                # Rebuilding a parent table must not cascade deletes to its children.
+                # executescript commits any prior transaction, so start inside the script.
+                conn.execute("PRAGMA foreign_keys = OFF")
+                try:
+                    conn.executescript("BEGIN IMMEDIATE;\n" + sql_script)
+                    violation = conn.execute("PRAGMA foreign_key_check").fetchone()
+                    if violation is not None:
+                        raise sqlite3.IntegrityError(f"Invalid foreign key in {violation[0]}")
+                    conn.execute(
+                        "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?);",
+                        (version, filepath.name, datetime.datetime.now(datetime.UTC).isoformat()),
+                    )
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+                    raise
+                finally:
+                    conn.execute("PRAGMA foreign_keys = ON")
                 applied_names.append(filepath.name)
     finally:
         conn.close()

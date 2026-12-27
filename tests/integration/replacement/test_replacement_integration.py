@@ -218,7 +218,8 @@ class TestReplacementIntegration:
             step=2,
         )
         assert ag_ev is not None
-        assert ag_ev.outcome == "executed"
+        assert ag_ev.outcome == "pending"
+        assert ag_engine.swaps_done == 0
         assert ag_ev.swap_mode == "boundary"
         assert ag_ev.in_agent_id is not None
         assert len(ag_runnable.pending_swaps) == 1
@@ -248,5 +249,7 @@ class TestReplacementIntegration:
         assert applied[0]["in_agent"] == ag_ev.in_agent_id
         ag_engine.confirm_boundary_swap("worker", ag_ev.in_agent_id)
         assert ag_engine.pending_slots == set()
+        assert ag_engine.swaps_done == 1
+        assert ag_sink.get(ag_ev.event_id).outcome == "executed"
         assert rw.window_scores("worker") == []
         assert_all_justified(xai_sink.records)

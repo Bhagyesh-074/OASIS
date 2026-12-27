@@ -87,6 +87,7 @@ class JSONLSink:
         tokens_out: int,
         cost_usd: float,
         latency_ms: float,
+        call_id: str | None = None,
         run_id: str = "",
         agent_id: str = "",
         purpose: str = "productive",
@@ -129,6 +130,7 @@ class JSONLSink:
         """
         record: dict[str, Any] = {
             "prompt_sha": prompt_sha,
+            "call_id": call_id,
             "run_id": run_id,
             "agent_id": agent_id,
             "purpose": purpose,
@@ -184,6 +186,7 @@ class JSONLSink:
             tokens_out=usage.get("completion_tokens", 0),
             cost_usd=response.get("cost_usd", 0.0),
             latency_ms=response.get("latency_ms", 0.0),
+            call_id=request.get("call_id"),
             run_id=request.get("run_id", ""),
             agent_id=request.get("agent_id", ""),
             purpose=request.get("purpose", "productive"),
