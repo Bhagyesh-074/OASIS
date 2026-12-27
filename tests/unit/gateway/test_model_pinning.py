@@ -18,6 +18,7 @@ from oasis.gateway.litellm_hooks import (
     pre_call_hook,
     validate_model_pinning,
 )
+from oasis.xai.decision_log import DecisionLog, InMemorySink
 
 
 @pytest.fixture
@@ -81,7 +82,11 @@ class TestGatewayModelPinningEnforcement:
     ) -> None:
         """Gateway.call rejects unpinned model before execution and leaves sink empty."""
         fake = FakeLLM()
-        gw = Gateway(sink=sink, llm=fake)
+        gw = Gateway(
+            sink=sink,
+            llm=fake,
+            decision_log=DecisionLog(run_id="", sink=InMemorySink()),
+        )
 
         with pytest.raises(UnpinnedModelError, match="NFR-5"):
             gw.call(
@@ -105,7 +110,11 @@ class TestGatewayModelPinningEnforcement:
             response={"content": "hello from pinned model", "usage": {"prompt_tokens": 5, "completion_tokens": 5}},
         )
 
-        gw = Gateway(sink=sink, llm=fake)
+        gw = Gateway(
+            sink=sink,
+            llm=fake,
+            decision_log=DecisionLog(run_id="", sink=InMemorySink()),
+        )
         resp = gw.call(model=model, messages=[{"role": "user", "content": "hello"}])
         assert resp["content"] == "hello from pinned model"
         assert gw.call_count == 1

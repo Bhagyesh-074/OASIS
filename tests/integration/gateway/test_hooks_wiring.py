@@ -19,6 +19,7 @@ from oasis.gateway._hash import hash_request
 from oasis.gateway.fake_llm import FakeLLM, FakeLLMCallError, FakeLLMError
 from oasis.gateway.jsonl_sink import JSONLSink
 from oasis.gateway.litellm_hooks import Gateway, GatewayHaltError
+from oasis.xai.decision_log import DecisionLog, InMemorySink
 
 # ------------------------------------------------------------------
 # Fixtures
@@ -57,7 +58,13 @@ def fake_llm() -> FakeLLM:
 
 @pytest.fixture
 def gateway(sink: JSONLSink, fake_llm: FakeLLM) -> Gateway:
-    return Gateway(sink=sink, llm=fake_llm, run_id="test-run-1", agent_id="agent-a")
+    return Gateway(
+        sink=sink,
+        llm=fake_llm,
+        run_id="test-run-1",
+        agent_id="agent-a",
+        decision_log=DecisionLog(run_id="test-run-1", sink=InMemorySink()),
+    )
 
 
 # ==================================================================
@@ -112,7 +119,11 @@ class TestFullCallFlow:
     ) -> None:
         """Un-scripted (fallback) calls are also recorded in the sink."""
         fake = FakeLLM()  # no scripts, fallback enabled
-        gw = Gateway(sink=sink, llm=fake)
+        gw = Gateway(
+            sink=sink,
+            llm=fake,
+            decision_log=DecisionLog(run_id="", sink=InMemorySink()),
+        )
         gw.call(model="some-model", messages=[{"role": "user", "content": "hi"}])
 
         lines = log_path.read_text(encoding="utf-8").strip().splitlines()
@@ -168,7 +179,11 @@ class TestCallCounter:
             messages=MSGS,
             response=FakeLLMError(error_type="timeout"),
         )
-        gw = Gateway(sink=sink, llm=fake)
+        gw = Gateway(
+            sink=sink,
+            llm=fake,
+            decision_log=DecisionLog(run_id="", sink=InMemorySink()),
+        )
 
         with pytest.raises(FakeLLMCallError):
             gw.call(model=MODEL, messages=MSGS)
@@ -185,6 +200,7 @@ class TestCallCounter:
             sink=sink,
             llm=fake,
             admission_fn=lambda _: {"verdict": "halt"},
+            decision_log=DecisionLog(run_id="", sink=InMemorySink()),
         )
 
         with pytest.raises(GatewayHaltError):
@@ -263,7 +279,12 @@ class TestAccountingAccuracy:
         """Purpose tag (FR-9, ADR-006) is recorded in the JSONL record."""
         fake = FakeLLM()
         fake.script(model=MODEL, messages=MSGS, response=SCRIPTED_RESPONSE)
-        gw = Gateway(sink=sink, llm=fake, purpose="supervision")
+        gw = Gateway(
+            sink=sink,
+            llm=fake,
+            purpose="supervision",
+            decision_log=DecisionLog(run_id="", sink=InMemorySink()),
+        )
         gw.call(model=MODEL, messages=MSGS)
 
         record = json.loads(log_path.read_text(encoding="utf-8").strip())
@@ -316,6 +337,7 @@ class TestHaltVerdict:
             sink=sink,
             llm=fake,
             admission_fn=lambda _: {"verdict": "halt"},
+            decision_log=DecisionLog(run_id="", sink=InMemorySink()),
         )
         with pytest.raises(GatewayHaltError, match="halt"):
             gw.call(model=MODEL, messages=MSGS)
@@ -329,6 +351,7 @@ class TestHaltVerdict:
             sink=sink,
             llm=fake,
             admission_fn=lambda _: {"verdict": "halt"},
+            decision_log=DecisionLog(run_id="", sink=InMemorySink()),
         )
         with pytest.raises(GatewayHaltError):
             gw.call(model=MODEL, messages=MSGS)
@@ -341,6 +364,7 @@ class TestHaltVerdict:
             sink=sink,
             llm=fake,
             admission_fn=lambda _: {"verdict": "halt"},
+            decision_log=DecisionLog(run_id="", sink=InMemorySink()),
         )
         with pytest.raises(GatewayHaltError) as exc_info:
             gw.call(model=MODEL, messages=MSGS)
@@ -416,4 +440,3 @@ class TestModuleLevelFunctions:
         assert record["run_id"] == "test-run-standalone"
         assert record["agent_id"] == "agent-standalone"
         assert record["purpose"] == "supervision"
-

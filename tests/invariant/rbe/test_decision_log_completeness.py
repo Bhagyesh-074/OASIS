@@ -13,12 +13,10 @@ import pytest
 from oasis.gateway.fake_llm import FakeLLM
 from oasis.gateway.jsonl_sink import JSONLSink
 from oasis.gateway.litellm_hooks import Gateway
+from oasis.rbe.admission import AdmissionController, handle_halt
 from oasis.rbe.budget import Budget, BudgetState
-from oasis.rbe.decision_log_client import (
-    clear_decision_log,
-    get_decision_log,
-)
 from oasis.rbe.reducer import TeamReducer
+from oasis.xai.decision_log import DecisionLog, InMemorySink, assert_all_justified
 
 
 @pytest.fixture
@@ -26,24 +24,20 @@ def sink(tmp_path: Path) -> JSONLSink:
     return JSONLSink(tmp_path / "decision_log_test.jsonl")
 
 
-@pytest.fixture(autouse=True)
-def clean_decision_log() -> None:
-    clear_decision_log()
-    yield
-    clear_decision_log()
-
-
 class TestDecisionLogCompleteness:
     """FR-24 invariant test: Zero decision_log records with empty justification, all component == 'RBE'."""
 
     def test_full_pipeline_reduction_to_admission_to_halt(self, sink: JSONLSink) -> None:
-        """Run full flow: reduction -> admission (allow) -> admission (halt).
+        """Run full flow: reduction -> admission (allow) -> admission (halt) -> run_halt.
 
         Asserts that:
-        1. Both reduction and admission decisions are logged.
-        2. Zero decisions have empty or missing justification.
-        3. Every single decision from RBE/Gateway has component == 'RBE'.
+        1. Both reduction and admission decisions are logged via oasis.xai.DecisionLog.
+        2. Zero decisions have empty or missing justification (assert_all_justified).
+        3. Every single decision from RBE has component == 'RBE'.
         """
+        xai_sink = InMemorySink()
+        xai_log = DecisionLog(run_id="run-decisions-1", sink=xai_sink)
+
         # 1. Reduction Phase: team of 3 roles forced to reduce with a tight call/token budget
         initial_team = [
             {"role": "researcher", "description": "Gathers background information"},
@@ -59,7 +53,7 @@ class TestDecisionLogCompleteness:
             max_calls=1,  # Allows 1 call total during execution
         )
 
-        reducer = TeamReducer()
+        reducer = TeamReducer(decision_log=xai_log)
         reduced_team, reduction_log = reducer.reduce(initial_team, budget)
 
         # Confirm reduction occurred
@@ -79,25 +73,43 @@ class TestDecisionLogCompleteness:
             response={"content": "draft v1", "usage": {"prompt_tokens": 10, "completion_tokens": 10}, "cost_usd": 0.0002},
         )
 
+        controller = AdmissionController(
+            budget_state,
+            run_id="run-decisions-1",
+            decision_log=xai_log,
+        )
         gw = Gateway(
             sink=sink,
             llm=fake,
             budget_state=budget_state,
+            admission_controller=controller,
             return_on_halt=True,
             run_id="run-decisions-1",
+            decision_log=xai_log,
         )
 
         # Call 1: should be admitted and logged as admit_allow
         res_1 = gw.call(model=model, messages=msgs_1, outputs_so_far=[])
         assert res_1["_verdict"] == "allow"
 
-        # Call 2: budget exhausted (max_calls was 1), should halt and be logged as admit_halt & run_halt
+        # Call 2: budget exhausted (max_calls was 1), should halt and be logged as admit_halt
         res_2 = gw.call(model=model, messages=msgs_2, outputs_so_far=[{"content": "draft v1"}])
         assert res_2["status"] == "halted_budget"
 
+        # Verify handle_halt logs run_halt through injected DecisionLog
+        halt_res = handle_halt(
+            outputs=[{"content": "draft v1"}],
+            run_id="run-decisions-1",
+            budget_event=controller.events[-1],
+            decision_log=xai_log,
+        )
+        assert halt_res["status"] == "halted_budget"
+
         # 3. Decision Log Verification (FR-24 Invariant)
-        decisions = get_decision_log()
-        assert len(decisions) >= 3  # At least: reduce_merge, admit_allow, admit_halt, run_halt
+        decisions = xai_sink.records
+        assert len(decisions) >= 4  # reduce_merge(s), admit_allow, admit_halt, run_halt
+
+        assert_all_justified(decisions)
 
         decision_names = [d.decision for d in decisions]
         assert "reduce_merge" in decision_names
@@ -121,20 +133,23 @@ class TestDecisionLogCompleteness:
 
     def test_zero_decisions_with_empty_justification_enforced_by_schema(self) -> None:
         """Attempting to log a decision with an empty justification raises ValueError."""
-        from oasis.rbe.decision_log_client import log_decision
+        xai_sink = InMemorySink()
+        xai_log = DecisionLog(run_id="run-validation", sink=xai_sink)
 
-        with pytest.raises(ValueError, match="justification must never be empty"):
-            log_decision(
+        with pytest.raises(ValueError, match="justification"):
+            xai_log.record(
                 component="RBE",
                 decision="test_decision",
                 inputs={"foo": "bar"},
                 justification="",
             )
 
-        with pytest.raises(ValueError, match="justification must never be empty"):
-            log_decision(
+        with pytest.raises(ValueError, match="justification"):
+            xai_log.record(
                 component="RBE",
                 decision="test_decision",
                 inputs={"foo": "bar"},
                 justification="   ",
             )
+
+        assert len(xai_sink.records) == 0

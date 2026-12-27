@@ -14,6 +14,7 @@ from oasis.gateway.fake_llm import FakeLLM
 from oasis.gateway.jsonl_sink import JSONLSink
 from oasis.gateway.litellm_hooks import Gateway
 from oasis.rbe.budget import Budget, BudgetState
+from oasis.xai.decision_log import DecisionLog, InMemorySink
 
 
 @pytest.fixture
@@ -62,6 +63,7 @@ class TestHaltBehaviorWithTinyBudget:
             budget_state=budget_state,
             return_on_halt=True,
             run_id="run-halt-test-1",
+            decision_log=DecisionLog(run_id="run-halt-test-1", sink=InMemorySink()),
         )
 
         outputs_so_far: list[dict[str, str]] = []
@@ -103,6 +105,7 @@ class TestHaltBehaviorWithTinyBudget:
             budget_state=budget_state,
             return_on_halt=True,
             run_id="run-zero-budget",
+            decision_log=DecisionLog(run_id="run-zero-budget", sink=InMemorySink()),
         )
 
         prior_outputs = [{"id": "fallback-output", "score": 0.5}]
@@ -136,7 +139,13 @@ class TestHaltBehaviorWithTinyBudget:
             response={"content": "ok", "usage": {"prompt_tokens": 5, "completion_tokens": 5}, "cost_usd": 0.0001},
         )
 
-        gw = Gateway(sink=sink, llm=fake, budget_state=budget_state, return_on_halt=True)
+        gw = Gateway(
+            sink=sink,
+            llm=fake,
+            budget_state=budget_state,
+            return_on_halt=True,
+            decision_log=DecisionLog(run_id="", sink=InMemorySink()),
+        )
 
         gw.call(model=model, messages=[{"role": "user", "content": "first"}])
         gw.call(model=model, messages=[{"role": "user", "content": "second"}])

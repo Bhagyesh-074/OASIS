@@ -25,6 +25,7 @@ from oasis.gateway.fake_llm import FakeLLM
 from oasis.gateway.jsonl_sink import JSONLSink
 from oasis.rbe.budget import Budget
 from oasis.tce.types import Estimate, SubScores
+from oasis.xai.decision_log import InMemorySink, assert_all_justified
 
 
 @pytest.fixture
@@ -41,6 +42,31 @@ def runner_env(tmp_path: Path) -> tuple[Database, BenchmarkRunner]:
         fake_llm=FakeLLM(),
     )
     return db, runner
+
+
+@pytest.mark.asyncio
+async def test_runner_shares_decision_log_for_planning_and_execution(
+    runner_env: tuple[Database, BenchmarkRunner], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db, runner = runner_env
+    task = TaskRecord(
+        task_id="shared_log", domain="code_generation", source="mbpp",
+        statement="Write a parser", split="eval",
+    )
+    db.insert_task(task)
+    sink = InMemorySink()
+    monkeypatch.setattr("oasis.eval.runner.InMemorySink", lambda: sink)
+    result = await runner.run_task(
+        task, arm="rbe_only", seed=1,
+        budget=Budget(max_tokens=40000, max_cost_usd=1, max_wall_seconds=120, max_calls=20),
+    )
+    assert result.status == "completed"
+    assert all(record.run_id == result.run_id for record in sink.records)
+    assert_all_justified(sink.records)
+    names = [record.decision for record in sink.records]
+    assert "reduce_merge" in names
+    assert "admit_allow" in names
+    assert names.index("reduce_merge") < names.index("admit_allow")
 
 
 @pytest.mark.asyncio

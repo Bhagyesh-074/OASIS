@@ -9,6 +9,21 @@ from oasis.rbe.reducer import TeamReducer
 class TestTeamReducer:
     """TeamReducer — cost projection and iterative merge/prune."""
 
+    def test_null_and_zero_cost_and_time_estimates(self) -> None:
+        reducer = TeamReducer()
+        role = {"est_tokens": 1000, "est_cost_usd": None, "est_wall_seconds": None}
+        fallback = reducer.project_cost([{**role, "cost_usd": None, "wall_seconds": None}])
+        assert fallback["max_cost_usd"] == 0.01
+        assert fallback["max_wall_seconds"] == 10.0
+
+        for values in (
+            {"cost_usd": 0, "wall_seconds": 0},
+            {"est_cost_usd": 0, "est_wall_seconds": 0, "cost_usd": 1, "wall_seconds": 1},
+        ):
+            projected = reducer.project_cost([{**role, **values}])
+            assert projected["max_cost_usd"] == 0
+            assert projected["max_wall_seconds"] == 0
+
     def test_no_reduction_when_within_budget(self) -> None:
         """Team that already fits → returned unchanged, empty log."""
         team = [
@@ -54,4 +69,3 @@ class TestTeamReducer:
         assert len(reduction_log) == 3
         for entry in reduction_log:
             assert entry["binding_constraint"] == "max_tokens"
-

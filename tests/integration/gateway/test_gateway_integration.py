@@ -7,6 +7,7 @@ from typing import Any
 from oasis.gateway.fake_llm import FakeLLM
 from oasis.gateway.jsonl_sink import JSONLSink
 from oasis.gateway.litellm_hooks import Gateway
+from oasis.xai.decision_log import DecisionLog, InMemorySink
 
 
 class TestGatewayIntegration:
@@ -58,6 +59,7 @@ class TestGatewayIntegration:
             run_id="run-int-1",
             agent_id="agent-int-1",
             purpose="productive",
+            decision_log=DecisionLog(run_id="run-int-1", sink=InMemorySink()),
         )
 
         assert gw.call_count == 0
@@ -96,4 +98,3 @@ class TestGatewayIntegration:
         assert budget_state.records[0]["tokens"] == 13
         assert budget_state.records[0]["cost_usd"] == 0.00013
         assert budget_state.records[0]["calls"] == 1
-

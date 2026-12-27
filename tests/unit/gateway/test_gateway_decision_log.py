@@ -1,0 +1,256 @@
+"""Unit tests for Gateway run-level DecisionLog wiring (FR-24).
+
+All tests are offline and deterministic using FakeLLM — no network, no API keys.
+Verifies:
+- One run-level DecisionLog passed to Gateway captures every RBE admission verdict
+  (allow, downgrade, truncate, halt), handle_halt (run_halt), NFR-5 unpinned model
+  rejection, plus direct check_kill_switch / check_spend_ceiling calls sharing it.
+- Zero records leak into the deprecated rbe.decision_log_client shim.
+- Sealing the run's DecisionLog blocks subsequent Gateway.call invocations with
+  RuntimeError before any model execution or bypass can occur.
+"""
+
+from __future__ import annotations
+
+import warnings
+from pathlib import Path
+
+import pytest
+
+from oasis.gateway.fake_llm import FakeLLM
+from oasis.gateway.jsonl_sink import JSONLSink
+from oasis.gateway.litellm_hooks import (
+    Gateway,
+    UnpinnedModelError,
+    pre_call_hook,
+)
+from oasis.rbe.admission import check_kill_switch, check_spend_ceiling
+from oasis.rbe.budget import Budget, BudgetState
+from oasis.rbe.decision_log_client import clear_decision_log, get_decision_log
+from oasis.xai.decision_log import DecisionLog, InMemorySink, assert_all_justified
+
+MODEL = "gpt-4o-2024-08-06"
+DOWNGRADED_MODEL = "gpt-4o-mini"
+
+
+class TestGatewayDecisionLog:
+    """Verify Gateway holds and passes one run-level DecisionLog (FR-24)."""
+
+    def test_requires_decision_log_constructor_arg(self, tmp_path: Path) -> None:
+        """Gateway must reject construction without an explicit decision_log."""
+        sink = JSONLSink(tmp_path / "missing_log.jsonl")
+        with pytest.raises(TypeError, match="decision_log"):
+            Gateway(sink=sink, llm=FakeLLM())  # type: ignore[call-arg]
+
+    def test_all_verdicts_halt_unpinned_and_ceiling_land_in_shared_sink(
+        self, tmp_path: Path
+    ) -> None:
+        """Every decision path writes component='RBE' with non-empty justification to shared sink."""
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            clear_decision_log()
+            shim_log = get_decision_log()
+
+        run_id = "run-gw-shared-1"
+        xai_sink = InMemorySink()
+        decision_log = DecisionLog(run_id=run_id, sink=xai_sink)
+
+        # 1. allow -> 2. downgrade -> 3. halt (+ run_halt) using BudgetState + Gateway
+        # Default short prompt projects ~110 tokens and $0.0011 on gpt-4o-2024-08-06.
+        # Set cost=0.0020 so call 1 allows (0.0011 <= 70% of 0.0020 = 0.0014) and consumes
+        # $0.0007 -> leaving $0.0013 so call 2 downgrades (0.0011 > 70% of 0.0013 = 0.00091),
+        # and max_calls=2 so call 3 halts and triggers handle_halt.
+        budget_allow_dg_halt = Budget(
+            max_tokens=10_000,
+            max_cost_usd=0.0020,
+            max_wall_seconds=60.0,
+            max_calls=2,
+        )
+        state_1 = BudgetState(budget_allow_dg_halt)
+        msgs = [{"role": "user", "content": "hello"}]
+        fake_1 = FakeLLM()
+        fake_1.script(
+            model=MODEL,
+            messages=msgs,
+            response={
+                "content": "allowed response",
+                "usage": {"prompt_tokens": 5, "completion_tokens": 5},
+                "cost_usd": 0.0007,
+            },
+        )
+        fake_1.script(
+            model=DOWNGRADED_MODEL,
+            messages=msgs,
+            response={
+                "content": "downgraded response",
+                "usage": {"prompt_tokens": 5, "completion_tokens": 5},
+                "cost_usd": 0.0001,
+            },
+        )
+
+        gw_1 = Gateway(
+            sink=JSONLSink(tmp_path / "gw1.jsonl"),
+            llm=fake_1,
+            budget_state=state_1,
+            return_on_halt=True,
+            run_id=run_id,
+            decision_log=decision_log,
+        )
+        assert gw_1.decision_log is decision_log
+
+        r_allow = gw_1.call(model=MODEL, messages=msgs, outputs_so_far=[])
+        assert r_allow["_verdict"] == "allow"
+
+        r_downgrade = gw_1.call(
+            model=MODEL,
+            messages=msgs,
+            outputs_so_far=[{"content": r_allow["content"]}],
+        )
+        assert r_downgrade["_verdict"] == "downgrade"
+
+        r_halt = gw_1.call(
+            model=MODEL,
+            messages=msgs,
+            outputs_so_far=[{"content": r_allow["content"]}],
+        )
+        assert r_halt["status"] == "halted_budget"
+
+        # Separate Gateway sharing the SAME run DecisionLog to exercise TRUNCATE:
+        # 110 projected tokens > 80% of 130 remaining tokens (= 104), while cost is ample.
+        state_trunc = BudgetState(
+            Budget(
+                max_tokens=130,
+                max_cost_usd=1.0,
+                max_wall_seconds=60.0,
+                max_calls=5,
+            )
+        )
+        fake_2 = FakeLLM()
+        fake_2.script(
+            model=MODEL,
+            messages=msgs,
+            response={
+                "content": "truncated response",
+                "usage": {"prompt_tokens": 5, "completion_tokens": 5},
+                "cost_usd": 0.0001,
+            },
+        )
+        gw_2 = Gateway(
+            sink=JSONLSink(tmp_path / "gw2.jsonl"),
+            llm=fake_2,
+            budget_state=state_trunc,
+            run_id=run_id,
+            decision_log=decision_log,
+        )
+        r_trunc = gw_2.call(model=MODEL, messages=msgs)
+        assert r_trunc["_verdict"] == "truncate"
+
+        # Unpinned model rejection (NFR-5) through Gateway also writes to DecisionLog
+        with pytest.raises(UnpinnedModelError, match="NFR-5"):
+            gw_1.call(model="gpt-4o-latest", messages=msgs)
+
+        # Direct runner/API calls to check_spend_ceiling and check_kill_switch with shared log
+        assert check_spend_ceiling(10.0, 10.0, decision_log=decision_log, run_id=run_id)
+        assert check_kill_switch(12.0, 10.0, decision_log=decision_log, run_id=run_id)
+
+        records = xai_sink.records
+        decisions = [r.decision for r in records]
+        assert decisions == [
+            "admit_allow",
+            "admit_downgrade",
+            "admit_halt",
+            "run_halt",
+            "admit_truncate",
+            "reject_unpinned_model",
+            "spend_ceiling_reached",
+            "global_kill_switch_halt",
+        ]
+        assert all(r.run_id == run_id for r in records)
+        assert all(r.component == "RBE" for r in records)
+        assert_all_justified(records)
+
+        # Nothing landed in the deprecated global shim log
+        assert len(shim_log) == 0
+        # Sealing does NOT happen inside Gateway
+        assert not decision_log.sealed
+
+    def test_gateway_call_after_seal_raises_and_blocks_execution(
+        self, tmp_path: Path
+    ) -> None:
+        """Calling Gateway.call after decision_log.seal() raises RuntimeError without bypassing."""
+        xai_sink = InMemorySink()
+        decision_log = DecisionLog(run_id="run-seal-test", sink=xai_sink)
+        state = BudgetState(
+            Budget(
+                max_tokens=10_000,
+                max_cost_usd=1.0,
+                max_wall_seconds=60.0,
+                max_calls=5,
+            )
+        )
+        fake = FakeLLM()
+        msgs = [{"role": "user", "content": "hello"}]
+        fake.script(
+            model=MODEL,
+            messages=msgs,
+            response={
+                "content": "before seal",
+                "usage": {"prompt_tokens": 5, "completion_tokens": 5},
+                "cost_usd": 0.0001,
+            },
+        )
+        jsonl_path = tmp_path / "seal_calls.jsonl"
+        gw = Gateway(
+            sink=JSONLSink(jsonl_path),
+            llm=fake,
+            budget_state=state,
+            run_id="run-seal-test",
+            decision_log=decision_log,
+        )
+
+        # Before sealing, normal call works and records 1 decision
+        res = gw.call(model=MODEL, messages=msgs)
+        assert res["content"] == "before seal"
+        assert gw.call_count == 1
+        assert len(xai_sink.records) == 1
+
+        # Caller (run lifecycle owner) seals the log on completion
+        decision_log.seal()
+        assert decision_log.sealed
+
+        # Subsequent Gateway.call raises RuntimeError and never hits FakeLLM or JSONLSink
+        with pytest.raises(RuntimeError, match="sealed"):
+            gw.call(model=MODEL, messages=msgs)
+
+        # Unpinned model after seal also raises RuntimeError before logging/execution
+        with pytest.raises(RuntimeError, match="sealed"):
+            gw.call(model="gpt-4o-latest", messages=msgs)
+
+        # No bypass: FakeLLM call count, Gateway call_count, JSONLSink, and BudgetState unchanged
+        assert gw.call_count == 1
+        assert fake.call_count == 1
+        assert state.calls == 1
+        assert len(jsonl_path.read_text(encoding="utf-8").strip().splitlines()) == 1
+        assert len(xai_sink.records) == 1
+
+    def test_pre_call_hook_forwards_optional_decision_log(self) -> None:
+        """Standalone pre_call_hook forwards injected decision_log to AdmissionController."""
+        xai_sink = InMemorySink()
+        decision_log = DecisionLog(run_id="run-hook-fwd", sink=xai_sink)
+        state = BudgetState(
+            Budget(
+                max_tokens=10_000,
+                max_cost_usd=1.0,
+                max_wall_seconds=60.0,
+                max_calls=5,
+            )
+        )
+        verdict = pre_call_hook(
+            {"model": MODEL, "messages": [{"role": "user", "content": "ping"}]},
+            run_budget_state=state,
+            decision_log=decision_log,
+        )
+        assert verdict.verdict == "allow"
+        assert len(xai_sink.records) == 1
+        assert xai_sink.records[0].decision == "admit_allow"
+        assert_all_justified(xai_sink.records)

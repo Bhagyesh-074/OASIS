@@ -14,6 +14,7 @@ from oasis.gateway.fake_llm import FakeLLM
 from oasis.gateway.jsonl_sink import JSONLSink
 from oasis.gateway.litellm_hooks import Gateway
 from oasis.rbe.budget import Budget, BudgetState
+from oasis.xai.decision_log import DecisionLog, InMemorySink
 
 
 @pytest.fixture
@@ -40,7 +41,12 @@ class TestCallCountReconciliation:
             response={"content": "pong", "usage": {"prompt_tokens": 5, "completion_tokens": 5}},
         )
 
-        gw = Gateway(sink=sink, llm=fake, budget_state=budget_state)
+        gw = Gateway(
+            sink=sink,
+            llm=fake,
+            budget_state=budget_state,
+            decision_log=DecisionLog(run_id="", sink=InMemorySink()),
+        )
 
         for _ in range(3):
             gw.call(model="gpt-4o", messages=[{"role": "user", "content": "ping"}])
@@ -74,7 +80,12 @@ class TestAccountingReconciliation:
             response={"content": "res b", "usage": {"prompt_tokens": 20, "completion_tokens": 30}, "cost_usd": 0.00050, "latency_ms": 40.0},
         )
 
-        gw = Gateway(sink=sink, llm=fake, budget_state=budget_state)
+        gw = Gateway(
+            sink=sink,
+            llm=fake,
+            budget_state=budget_state,
+            decision_log=DecisionLog(run_id="", sink=InMemorySink()),
+        )
         gw.call(model="gpt-4o", messages=[{"role": "user", "content": "a"}])
         gw.call(model="gpt-4o", messages=[{"role": "user", "content": "b"}])
 
@@ -103,7 +114,12 @@ class TestAccountingReconciliation:
             response={"content": "evaluation", "usage": {"prompt_tokens": 50, "completion_tokens": 25}, "cost_usd": 0.00075},
         )
 
-        gw = Gateway(sink=sink, llm=fake, budget_state=budget_state)
+        gw = Gateway(
+            sink=sink,
+            llm=fake,
+            budget_state=budget_state,
+            decision_log=DecisionLog(run_id="", sink=InMemorySink()),
+        )
         gw.call(
             model="gpt-4o",
             messages=[{"role": "user", "content": "supervise"}],

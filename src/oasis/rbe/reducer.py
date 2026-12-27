@@ -16,7 +16,7 @@ from collections.abc import Callable
 from typing import Any
 
 from oasis.rbe.budget import Budget, BudgetDimension
-from oasis.rbe.decision_log_client import log_decision
+from oasis.xai.decision_log import DecisionLog, InMemorySink
 
 # ------------------------------------------------------------------
 # Netra's TCE Interface Contract (Role Semantic Similarity)
@@ -95,6 +95,7 @@ class TeamReducer:
         *,
         similarity_fn: Callable[[Any, Any], float] | None = None,
         merge_fn: Callable[[dict[str, Any], dict[str, Any]], dict[str, Any]] | None = None,
+        decision_log: DecisionLog | None = None,
     ) -> None:
         """Initialise with optional historical per-role token estimates.
 
@@ -109,10 +110,23 @@ class TeamReducer:
         merge_fn:
             Pluggable role merger function ``merge(role_a, role_b) -> merged_role``.
             Defaults to ``self._default_merge``.
+        decision_log:
+            Optional injected :class:`~oasis.xai.decision_log.DecisionLog`
+            for recording FR-24 reduction decisions.
         """
         self._estimates = per_role_token_estimates or {}
         self._similarity_fn = similarity_fn or default_role_similarity
         self._merge_fn = merge_fn or self._default_merge
+        self._decision_log = (
+            decision_log
+            if decision_log is not None
+            else DecisionLog(run_id="", sink=InMemorySink())
+        )
+
+    @property
+    def decision_log(self) -> DecisionLog:
+        """The :class:`~oasis.xai.decision_log.DecisionLog` used by this reducer."""
+        return self._decision_log
 
     def _extract_role_metrics(self, role: dict[str, Any]) -> tuple[int, float, float, int]:
         """Extract (tokens, cost_usd, wall_seconds, calls) for a role."""
@@ -263,8 +277,20 @@ class TeamReducer:
         self,
         team: list[dict[str, Any]],
         budget: Any,
+        *,
+        decision_log: DecisionLog | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """Reduce *team* until the projection fits within *budget*.
+
+        Parameters
+        ----------
+        team:
+            Proposed team list of role dicts.
+        budget:
+            :class:`~oasis.rbe.budget.Budget` or matching dict.
+        decision_log:
+            Optional per-call :class:`~oasis.xai.decision_log.DecisionLog`
+            override for recording FR-24 reduction decisions.
 
         Returns
         -------
@@ -278,6 +304,7 @@ class TeamReducer:
         BudgetInfeasibleError
             If even after all possible reductions, the team cannot satisfy the budget.
         """
+        active_log = decision_log if decision_log is not None else self._decision_log
         b = self._ensure_budget(budget)
         current_team = [dict(r) for r in team]
         reduction_log: list[dict[str, Any]] = []
@@ -296,7 +323,7 @@ class TeamReducer:
                     f"No team of size >=1 fits budget: {binding} projected={projected[binding]} "
                     f"> limit={b.limit(binding)}"
                 )
-                log_decision(
+                active_log.record(
                     component="RBE",
                     decision="reduce_infeasible",
                     inputs={
@@ -324,6 +351,10 @@ class TeamReducer:
 
             name_a = role_a.get("role", "role_a")
             name_b = role_b.get("role", "role_b")
+            justification_msg = (
+                f"Projected {binding} ({projected[binding]}) exceeded limit "
+                f"({b.limit(binding)}); merged {name_a} and {name_b}"
+            )
 
             log_entry = {
                 "from_size": len(current_team),
@@ -333,13 +364,10 @@ class TeamReducer:
                 "merged": [name_a, name_b],
                 "merged_roles": [name_a, name_b],
                 "projected_before": projected,
-                "justification": (
-                    f"Projected {binding} ({projected[binding]}) exceeded limit "
-                    f"({b.limit(binding)}); merged {name_a} and {name_b}"
-                ),
+                "justification": justification_msg,
             }
             reduction_log.append(log_entry)
-            log_decision(
+            active_log.record(
                 component="RBE",
                 decision="reduce_merge",
                 inputs={
@@ -349,7 +377,7 @@ class TeamReducer:
                     "merged_roles": [name_a, name_b],
                     "projected_before": projected,
                 },
-                justification=str(log_entry["justification"]),
+                justification=justification_msg,
             )
 
             # Replace idx_a with merged_role and remove idx_b
