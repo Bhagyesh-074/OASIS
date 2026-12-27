@@ -1,0 +1,4 @@
+# Configuration Memory (CM) parameters (FR-21..FR-23, NFR-4).
+k: 3  # PLACEHOLDER: tune on calibration split
+similarity_floor: 0.75  # PLACEHOLDER: tune on calibration split
+write_quality_threshold: 0.7  # PLACEHOLDER: tune on calibration split

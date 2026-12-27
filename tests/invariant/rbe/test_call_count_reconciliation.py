@@ -16,6 +16,7 @@ from oasis.gateway.fake_llm import FakeLLM
 from oasis.gateway.jsonl_sink import JSONLSink
 from oasis.gateway.litellm_hooks import Gateway
 from oasis.rbe.budget import Budget, BudgetState
+from oasis.xai.decision_log import DecisionLog, InMemorySink
 
 
 @pytest.fixture
@@ -53,7 +54,12 @@ class TestCallCountReconciliationInvariant:
             response={"content": "resp 3", "usage": {"prompt_tokens": 10, "completion_tokens": 10}, "cost_usd": 0.0001},
         )
 
-        gw = Gateway(sink=sink, llm=fake, budget_state=state)
+        gw = Gateway(
+            sink=sink,
+            llm=fake,
+            budget_state=state,
+            decision_log=DecisionLog(run_id="", sink=InMemorySink()),
+        )
 
         for i in range(1, 4):
             gw.call(model=model, messages=[{"role": "user", "content": str(i)}])
@@ -86,7 +92,13 @@ class TestCallCountReconciliationInvariant:
             response={"content": "resp 2", "usage": {"prompt_tokens": 10, "completion_tokens": 10}, "cost_usd": 0.0001},
         )
 
-        gw = Gateway(sink=sink, llm=fake, budget_state=state, return_on_halt=True)
+        gw = Gateway(
+            sink=sink,
+            llm=fake,
+            budget_state=state,
+            return_on_halt=True,
+            decision_log=DecisionLog(run_id="", sink=InMemorySink()),
+        )
 
         # Call 1 (allow)
         gw.call(model=model, messages=[{"role": "user", "content": "1"}])
@@ -120,7 +132,12 @@ class TestCallCountReconciliationInvariant:
             response={"content": "done"},
         )
 
-        gw = Gateway(sink=sink, llm=fake, budget_state=state)
+        gw = Gateway(
+            sink=sink,
+            llm=fake,
+            budget_state=state,
+            decision_log=DecisionLog(run_id="", sink=InMemorySink()),
+        )
         gw.call(model=model, messages=[{"role": "user", "content": "test"}])
 
         events = gw.admission_controller.events

@@ -51,6 +51,7 @@ from oasis.gateway.litellm_hooks import Gateway, GatewayHaltError
 from oasis.rbe.budget import Budget, BudgetState
 from oasis.rbe.reducer import BudgetInfeasibleError, TeamReducer
 from oasis.tce import estimate as estimate_complexity
+from oasis.xai.decision_log import DecisionLog, InMemorySink
 
 CONFIG_DIR = Path(__file__).resolve().parent.parent.parent.parent / "config"
 
@@ -212,6 +213,8 @@ class BenchmarkRunner:
         arm: str,
         budget: Budget,
         run_id: str | None = None,
+        *,
+        decision_log: DecisionLog | None = None,
     ) -> tuple[list[dict[str, Any]], str, list[dict[str, Any]]]:
         """Configure team roles and pre-execution reductions for the chosen arm."""
         all_roles = [
@@ -287,7 +290,7 @@ class BenchmarkRunner:
 
         # Apply pre-execution reduction if arm includes RBE pre-execution
         if arm in ("rbe_only", "tce_rbe", "full"):
-            reducer = TeamReducer()
+            reducer = TeamReducer(decision_log=decision_log)
             try:
                 roles, reductions = reducer.reduce(roles, budget)
             except BudgetInfeasibleError:
@@ -376,12 +379,14 @@ class BenchmarkRunner:
                 f"Run {run_id!r} cannot start from status {existing_run.status!r}"
             )
 
+        decision_log = DecisionLog(run_id, InMemorySink())
         try:
             roles, origin, _reductions = self.prepare_team_roles(
                 task,
                 arm,
                 run_budget,
                 run_id=run_id,
+                decision_log=decision_log,
             )
         except Exception as exc:
             self.db.update_run_status(
@@ -428,6 +433,7 @@ class BenchmarkRunner:
         gw = Gateway(
             sink=sink,
             llm=llm_backend,
+            decision_log=decision_log,
             budget_state=budget_state,
             run_id=run_id,
             agent_id=next(iter(agent_instances.values())),

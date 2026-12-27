@@ -26,6 +26,7 @@ import pytest
 from oasis.gateway.fake_llm import FakeLLM
 from oasis.gateway.jsonl_sink import JSONLSink, scrub
 from oasis.gateway.litellm_hooks import Gateway
+from oasis.xai.decision_log import DecisionLog, InMemorySink
 
 MODEL = "gpt-4o-2024-08-06"
 
@@ -115,7 +116,13 @@ class TestScrubFullPipeline:
         # --------------------------------------------------------------
         # 2. Execute full flow: Gateway (pre-hook → FakeLLM → post-hook → sink)
         # --------------------------------------------------------------
-        gateway = Gateway(sink=sink, llm=fake_llm, run_id="run-nfr6-verify", agent_id="agent-oasis")
+        gateway = Gateway(
+            sink=sink,
+            llm=fake_llm,
+            run_id="run-nfr6-verify",
+            agent_id="agent-oasis",
+            decision_log=DecisionLog(run_id="run-nfr6-verify", sink=InMemorySink()),
+        )
 
         gateway.call(model=MODEL, messages=msgs_1, purpose="productive")
         gateway.call(model=MODEL, messages=msgs_2, purpose="supervision")

@@ -36,6 +36,7 @@ from typing import Any
 from oasis.gateway._hash import hash_request
 from oasis.gateway.fake_llm import FakeLLM
 from oasis.gateway.jsonl_sink import JSONLSink
+from oasis.xai.decision_log import DecisionLog
 
 # ------------------------------------------------------------------
 # Admission verdict (matches rbe/admission.py enum values)
@@ -136,6 +137,7 @@ def pre_call_hook(
     call_data: dict[str, Any] | None = None,
     admission_fn: Callable[[dict[str, Any]], Any] | None = None,
     admission_controller: Any = None,
+    decision_log: DecisionLog | None = None,
     **kwargs: Any,
 ) -> Verdict:
     """Pre-call hook — runs admission check and increments call counter.
@@ -189,7 +191,9 @@ def pre_call_hook(
         from oasis.rbe.admission import AdmissionController
 
         if not hasattr(run_budget_state, "_admission_controller"):
-            run_budget_state._admission_controller = AdmissionController(run_budget_state)
+            run_budget_state._admission_controller = AdmissionController(
+                run_budget_state, decision_log=decision_log
+            )
         result = run_budget_state._admission_controller.check(req)
     else:
         result = {"verdict": VERDICT_ALLOW}
@@ -377,6 +381,7 @@ class Gateway:
         sink: JSONLSink,
         llm: FakeLLM | Any = None,
         *,
+        decision_log: DecisionLog,
         admission_fn: Callable[[dict[str, Any]], Any] | None = None,
         admission_controller: Any = None,
         run_id: str = "",
@@ -387,6 +392,7 @@ class Gateway:
     ) -> None:
         self._sink = sink
         self._llm = llm
+        self._decision_log = decision_log
         self._admission_fn = admission_fn
         self._run_id = run_id
         self._agent_id = agent_id
@@ -402,7 +408,9 @@ class Gateway:
             elif hasattr(budget_state, "remaining"):
                 from oasis.rbe.admission import AdmissionController
 
-                self._admission_controller = AdmissionController(budget_state, run_id=run_id)
+                self._admission_controller = AdmissionController(
+                    budget_state, run_id=run_id, decision_log=decision_log
+                )
             else:
                 self._admission_controller = None
         else:
@@ -415,6 +423,11 @@ class Gateway:
 
         # Records every call's accounting for inspection/reconciliation.
         self._accounting_log: list[dict[str, Any]] = []
+
+    @property
+    def decision_log(self) -> DecisionLog:
+        """Return the run-level decision log injected into this gateway."""
+        return self._decision_log
 
     # ------------------------------------------------------------------
     # Public read-only properties
@@ -475,7 +488,7 @@ class Gateway:
 
             if not hasattr(self._budget_state, "_admission_controller"):
                 self._budget_state._admission_controller = AdmissionController(
-                    self._budget_state, run_id=self._run_id
+                    self._budget_state, run_id=self._run_id, decision_log=self._decision_log
                 )
             result = self._budget_state._admission_controller.check(call_data)
         else:
@@ -622,17 +635,23 @@ class Gateway:
         GatewayHaltError
             If the admission verdict is ``halt`` and return_on_halt is False.
         """
+        if self._decision_log.sealed:
+            raise RuntimeError(
+                f"Cannot execute Gateway.call: DecisionLog for run "
+                f"{self._run_id!r} is already sealed."
+            )
+
         try:
             validate_model_pinning(model)
         except UnpinnedModelError:
-            from oasis.rbe.decision_log_client import log_decision
-
-            log_decision(
+            self._decision_log.record(
                 component="RBE",
                 decision="reject_unpinned_model",
-                inputs={"model": model},
-                justification=f"Outbound call rejected: model identifier '{model}' is unpinned, violating NFR-5.",
-                run_id=run_id or self._run_id,
+                inputs={"model": model, "run_id": run_id or self._run_id},
+                justification=(
+                    f"Outbound call rejected under NFR-5: model identifier {model!r} "
+                    "is unpinned (blank or contains 'latest' alias)."
+                ),
             )
             raise
 
@@ -680,6 +699,7 @@ class Gateway:
                     outputs=outputs_so_far or [],
                     run_id=run_id or self._run_id,
                     budget_event=last_event,
+                    decision_log=self._decision_log,
                 )
             raise GatewayHaltError(
                 "Budget exhausted — admission verdict is halt (FR-8)",

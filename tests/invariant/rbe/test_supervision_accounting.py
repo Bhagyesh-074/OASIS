@@ -16,6 +16,7 @@ from oasis.gateway.jsonl_sink import JSONLSink
 from oasis.gateway.litellm_hooks import Gateway, GatewayHaltError
 from oasis.rbe.admission import AdmissionController, AdmissionVerdict
 from oasis.rbe.budget import Budget, BudgetState
+from oasis.xai.decision_log import DecisionLog, InMemorySink
 
 
 @pytest.fixture
@@ -54,7 +55,12 @@ class TestSupervisionAccounting:
             response={"content": "result 2", "usage": {"prompt_tokens": 40, "completion_tokens": 60}, "cost_usd": 0.001},
         )
 
-        gw = Gateway(sink=sink, llm=fake, budget_state=state)
+        gw = Gateway(
+            sink=sink,
+            llm=fake,
+            budget_state=state,
+            decision_log=DecisionLog(run_id="", sink=InMemorySink()),
+        )
 
         # Call 1: productive
         gw.call(model=model, messages=[{"role": "user", "content": "task 1"}], purpose="productive")
@@ -97,7 +103,12 @@ class TestSupervisionAccounting:
             response={"content": "work done", "usage": {"prompt_tokens": 10, "completion_tokens": 10}, "cost_usd": 0.0002},
         )
 
-        gw = Gateway(sink=sink, llm=fake, budget_state=state)
+        gw = Gateway(
+            sink=sink,
+            llm=fake,
+            budget_state=state,
+            decision_log=DecisionLog(run_id="", sink=InMemorySink()),
+        )
 
         # Call 1 consumes the only call allowed in budget
         gw.call(model=model, messages=[{"role": "user", "content": "work"}], purpose="productive")
@@ -141,7 +152,11 @@ class TestSupervisionAccounting:
 
     def test_invalid_purpose_rejected(self, sink: JSONLSink) -> None:
         """Only 'productive' and 'supervision' are accepted (matching DATABASE.md)."""
-        gw = Gateway(sink=sink, llm=FakeLLM())
+        gw = Gateway(
+            sink=sink,
+            llm=FakeLLM(),
+            decision_log=DecisionLog(run_id="", sink=InMemorySink()),
+        )
         with pytest.raises(ValueError, match="Invalid purpose"):
             gw.call(
                 model="gpt-4o-2024-08-06",

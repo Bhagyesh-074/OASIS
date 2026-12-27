@@ -1,69 +1,40 @@
-"""Local shim for writing to the shared decision_log (FR-24).
+"""Deprecated compatibility shim for decision logging (FR-24).
 
-FR-24: Every automated decision — sizing, reduction, escalation, flag,
-swap, denial, halt — shall write a decision-log record with component,
-decision, inputs, and a human-readable justification string.
+.. deprecated::
+    Use :mod:`oasis.xai.decision_log` (:class:`~oasis.xai.decision_log.DecisionLog`,
+    :class:`~oasis.xai.decision_log.InMemorySink`,
+    :class:`~oasis.xai.decision_log.DecisionRecord`) directly instead.
 
-Schema matching docs/DATABASE.md:
-  decision_log(
-    decision_id  TEXT PRIMARY KEY,
-    run_id       TEXT REFERENCES run(run_id),
-    component    TEXT NOT NULL CHECK (component IN ('CM','TCE','RBE','ASL','RTPM','RE')),
-    decision     TEXT NOT NULL,
-    inputs_json  TEXT NOT NULL,
-    justification TEXT NOT NULL,  -- never NULL, never empty
-    created_at   TEXT NOT NULL
-  )
-
-This module provides a local client and `log_decision` shim used by RBE and
-Gateway components to record their automated decisions.
+This module delegates all writes to :class:`oasis.xai.decision_log.DecisionLog`
+and :class:`oasis.xai.decision_log.InMemorySink` so that outside callers
+(such as ``gateway/litellm_hooks.py`` and ``tce/_log.py``) continue to work
+while emitting a :class:`DeprecationWarning`.
 """
 
 from __future__ import annotations
 
-import json
-import uuid
-from dataclasses import dataclass, field
-from datetime import UTC, datetime
+import warnings
 from typing import Any
 
-VALID_COMPONENTS = frozenset({"CM", "TCE", "RBE", "ASL", "RTPM", "RE"})
+from oasis.xai.decision_log import (
+    VALID_COMPONENTS,
+    DecisionLog,
+    DecisionRecord,
+    InMemorySink,
+)
+
+_DEPRECATION_MSG = (
+    "oasis.rbe.decision_log_client is deprecated; "
+    "use oasis.xai.decision_log (DecisionLog, InMemorySink, DecisionRecord) instead."
+)
+
+# Compatibility sink backing legacy get_decision_log() / clear_decision_log() callers.
+_SHIM_SINK = InMemorySink()
 
 
-@dataclass(frozen=True)
-class DecisionRecord:
-    """A single decision-log entry matching DATABASE.md decision_log schema (FR-24).
-
-    ``justification`` must never be empty or whitespace.
-    ``component`` must be one of ('CM','TCE','RBE','ASL','RTPM','RE').
-    """
-
-    component: str
-    decision: str
-    inputs: dict[str, Any] = field(default_factory=dict)
-    justification: str = ""
-    decision_id: str = field(default_factory=lambda: str(uuid.uuid4()))
-    run_id: str = ""
-    created_at: str = field(
-        default_factory=lambda: datetime.now(UTC).isoformat(),
-    )
-
-    def __post_init__(self) -> None:
-        if not self.justification or not self.justification.strip():
-            raise ValueError("FR-24 violation: justification must never be empty")
-        if self.component not in VALID_COMPONENTS:
-            raise ValueError(
-                f"Invalid component {self.component!r}; must be one of {sorted(VALID_COMPONENTS)}"
-            )
-
-    @property
-    def inputs_json(self) -> str:
-        """Serialize inputs dict to JSON matching SQLite inputs_json column."""
-        return json.dumps(self.inputs, sort_keys=True)
-
-
-# Global in-memory list buffering decisions in this local shim
-_GLOBAL_DECISION_LOG: list[DecisionRecord] = []
+def _warn_deprecated(stacklevel: int = 3) -> None:
+    """Emit a DeprecationWarning pointing callers to oasis.xai.decision_log."""
+    warnings.warn(_DEPRECATION_MSG, DeprecationWarning, stacklevel=stacklevel)
 
 
 def log_decision(
@@ -73,16 +44,19 @@ def log_decision(
     justification: str,
     run_id: str = "",
 ) -> DecisionRecord:
-    """Log an automated decision (FR-24).
+    """Log an automated decision via :class:`oasis.xai.decision_log.DecisionLog` (FR-24).
+
+    .. deprecated::
+        Inject :class:`oasis.xai.decision_log.DecisionLog` instead.
 
     Parameters
     ----------
     component:
-        Component name — for RBE/Gateway decisions, must be "RBE".
+        Component name — one of ``('CM','TCE','RBE','ASL','RTPM','RE')``.
     decision:
-        Action or outcome name (e.g. "reduce_merge", "admit_allow", "admit_halt").
+        Action or outcome name (e.g. ``"reduce_merge"``, ``"admit_allow"``).
     inputs:
-        Context/inputs dictionary.
+        JSON-serialisable context/inputs dictionary.
     justification:
         Human-readable explanation (non-empty string).
     run_id:
@@ -91,43 +65,64 @@ def log_decision(
     Returns
     -------
     DecisionRecord
-        The validated decision record appended to the log.
+        The validated decision record persisted via ``oasis.xai``.
     """
-    record = DecisionRecord(
-        component=component,
-        decision=decision,
-        inputs=dict(inputs),
-        justification=justification,
-        run_id=run_id,
-    )
-    _GLOBAL_DECISION_LOG.append(record)
-    return record
+    _warn_deprecated()
+    xai_log = DecisionLog(run_id=run_id, sink=_SHIM_SINK)
+    try:
+        return xai_log.record(
+            component=component,
+            decision=decision,
+            inputs=inputs,
+            justification=justification,
+        )
+    except ValueError as exc:
+        # Preserve legacy error substring for existing outside callers/tests
+        # (e.g. tests/unit/tce/test_log.py) while still rejecting via oasis.xai.
+        if not isinstance(justification, str) or not justification.strip():
+            raise ValueError(
+                "FR-24 violation: justification must never be empty"
+            ) from exc
+        raise
 
 
 def get_decision_log() -> list[DecisionRecord]:
-    """Return all decision records logged in this process."""
-    return list(_GLOBAL_DECISION_LOG)
+    """Return all decision records logged through the compatibility shim.
+
+    .. deprecated::
+        Read from your injected :class:`oasis.xai.decision_log.DecisionSink` instead.
+    """
+    _warn_deprecated()
+    return _SHIM_SINK.records
 
 
 def clear_decision_log() -> None:
-    """Clear in-memory decision log buffer (useful in tests)."""
-    _GLOBAL_DECISION_LOG.clear()
+    """Clear the compatibility shim's in-memory buffer.
+
+    .. deprecated::
+        Use a fresh :class:`oasis.xai.decision_log.InMemorySink` per test instead.
+    """
+    _warn_deprecated()
+    _SHIM_SINK.clear()
 
 
 class DecisionLogClient:
-    """Local shim — manages decision records.
+    """Deprecated compatibility wrapper around :class:`oasis.xai.decision_log.DecisionLog`.
 
-    Stores records in-memory and can be replaced by the real XAI-module
-    writer once confirmed with Bhagyesh.
+    .. deprecated::
+        Use :class:`oasis.xai.decision_log.DecisionLog` and
+        :class:`oasis.xai.decision_log.InMemorySink` directly instead.
     """
 
     def __init__(self) -> None:
-        self._records: list[DecisionRecord] = []
+        _warn_deprecated()
+        self._sink = InMemorySink()
 
     def write(self, record: DecisionRecord) -> None:
         """Persist a decision record."""
-        self._records.append(record)
-        _GLOBAL_DECISION_LOG.append(record)
+        _warn_deprecated()
+        self._sink.write(record)
+        _SHIM_SINK.write(record)
 
     def log(
         self,
@@ -137,21 +132,34 @@ class DecisionLogClient:
         justification: str,
         run_id: str = "",
     ) -> DecisionRecord:
-        """Log a decision and persist to client buffer."""
-        rec = log_decision(
+        """Log a decision via :class:`oasis.xai.decision_log.DecisionLog`."""
+        _warn_deprecated()
+        xai_log = DecisionLog(run_id=run_id, sink=_SHIM_SINK)
+        rec = xai_log.record(
             component=component,
             decision=decision,
             inputs=inputs,
             justification=justification,
-            run_id=run_id,
         )
-        self._records.append(rec)
+        self._sink.write(rec)
         return rec
 
     def flush(self) -> list[DecisionRecord]:
         """Return all buffered records."""
-        return list(self._records)
+        _warn_deprecated()
+        return self._sink.records
 
     def clear(self) -> None:
         """Clear client buffer."""
-        self._records.clear()
+        _warn_deprecated()
+        self._sink.clear()
+
+
+__all__ = [
+    "VALID_COMPONENTS",
+    "DecisionLogClient",
+    "DecisionRecord",
+    "clear_decision_log",
+    "get_decision_log",
+    "log_decision",
+]

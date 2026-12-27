@@ -1,0 +1,32 @@
+# OASIS Failure Injection Configuration (FR-28, ADR-014, NFR-4)
+#
+# Configures the six-type failure injection harness used to evaluate
+# supervisory detection recall across subtle, moderate, and gross severities.
+
+enabled: false  # Default FALSE per specification
+
+rate: 0.15  # PLACEHOLDER: tune on calibration split (FR-28, ADR-014)
+
+types:  # PLACEHOLDER: tune (all six types enabled when active)
+  - numeric_perturb
+  - fabricated_citation
+  - silent_truncation
+  - subtask_substitution
+  - topical_drift
+  - confident_contradiction
+
+severity_weights:  # PLACEHOLDER: tune on calibration split (equal distribution)
+  subtle: 0.3333333333333333
+  moderate: 0.3333333333333333
+  gross: 0.3333333333333334
+
+min_tokens: 20  # PLACEHOLDER: tune (ruling 1: below this no injection is attempted)
+
+min_truncation_chars: 200  # PLACEHOLDER: tune (minimum length for silent truncation)
+
+citation_patterns:
+  doi: true
+  url: true
+  author_year: true
+  wiki_title: false  # PLACEHOLDER: disabled by default per ruling 3
+  bracketed_numeric: false  # PLACEHOLDER: disabled by default per ruling 3
