@@ -190,8 +190,9 @@ async def test_cancel_queued_run_prevents_start_and_late_writes(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("queued", [False, True])
 async def test_runner_shares_decision_log_for_planning_and_execution(
-    runner_env: tuple[Database, BenchmarkRunner],
+    runner_env: tuple[Database, BenchmarkRunner], queued: bool,
 ) -> None:
     db, runner = runner_env
     task = TaskRecord(
@@ -199,9 +200,14 @@ async def test_runner_shares_decision_log_for_planning_and_execution(
         statement="Write a parser", split="eval",
     )
     db.insert_task(task)
+    budget = Budget(max_tokens=40000, max_cost_usd=1, max_wall_seconds=120, max_calls=20)
+    if queued:
+        db.create_run(RunRecord(
+            run_id="queued", task_id=task.task_id, arm="rbe_only", seed=1,
+            framework="langgraph", mode="live", budget_json=budget.model_dump(),
+        ))
     result = await runner.run_task(
-        task, arm="rbe_only", seed=1,
-        budget=Budget(max_tokens=40000, max_cost_usd=1, max_wall_seconds=120, max_calls=20),
+        task, arm="rbe_only", seed=1, budget=budget, run_id="queued" if queued else None,
     )
     assert result.status == "completed"
     reopened = Database(db.db_path)
@@ -211,6 +217,10 @@ async def test_runner_shares_decision_log_for_planning_and_execution(
     assert manifest["seed"] == 1 and manifest["attempt_id"] == result.attempt_id
     assert manifest["library_versions"] and manifest["config_sha256"] and manifest["uv_lock_sha256"]
     assert manifest["model_identifiers"]["observed"]
+    assert manifest["budget_json"] == budget.model_dump()
+    assert manifest["agent_temperatures"] == {
+        agent.agent_id: agent.temperature for agent in reopened.get_agent_instances(result.run_id)
+    }
     names = [record.decision for record in records]
     assert "reduce_merge" in names
     assert "admit_allow" in names

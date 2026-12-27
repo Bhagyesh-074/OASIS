@@ -6,6 +6,7 @@ import json
 import sqlite3
 import struct
 from dataclasses import asdict
+from typing import TYPE_CHECKING
 
 from oasis.cm.store import MemoryEntry
 from oasis.db.models import (
@@ -15,10 +16,12 @@ from oasis.db.models import (
     InjectedFailureRecord,
     ScoreRecord,
 )
-from oasis.eval.injection.taxonomy import InjectedFailure
 from oasis.rtpm.scores import DuplicateLayerScoreError
 from oasis.rtpm.scores import ScoreRecord as LayerScore
 from oasis.xai.decision_log import DecisionRecord
+
+if TYPE_CHECKING:
+    from oasis.eval.injection.taxonomy import InjectedFailure
 
 
 class _RunSink:
@@ -60,7 +63,7 @@ class SQLiteInjectionSink(_RunSink):
 
 
 class SQLiteMemoryStore(_RunSink):
-    """Restrict writes to the source run and expose prior entries for retrieval."""
+    """Scope additions to the source run. Retrieval and explicit resets cover the shared store."""
 
     def add(self, entry: MemoryEntry) -> None:
         self.check_run(entry.source_run_id)
@@ -86,4 +89,4 @@ class SQLiteMemoryStore(_RunSink):
         ]
 
     def clear(self) -> None:
-        self.db.delete_config_memory(source_run_id=self.run_id)
+        self.db.delete_config_memory()

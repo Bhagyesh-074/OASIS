@@ -567,7 +567,13 @@ class Database:
                     quality_composite = ?,
                     compliant_all = ?,
                     manifest_json = CASE WHEN ? THEN manifest_json
-                        ELSE json_set(manifest_json, '$.model_identifiers.observed', json(?)) END
+                        ELSE json_set(
+                            manifest_json, '$.model_identifiers.observed', json(?),
+                            '$.agent_temperatures', json((
+                                SELECT json_group_object(agent_id, temperature)
+                                FROM agent_instance WHERE run_id = run.run_id
+                            ))
+                        ) END
                 WHERE run_id = ? AND status IN ('queued', 'running');
                 """,
                 (
@@ -979,7 +985,7 @@ class Database:
             if validate_embedding:
                 conn.execute("BEGIN IMMEDIATE")
                 mismatch = conn.execute(
-                    "SELECT 1 FROM config_memory WHERE embed_model != ? OR length(embedding) != ?",
+                    "SELECT 1 FROM config_memory WHERE retired = 0 AND (embed_model != ? OR length(embedding) != ?)",
                     (memory.embed_model, len(memory.embedding)),
                 ).fetchone()
                 if mismatch:
@@ -1022,7 +1028,7 @@ class Database:
         self, domain: str | None = None, exclude_run_id: str | None = None
     ) -> list[ConfigMemoryRecord]:
         """Retrieve memory entries, optionally filtering by domain or excluding a run."""
-        query = "SELECT * FROM config_memory WHERE 1=1"
+        query = "SELECT * FROM config_memory WHERE retired = 0"
         params: list[Any] = []
         if domain:
             query += " AND domain = ?"
@@ -1037,13 +1043,14 @@ class Database:
             return [ConfigMemoryRecord(**dict(row)) for row in cursor.fetchall()]
 
     def delete_config_memory(self, *, source_run_id: str | None = None) -> int:
-        """Reset memory store (FR-23 / API_SPEC DELETE /v1/memory)."""
+        """Reset retrieval while retaining the provenance of earlier team configurations."""
+        query = "UPDATE config_memory SET retired = 1 WHERE retired = 0"
+        params: tuple[str, ...] = ()
+        if source_run_id is not None:
+            query += " AND source_run_id = ?"
+            params = (source_run_id,)
         with self._write_lock, self.get_connection() as conn:
-            if source_run_id is None:
-                cursor = conn.execute("DELETE FROM config_memory;")
-            else:
-                cursor = conn.execute("DELETE FROM config_memory WHERE source_run_id = ?", (source_run_id,))
-            return cursor.rowcount
+            return conn.execute(query, params).rowcount
 
     # -----------------------------------------------------------------
     # Injected Failures (FR-28) & Oracle Sweep (ADR-011)

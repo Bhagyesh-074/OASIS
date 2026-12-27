@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -28,6 +30,7 @@ from oasis.db.models import (
     RunRecord,
     ScoreRecord,
     TaskRecord,
+    TeamConfigRecord,
 )
 from oasis.db.sinks import (
     SQLiteDecisionSink,
@@ -238,7 +241,9 @@ def test_upgrade_preserves_v1_parents_and_children(tmp_path: Path) -> None:
         conn.execute("INSERT INTO config_memory VALUES ('m','r','code_generation','add',X'00',"
                      "'model','{}','{}','{}',0.8,0.1,'now')")
         conn.execute("INSERT INTO oracle_sweep VALUES ('t',1,1,0.8,0.1,10,5)")
-    assert apply_migrations(path) == ["002_event_contracts.sql", "003_run_integrity.sql"]
+    assert apply_migrations(path) == [
+        "002_event_contracts.sql", "003_run_integrity.sql", "004_memory_reset.sql",
+    ]
     assert apply_migrations(path) == []
     assert db.list_config_memory()[0].task_id == "t"
     assert db.get_oracle_sweep("legacy")[0].k == 1
@@ -290,6 +295,11 @@ def test_decisions_are_append_only_even_through_cascades(db: Database) -> None:
         "DELETE FROM decision_log",
         "DELETE FROM run WHERE run_id = 'r'",
         "INSERT OR REPLACE INTO decision_log SELECT * FROM decision_log",
+        (
+            "INSERT OR REPLACE INTO decision_log(rowid,decision_id,run_id,component,decision,inputs_json,"
+            "justification,created_at) SELECT rowid,'new',run_id,component,decision,inputs_json,"
+            "justification,created_at FROM decision_log"
+        ),
     ):
         with pytest.raises(sqlite3.IntegrityError), db.get_connection() as conn:
             conn.execute(statement)
@@ -315,7 +325,7 @@ def test_failed_upgrade_rolls_back_schema_data_and_version(tmp_path: Path) -> No
     )
     with pytest.raises(sqlite3.OperationalError, match="missing_table"):
         apply_migrations(path, scripts)
-    assert apply_migrations(path) == ["003_run_integrity.sql"]
+    assert apply_migrations(path) == ["003_run_integrity.sql", "004_memory_reset.sql"]
     with repo.get_connection() as conn:
         assert "extra" not in {row[1] for row in conn.execute("PRAGMA table_info(task)")}
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
@@ -331,3 +341,34 @@ def test_concurrent_startup_applies_each_migration_once(tmp_path: Path) -> None:
         script.name for script in SCHEMA_DIR.glob("*.sql")
     )
     assert apply_migrations(path) == []
+
+
+def test_sqlite_sinks_import_before_runner() -> None:
+    subprocess.run(
+        [sys.executable, "-c", "from oasis.db.sinks import SQLiteDecisionSink"],
+        check=True,
+    )
+
+
+def test_memory_reset_preserves_prior_team_provenance(db: Database) -> None:
+    for run_id in ("a", "b"):
+        db.create_run(run_record(run_id=run_id, status="completed"))
+        SQLiteMemoryStore(db, run_id).add(MemoryEntry(
+            "m" + run_id, run_id, "t", "code_generation", "Add numbers",
+            [0.5, 0.25], "embed-v1", {}, {}, {}, 0.8, 0.2,
+        ))
+    db.insert_team_config(TeamConfigRecord(
+        run_id="b", team_size=1, origin="memory", topology="hub_and_spoke",
+        roles_json=[], memory_mem_id="ma",
+    ))
+    SQLiteMemoryStore(db, "b").clear()
+    reopened = Database(db.db_path)
+    assert SQLiteMemoryStore(reopened, "a").all() == []
+    assert reopened.delete_config_memory() == 0
+    assert reopened.get_team_config("b").memory_mem_id == "ma"
+    with reopened.get_connection() as conn:
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+    SQLiteMemoryStore(reopened, "a").add(MemoryEntry(
+        "new", "a", "t", "code_generation", "Add numbers", [0.5], "embed-v2", {}, {}, {}, 0.9, 0.1,
+    ))
+    assert [row.mem_id for row in reopened.list_config_memory()] == ["new"]
