@@ -193,8 +193,8 @@ export const App: React.FC = () => {
     if (!currentRunId) return;
     setRunError(null);
     try {
-      await cancelRun(currentRunId);
-      setRun((previous) => (previous ? { ...previous, status: 'cancelled' } : null));
+      const status = await cancelRun(currentRunId);
+      setRun((previous) => previous?.run_id === currentRunId ? { ...previous, status } : previous);
     } catch (error) {
       setRunError(`Cancelling run: ${errorMessage(error)}`);
     }
