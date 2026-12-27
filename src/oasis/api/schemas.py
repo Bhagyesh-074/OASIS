@@ -268,6 +268,11 @@ class RunDetailResponse(BaseModel):
     """Detailed run state (GET /v1/runs/{id})."""
 
     run_id: str
+    attempt_id: str
+    job_id: str | None = None
+    retry_of_run_id: str | None = None
+    oracle_k: int | None = None
+    replay_session_id: str | None = None
     task_id: str | None = None
     task_statement: str | None = None
     status: Literal[
@@ -284,6 +289,7 @@ class RunDetailResponse(BaseModel):
     quality: RunQualityModel
     replacements: int = 0
     replacements_denied: int = 0
+    replacements_pending: int = 0
     final_output_ref: str | None = None
 
 

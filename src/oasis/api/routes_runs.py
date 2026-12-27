@@ -29,7 +29,8 @@ from oasis.api.schemas import (
     RunTotalsModel,
     TeamConfigModel,
 )
-from oasis.db.models import Database, RunRecord, TaskRecord
+from oasis.db.models import Database, ReplacementEventRecord, RunRecord, TaskRecord
+from oasis.replacement.events import ReplacementEvent
 
 router = APIRouter(tags=["Runs"])
 logger = logging.getLogger(__name__)
@@ -190,7 +191,7 @@ def get_run(run_id: str) -> RunDetailResponse:
     task = db.get_task(run.task_id)
     replacements = db.get_replacement_events(run_id)
     executed_swaps = sum(1 for r in replacements if r.outcome == "executed")
-    denied_swaps = sum(1 for r in replacements if r.outcome.startswith("denied"))
+    denied_swaps = sum(1 for r in replacements if r.denied)
 
     # Parse budget
     budget_dict = (
@@ -243,6 +244,11 @@ def get_run(run_id: str) -> RunDetailResponse:
     return RunDetailResponse(
         run_id=run.run_id,
         task_id=run.task_id,
+        attempt_id=run.attempt_id,
+        job_id=run.job_id,
+        retry_of_run_id=run.retry_of_run_id,
+        oracle_k=run.oracle_k,
+        replay_session_id=run.replay_session_id,
         task_statement=task.statement if task else None,
         status=status_literal,  # type: ignore[arg-type]
         status_detail=run.status_detail,
@@ -283,6 +289,7 @@ def get_run(run_id: str) -> RunDetailResponse:
         ),
         replacements=executed_swaps,
         replacements_denied=denied_swaps,
+        replacements_pending=sum(1 for r in replacements if r.outcome == "pending"),
         final_output_ref=f"artifacts/{run.run_id}.md",
     )
 
@@ -338,6 +345,41 @@ async def cancel_run(run_id: str) -> CancelRunResponse:
     return CancelRunResponse.model_validate({"run_id": run_id, "status": run.status})
 
 
+def replacement_message(record: ReplacementEventRecord) -> tuple[str, dict[str, Any]]:
+    """Use the same event names and fields for live delivery and saved history."""
+    name = "replacement_denied" if record.denied else "replacement"
+    data = record.model_dump(mode="json")
+    data["decision"] = "replacement_denied_budget" if record.outcome == "denied_budget" else None
+    data["reason"] = {
+        "denied_budget": "budget", "denied_cap": "cap", "unsupported_adapter": "unsupported_adapter",
+    }.get(record.outcome)
+    return name, data
+
+
+class ReplacementEventWriter:
+    """Persist and publish the same representation used for reconnects."""
+
+    def __init__(self, db: Database) -> None:
+        self.db = db
+
+    def _publish(self, event_id: str) -> None:
+        record = self.db.get_replacement_event(event_id)
+        name, data = replacement_message(record)
+        broadcast_run_event(record.run_id, name, data)
+
+    def write(self, event: ReplacementEvent) -> None:
+        self.db.insert_replacement_event(ReplacementEventRecord.model_validate(event))
+        self._publish(event.event_id)
+
+    def confirm(self, event_id: str) -> None:
+        self.db.resolve_pending_replacement(event_id, applied=True)
+        self._publish(event_id)
+
+    def set_quality_after(self, event_id: str, value: float) -> None:
+        self.db.set_replacement_quality_after(event_id, value)
+        self._publish(event_id)
+
+
 @router.get("/v1/runs/{run_id}/events")
 async def stream_run_events(run_id: str) -> StreamingResponse:
     """Server-Sent Events (SSE) stream for real-time run monitoring (FR-25)."""
@@ -354,18 +396,17 @@ async def stream_run_events(run_id: str) -> StreamingResponse:
 
     async def event_generator() -> AsyncGenerator[str, None]:
         try:
-            # 1. First replay existing recorded events for this run
-            budget_events = db.get_budget_events(run_id)
-            for be in budget_events:
-                yield f"event: budget_event\ndata: {json.dumps({'event_id': be.event_id, 'action': be.action, 'dimension': be.dimension, 'justification': be.justification})}\n\n"
+            # Ground truth and blinded labels stay in evaluation storage.
+            for budget_event in db.get_budget_events(run_id):
+                yield f"event: budget_event\ndata: {budget_event.model_dump_json()}\n\n"
 
-            replacements = db.get_replacement_events(run_id)
-            for re in replacements:
-                yield f"event: replacement\ndata: {json.dumps({'event_id': re.event_id, 'outcome': re.outcome, 'justification': re.justification})}\n\n"
+            for score in db.get_scores_for_run(run_id):
+                payload = {"run_id": run_id, **score.model_dump(mode="json")}
+                yield f"event: score_computed\ndata: {json.dumps(payload)}\n\n"
 
-            scores = db.get_scores_for_run(run_id)
-            for sc in scores:
-                yield f"event: score_computed\ndata: {json.dumps({'score_id': sc.score_id, 'layer': sc.layer, 'composite': sc.composite})}\n\n"
+            for record in db.get_replacement_events(run_id):
+                event, payload = replacement_message(record)
+                yield f"event: {event}\ndata: {json.dumps(payload)}\n\n"
 
             # If already completed or cancelled, send termination event immediately
             current_run = db.get_run(run_id)

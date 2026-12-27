@@ -98,21 +98,22 @@ GET /v1/runs/{run_id}
   "compliance": { "tokens": true, "cost": true, "wall": true, "calls": true, "all": true },
   "quality": { "composite": 0.86, "l3_verifier": 0.90, "l2_judge": 0.84,
                "judge_model": "gpt-4o-mini-2024-07-18", "rubric_version": "r3" },
-  "replacements": 1, "replacements_denied": 2,
+  "replacements": 1, "replacements_denied": 2, "replacements_pending": 0,
   "final_output_ref": "artifacts/01J….md" }
 ```
 
-GET /v1/runs/{run_id}/events — text/event-stream. Event types: run_started, config_selected, agent_output, score_computed, budget_event, agent_flagged, replacement, replacement_denied, run_completed.
+Run detail includes `attempt_id`, `job_id`, `retry_of_run_id`, `oracle_k` and `replay_session_id`. The last four can be null. The replacement count includes confirmed swaps only.
+
+GET /v1/runs/{run_id}/events streams server-sent events. Stored budget, score and replacement records are replayed on connection. Live events use the same field names. Consumers update existing entries by event ID or score ID. The terminal event is `run_completed`.
+
+Each `score_computed` event represents one output and layer. A replacement uses `replacement` for pending, executed and cancelled outcomes. A refusal uses `replacement_denied`. The budget refusal retains the RBE decision name and the original replacement ID. These examples show the identifying fields.
 
 ```
 event: score_computed
-data: {"run_id":"01J…","agent_id":"01J…","step":7,"l1":0.41,"l2":0.55,
-       "l3":null,"composite":0.48,"window_mean":0.52,"flagged":false}
+data: {"run_id":"r1","score_id":"s1","output_id":"o1","layer":"l3_verifier","composite":0.75,"details_json":{"passed":3,"failed":1}}
 
 event: replacement_denied
-data: {"run_id":"01J…","agent_id":"01J…","reason":"budget",
-       "handoff_tokens_required":8200,"tokens_remaining":3100,
-       "justification":"handoff would exceed token budget by 5100"}
+data: {"run_id":"r1","event_id":"e1","output_id":"o1","step":3,"out_agent_id":"a1","in_agent_id":null,"outcome":"denied_budget","decision":"replacement_denied_budget","reason":"budget","template_id":"accurate_slow","swap_mode":null,"handoff_tokens":8200,"justification":"Handoff would exceed the token budget by 5100."}
 ```
 
 GET /v1/runs/{run_id}/decisions — the full XAI trail.

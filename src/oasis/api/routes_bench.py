@@ -187,7 +187,7 @@ def get_metrics_summary(
         )
         replacements = db.get_replacement_events(r.run_id)
         exec_swaps = sum(1 for re in replacements if re.outcome == "executed")
-        denied_swaps = sum(1 for re in replacements if re.outcome.startswith("denied"))
+        denied_swaps = sum(1 for re in replacements if re.denied)
 
         run_dicts.append({
             "run_id": r.run_id,
