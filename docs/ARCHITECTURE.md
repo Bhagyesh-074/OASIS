@@ -53,6 +53,8 @@ Choosing the LLM gateway as the enforcement point rather than the framework API 
 Persistence is SQLite for structured records and append-only JSONL on disk for raw request/response bodies, linked by SHA-256 prompt hash. There is no message broker; the dashboard receives live updates over server-sent events from the same process that runs the supervisor loop.
 
 3. Data flow for a single run
+[ADR-018](INTEGRATION_CONTRACT.md) defines run ownership, event order, identity and cancellation and traces a replacement across all three control points.
+
 The runner submits a task and budget. CM embeds the statement with all-MiniLM-L6-v2 and runs exact cosine k-NN (k=3) over stored task embeddings; a hit above the similarity floor with a stored quality above threshold produces a seed configuration. On a miss, TCE tokenises with spaCy, extracts candidate subtasks from clause and imperative structure, embeds each subtask and clusters to obtain a skill-diversity count, builds a dependency graph in NetworkX to obtain density, and combines the three into a proposed team size through a calibrated weighted function.
 
 RBE prices the proposal using per-role token estimates from historical means, compares against all four budget dimensions, and iteratively merges the two most semantically similar roles until the projection fits — recording the binding constraint at each step. ASL translates the final configuration into framework-native constructs: a compiled StateGraph with one node per agent plus a supervisor node for LangGraph, or a GroupChat with a custom speaker selector for AutoGen.
