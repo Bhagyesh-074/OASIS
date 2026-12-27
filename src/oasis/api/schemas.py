@@ -308,7 +308,7 @@ class CancelRunResponse(BaseModel):
     """Response after cancelling a run."""
 
     run_id: str
-    status: Literal["cancelled"] = "cancelled"
+    status: Literal["cancelled", "failed", "completed", "halted_budget"] = "cancelled"
 
 
 # =====================================================================

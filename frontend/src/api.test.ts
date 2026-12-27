@@ -1,9 +1,16 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { subscribeToRunEvents } from './api';
+import { cancelRun, subscribeToRunEvents } from './api';
 
 describe('run event stream client', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it('preserves an existing terminal result when cancellation arrives late', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(
+      Response.json({ run_id: 'run-1', status: 'completed' }),
+    ));
+    await expect(cancelRun('run-1')).resolves.toBe('completed');
   });
 
   it('authenticates the SSE fetch and parses CRLF-delimited events', async () => {

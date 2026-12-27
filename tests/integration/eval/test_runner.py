@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import threading
-import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -12,8 +12,9 @@ from typing import Any
 import litellm
 import pytest
 
+from oasis.api.routes_runs import cancel_run
 from oasis.db.migrate import apply_migrations
-from oasis.db.models import Database, TaskRecord
+from oasis.db.models import Database, RunRecord, TaskRecord
 from oasis.eval.runner import (
     BenchmarkRunner,
     ReplayCacheMissError,
@@ -23,6 +24,7 @@ from oasis.eval.runner import (
 from oasis.gateway._hash import hash_request
 from oasis.gateway.fake_llm import FakeLLM
 from oasis.gateway.jsonl_sink import JSONLSink
+from oasis.gateway.litellm_hooks import Gateway
 from oasis.rbe.budget import Budget
 from oasis.tce.types import Estimate, SubScores
 from oasis.xai.decision_log import InMemorySink, assert_all_justified
@@ -42,6 +44,150 @@ def runner_env(tmp_path: Path) -> tuple[Database, BenchmarkRunner]:
         fake_llm=FakeLLM(),
     )
     return db, runner
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("framework", ["langgraph", "autogen"])
+async def test_runner_persists_the_adapter_message_once(
+    runner_env: tuple[Database, BenchmarkRunner], monkeypatch: pytest.MonkeyPatch, framework: str,
+) -> None:
+    db, runner = runner_env
+    task = TaskRecord(
+        task_id="output", domain="code_generation", source="mbpp",
+        statement="Write a parser", split="eval",
+    )
+    db.insert_task(task)
+    adapter = runner.get_adapter(framework)
+    original_run = adapter.run
+    messages = []
+
+    def observe(runnable, prompt):
+        for event in original_run(runnable, prompt):
+            if event["agent"] != "supervisor":
+                messages.append((event["agent_id"], event["content"], event["prompt_sha"]))
+            yield event
+
+    monkeypatch.setattr(adapter, "run", observe)
+    monkeypatch.setattr(runner, "get_adapter", lambda name: adapter)
+    result = await runner.run_task(task, arm="vanilla_fixed", framework=framework)
+    stored = sorted(db.get_agent_outputs(result.run_id), key=lambda row: row.step)
+    assert result.status == "completed"
+    assert len(messages) == result.total_calls == runner.fake_llm.call_count > 0
+    assert messages == [(row.agent_id, row.content, row.prompt_sha) for row in stored]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["admission", "in_flight"])
+async def test_cancellation_closes_dispatch_and_waits_for_accounting(
+    runner_env: tuple[Database, BenchmarkRunner], monkeypatch: pytest.MonkeyPatch, phase: str,
+) -> None:
+    db, runner = runner_env
+    monkeypatch.setenv("OASIS_DB_PATH", str(db.db_path))
+    task = TaskRecord(
+        task_id="cancel", domain="code_generation", source="mbpp",
+        statement="Write a parser", split="eval",
+    )
+    db.insert_task(task)
+    entered = threading.Event()
+    release = threading.Event()
+    terminal = []
+
+    def observe(run_id, kind, payload):
+        if kind == "run_completed":
+            terminal.append(payload["status"])
+
+    monkeypatch.setattr("oasis.eval.runner.broadcast_run_event", observe)
+    monkeypatch.setattr("oasis.api.routes_runs.broadcast_run_event", observe)
+    target, name = (Gateway, "pre_call_hook") if phase == "admission" else (FakeLLM, "complete")
+    original = getattr(target, name)
+
+    def pause(*args, **kwargs):
+        result = original(*args, **kwargs)
+        entered.set()
+        assert release.wait(timeout=10)
+        return result
+
+    monkeypatch.setattr(target, name, pause)
+    worker = asyncio.create_task(runner.run_task(task, arm="vanilla_fixed", run_id="running"))
+    try:
+        assert await asyncio.to_thread(entered.wait, 10)
+        first = asyncio.create_task(cancel_run("running"))
+        second = asyncio.create_task(cancel_run("running"))
+        await asyncio.sleep(0)
+        assert not first.done() and not second.done()
+        assert not terminal
+    finally:
+        release.set()
+
+    result, response, repeated = await asyncio.gather(worker, first, second)
+    assert result.status == response.status == repeated.status == "cancelled"
+    assert result.ended_at is not None
+    expected_calls = int(phase == "in_flight")
+    assert runner.fake_llm.call_count == result.total_calls == expected_calls
+    outputs = db.get_agent_outputs("running")
+    assert len(outputs) == expected_calls
+    assert result.total_tokens == sum(row.tokens_in + row.tokens_out for row in outputs)
+    assert (await cancel_run("running")).status == "cancelled"
+    assert terminal == ["cancelled"]
+    assert db.get_run("running") == result
+
+
+@pytest.mark.asyncio
+async def test_cancelled_runner_task_drains_the_in_flight_call(
+    runner_env: tuple[Database, BenchmarkRunner], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db, runner = runner_env
+    task = TaskRecord(
+        task_id="drain", domain="code_generation", source="mbpp",
+        statement="Write a parser", split="eval",
+    )
+    db.insert_task(task)
+    entered = threading.Event()
+    release = threading.Event()
+    complete = runner.fake_llm.complete
+
+    def pause(**kwargs):
+        entered.set()
+        assert release.wait(timeout=10)
+        return complete(**kwargs)
+
+    monkeypatch.setattr(runner.fake_llm, "complete", pause)
+    worker = asyncio.create_task(runner.run_task(task, arm="vanilla_fixed", run_id="drain"))
+    try:
+        assert await asyncio.to_thread(entered.wait, 10)
+        worker.cancel()
+        await asyncio.sleep(0)
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await worker
+    result = db.get_run("drain")
+    assert result is not None and result.status == "cancelled"
+    assert result.total_calls == runner.fake_llm.call_count == 1
+    assert len(db.get_agent_outputs("drain")) == 1
+
+
+@pytest.mark.asyncio
+async def test_cancel_queued_run_prevents_start_and_late_writes(
+    runner_env: tuple[Database, BenchmarkRunner], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db, runner = runner_env
+    monkeypatch.setenv("OASIS_DB_PATH", str(db.db_path))
+    task = TaskRecord(
+        task_id="queued", domain="code_generation", source="mbpp",
+        statement="Write a parser", split="eval",
+    )
+    db.insert_task(task)
+    db.create_run(RunRecord(
+        run_id="queued", task_id=task.task_id, arm="vanilla_fixed", seed=1,
+        framework="langgraph", mode="live", budget_json={},
+    ))
+    assert (await cancel_run("queued")).status == "cancelled"
+    result = await runner.run_task(task, arm="vanilla_fixed", run_id="queued")
+    assert result.status == "cancelled" and result.ended_at is not None
+    assert runner.fake_llm.call_count == 0
+    db.finalize_run("queued", totals={"calls": 5}, compliant_all=True)
+    assert db.get_run("queued") == result
 
 
 @pytest.mark.asyncio
@@ -251,6 +397,7 @@ async def test_matrix_calls_are_concurrent_but_bounded(
         def __init__(self) -> None:
             super().__init__()
             self._lock = threading.Lock()
+            self.pair = threading.Barrier(2, timeout=10)
             self.active_calls = 0
             self.max_active_calls = 0
 
@@ -265,7 +412,7 @@ async def test_matrix_calls_are_concurrent_but_bounded(
                 self.active_calls += 1
                 self.max_active_calls = max(self.max_active_calls, self.active_calls)
             try:
-                time.sleep(0.05)
+                self.pair.wait()
                 return super().complete(model, messages, temperature, tool_schema)
             finally:
                 with self._lock:
@@ -281,7 +428,7 @@ async def test_matrix_calls_are_concurrent_but_bounded(
             statement=f"Write function {idx}",
             split="eval",
         )
-        for idx in range(2)
+        for idx in range(4)
     ]
     for task in tasks:
         db.insert_task(task)

@@ -1,4 +1,4 @@
-# ADR-018 ? Run ownership and event order
+# ADR-018 — Run ownership and event order
 
 **Accepted design for implementation.** The [architecture](ARCHITECTURE.md) defines three points of control. The runner owns the job and its records. The framework owns execution. The supervisor decides how to respond to completed outputs. This keeps scheduling inside the framework and lets every adapter use the same budget, monitoring and replacement policies.
 
@@ -6,7 +6,7 @@ At baseline `ea0150e`, [the adapter](../src/oasis/adapters/base.py) yields conte
 
 ## Ownership and ordering
 
-1. **Pre-execution.** The runner reserves one attempt and run per execution. Before planning, it persists the run and creates its budget, decision log, sinks, supervisor and adapter. CM supplies an eligible seed configuration or TCE estimates the team. RBE prices it and records any reductions. The runner persists the final team and initial agent instances, then passes the configuration and a run-bound Gateway to `build`. The framework chooses the next turn and maintains conversation state. The same lifecycle applies to API, CLI and matrix jobs.
+1. **Pre-execution.** The runner reserves one attempt and run per execution. Before planning, it persists the run and creates its budget, decision log, sinks, supervisor and adapter. CM supplies an eligible seed configuration or TCE estimates the team. RBE prices it and records any reductions. The runner persists the final team and initial agent instances, then passes a turn callback bound to the run’s Gateway in the configuration for `build`. The framework chooses the next turn and maintains conversation state. The same lifecycle applies to API, CLI and matrix jobs.
 2. **Model calls.** The adapter invokes the Gateway inside the turn. Planning, judging and generated handoffs use the same Gateway with `purpose=supervision`. Every request gets a call ID and an RBE verdict before dispatch. Recheck cancellation at dispatch, including after admission. A halt records the verdict, stops dispatch and returns the best available output with `halted_budget`. For allowed, downgraded or truncated calls, record the effective request, response and actual usage once. Settle reservations against actual cost. Replay uses recorded responses in order with zero network traffic.
 3. **Completed outputs.** The adapter yields the completed message with its slot, agent and contributing call IDs. The runner persists that content once and delivers the same output to the supervisor before the next turn. The adapter resumes only after supervision and any immediate intervention finish. The supervisor scores eligible productive outputs, stores L1, conditional L2 and applicable L3 separately, then updates the agent's window. Supervision responses feed their requesting operation directly. The supervisor returns a decision to continue, halt or request a replacement. The runner coordinates interventions through the adapter.
 
@@ -32,37 +32,37 @@ Reject conflicting identities before dispatch. The [database](DATABASE.md) and [
 
 ## Cancellation
 
-The API submits a cancellation request to the run owner. Serialize acceptance with dispatch and terminal commitment. A queued cancellation prevents startup. For a running attempt, acceptance closes admission to new work and prevents further interventions. Let an in-flight call settle once, preserving its usage and any completed output. Release unused reservations, discard pending swaps, finish teardown and seal the log. Commit `cancelled` once with final totals and publish one terminal event. A late worker cannot overwrite the terminal status.
+The API submits a cancellation request to the run owner. Serialize acceptance with dispatch and terminal commitment. A queued cancellation prevents startup. For a running attempt, acceptance closes admission to new work and prevents further interventions. Let an in-flight call settle once, preserving its usage and any completed output. Release unused reservations, discard pending swaps, finish teardown and seal the log. Commit `cancelled` once with final totals and publish one terminal event. A late worker cannot overwrite the terminal status. A client disconnect during the wait leaves the cancellation in effect.
 
 The cancel endpoint waits for the terminal commit and returns its status. Repeated or late requests return the existing terminal result. This requires widening the current response schema to allow a run that already finished. A cancellation accepted before final commitment takes precedence over a later success. Preserve cleanup errors in the status detail.
 
 ## Example trace
 
-This is a design fixture for support triage. Short IDs stand for unique values. Every row belongs to task `T1`, job `J1`, attempt `A1` and run `R1`. TCE estimates a team of one. The runner assigns slot `S1` with agent `G1` on `fast_cheap`. The fixture uses the arithmetic mean of available layers, a three-output window, a 0.50 flag threshold, a 0.50 L2 floor and no L3 verifier. Each audit draw for O4?O6 is 0.60, above the 0.10 audit fraction.
+This is a design fixture for support triage. Short IDs stand for unique values. Every row belongs to task `T1`, job `J1`, attempt `A1` and run `R1`. TCE estimates a team of one. After planning, the runner assigns slot `S1` with agent `G1` on `fast_cheap`. The fixture uses the arithmetic mean of available layers, a three-output window, a 0.50 flag threshold, a 0.50 L2 floor and no L3 verifier. Each audit draw for O4–O6 is 0.60, above the 0.10 audit fraction.
 
 | Order | Slot | Agent | Call | Output | Decision | Replacement | Event |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| 1 | S1 | G1 | ? | ? | D1 | ? | CM misses. |
-| 2 | S1 | G1 | ? | ? | D2 | ? | TCE sizes the team. RBE confirms it fits and the runner stores the plan. |
-| 3 | S1 | G1 | C1 | O1 | D3 | ? | RBE admits the productive call. The adapter yields O1. |
-| 4 | S1 | G1 | ? | O1 | D4 | ? | L1 of 0.20 triggers L2. |
-| 5 | S1 | G1 | C2 | O1 | D5 | ? | RBE admits the judge. L2 of 0.40 gives a composite of 0.30. |
-| 6 | S1 | G1 | C3 | O2 | D6 | ? | RBE admits the next turn. The adapter yields O2. |
-| 7 | S1 | G1 | ? | O2 | D7 | ? | L1 of 0.30 triggers L2. |
-| 8 | S1 | G1 | C4 | O2 | D8 | ? | RBE admits the judge. L2 of 0.50 gives a composite of 0.40. |
-| 9 | S1 | G1 | C5 | O3 | D9 | ? | RBE admits the next turn. The adapter yields O3. |
-| 10 | S1 | G1 | ? | O3 | D10 | ? | L1 of 0.30 triggers L2. |
-| 11 | S1 | G1 | C6 | O3 | D11 | ? | RBE admits the judge. L2 of 0.40 gives a composite of 0.35. |
-| 12 | S1 | G1 | ? | O3 | D12 | ? | The supervisor flags the composite for O1?O3 with a mean of 0.35. |
-| 13 | S1 | G1 | ? | O3 | D13 | E1 | RE requests a handoff to `accurate_slow`. |
-| 14 | S1 | G1 | ? | O3 | D14 | E1 | RBE grants the handoff reservation. |
-| 15 | S1 | G2 | ? | O3 | D15 | E1 | LangGraph confirms G1 ? G2. The runner records application and preserves history. |
+| 1 | — | — | — | — | D1 | — | CM misses. |
+| 2 | — | — | — | — | D2 | — | TCE sizes the team. The projected team fits the budget. The runner stores the plan. |
+| 3 | S1 | G1 | C1 | O1 | D3 | — | RBE admits the productive call. The adapter yields O1. |
+| 4 | S1 | G1 | — | O1 | D4 | — | L1 of 0.20 triggers L2. |
+| 5 | S1 | G1 | C2 | O1 | D5 | — | RBE admits the judge. L2 of 0.40 gives a composite of 0.30. |
+| 6 | S1 | G1 | C3 | O2 | D6 | — | RBE admits the next turn. The adapter yields O2. |
+| 7 | S1 | G1 | — | O2 | D7 | — | L1 of 0.30 triggers L2. |
+| 8 | S1 | G1 | C4 | O2 | D8 | — | RBE admits the judge. L2 of 0.50 gives a composite of 0.40. |
+| 9 | S1 | G1 | C5 | O3 | D9 | — | RBE admits the next turn. The adapter yields O3. |
+| 10 | S1 | G1 | — | O3 | D10 | — | L1 of 0.30 triggers L2. |
+| 11 | S1 | G1 | C6 | O3 | D11 | — | RBE admits the judge. L2 of 0.40 gives a composite of 0.35. |
+| 12 | S1 | G1 | — | O3 | D12 | — | The supervisor flags the composite for O1–O3 with a mean of 0.35. |
+| 13 | S1 | G1 | — | O3 | D13 | E1 | RE requests a handoff to `accurate_slow`. |
+| 14 | S1 | G1 | — | O3 | D14 | E1 | RBE grants the handoff reservation. |
+| 15 | S1 | G2 | — | O3 | D15 | E1 | LangGraph confirms G1 → G2. The runner records application and preserves history. |
 | 16 | S1 | G2 | C7 | O4 | D16 | E1 | RBE admits the next turn with the new prompt and model. The adapter yields O4. |
-| 17 | S1 | G2 | ? | O4 | D17 | E1 | L1 of 0.80 passes the floor. The supervisor skips L2. |
+| 17 | S1 | G2 | — | O4 | D17 | E1 | L1 of 0.80 passes the floor. The supervisor skips L2. |
 | 18 | S1 | G2 | C8 | O5 | D18 | E1 | RBE admits the next turn. The adapter yields O5. |
-| 19 | S1 | G2 | ? | O5 | D19 | E1 | L1 of 0.90 passes the floor. The supervisor skips L2. |
+| 19 | S1 | G2 | — | O5 | D19 | E1 | L1 of 0.90 passes the floor. The supervisor skips L2. |
 | 20 | S1 | G2 | C9 | O6 | D20 | E1 | RBE admits the next turn. The adapter yields O6. |
-| 21 | S1 | G2 | ? | O6 | D21 | E1 | L1 of 0.85 passes the floor. The supervisor skips L2 and writes `quality_after=0.85` once for E1. |
-| 22 | S1 | G2 | ? | O6 | D22 | E1 | Local final evaluation qualifies the run for memory. The runner records the CM decision and commits completion. |
+| 21 | S1 | G2 | — | O6 | D21 | E1 | L1 of 0.85 passes the floor. The supervisor skips L2 and writes `quality_after=0.85` once for E1. |
+| 22 | S1 | G2 | — | O6 | D22 | E1 | Local final evaluation qualifies the run for memory. The runner records the CM decision and commits completion. |
 
-The handoff uses local context. Its reservation settles against actual usage without adding a provider call. Six productive calls and three judge calls produce six agent outputs, nine layer scores and nine charges. Judge calls C2, C4 and C6 link to their evaluated outputs. O3 belongs to G1 throughout E1. G2 first produces O4. The post-swap mean measures the new agent's window. Final task quality comes from the independent evaluation.
+An em dash marks an identifier that does not apply yet or is outside the event. The handoff uses local context. Its reservation settles against actual usage without adding a provider call. Six productive calls and three judge calls produce six agent outputs, nine layer scores and nine charges. Judge calls C2, C4 and C6 link to their evaluated outputs. O3 belongs to G1 throughout E1. G2 first produces O4. The post-swap mean measures the new agent's window. Final task quality comes from the independent evaluation.

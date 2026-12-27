@@ -1,4 +1,4 @@
-import { BenchmarkSummary, DecisionRecord, RunDetail, RunEventData, SpendStatus } from './types';
+import { BenchmarkSummary, DecisionRecord, RunDetail, RunEventData, RunStatus, SpendStatus } from './types';
 
 const API_BASE = ''; // Relative path, handled by Vite proxy in dev or Nginx in docker
 const API_KEY = import.meta.env.VITE_OASIS_API_KEY || 'dev-local-key';
@@ -43,12 +43,13 @@ export async function fetchMetricsSummary(): Promise<BenchmarkSummary> {
   return res.json();
 }
 
-export async function cancelRun(runId: string): Promise<void> {
+export async function cancelRun(runId: string): Promise<RunStatus> {
   const res = await fetch(`${API_BASE}/v1/runs/${runId}/cancel`, {
     method: 'POST',
     headers: API_HEADERS,
   });
   await assertOk(res, 'Cancelling run');
+  return (await res.json()).status;
 }
 
 export function subscribeToRunEvents(

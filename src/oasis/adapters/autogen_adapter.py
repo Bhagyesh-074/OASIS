@@ -356,16 +356,17 @@ class AutoGenAdapter(AdapterBase):
                 )
                 runnable.active_agent = speaker
 
-                agent_obj = runnable.groupchat.agents.get(speaker)
-                reply = (
-                    agent_obj.generate_reply(subtask)
-                    if agent_obj
-                    else f"Response from {speaker}"
-                )
+                complete_turn = runnable.config.get("complete_turn")
+                if complete_turn is None:
+                    agent_obj = runnable.groupchat.agents.get(speaker)
+                    reply = agent_obj.generate_reply(subtask) if agent_obj else f"Response from {speaker}"
+                    output = {"content": reply}
+                else:
+                    output = complete_turn(speaker, subtask)
 
                 event = {
                     "agent": speaker,
-                    "content": reply,
+                    **output,
                     "task": subtask,
                     "turn": runnable.current_turn,
                     "turn_in_phase": turn_in_phase + 1,

@@ -129,7 +129,7 @@ GET /v1/runs/{run_id}/decisions — the full XAI trail.
 ] }
 ```
 
-POST /v1/runs/{run_id}/cancel — 200 with final status.
+POST /v1/runs/{run_id}/cancel — 200 with the committed `run_id` and final `status`. An accepted cancellation stops new calls and waits for in-flight accounting and cleanup. Repeated requests return the stored result. If the run has already finished, the endpoint preserves `completed`, `failed` or `halted_budget`. An unknown run returns 404. See [ADR-018](INTEGRATION_CONTRACT.md).
 
 Memory and templates
 GET /v1/memory/search?statement=…&k=3&exclude_run=01J… returns neighbours with similarity, prior_quality, prior_cost_usd and the stored config. DELETE /v1/memory resets the store, used between ablation arms. GET /v1/templates lists the Agent Template Library: fast_cheap, accurate_slow, and the per-domain specialists, each with model, temperature, system-prompt hash and mean historical cost.

@@ -182,7 +182,10 @@ class TestRunLifecycleContract:
         # POST /v1/runs/{run_id}/cancel
         cancel_resp = client.post(f"/v1/runs/{run_id}/cancel", headers=AUTH_HEADER)
         assert cancel_resp.status_code == 200
-        assert cancel_resp.json()["status"] == "cancelled"
+        assert cancel_resp.json()["status"] == "failed"
+        stored = Database().get_run(run_id)
+        assert stored is not None and stored.status == "failed"
+        assert stored.status_detail == detail["status_detail"]
 
     def test_background_run_exception_is_reported_as_failed(
         self, client: TestClient, monkeypatch: pytest.MonkeyPatch
