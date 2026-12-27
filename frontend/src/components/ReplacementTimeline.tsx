@@ -18,7 +18,7 @@ export const ReplacementTimeline: React.FC<ReplacementTimelineProps> = ({ replac
           <p className="text-xs text-slate-400">Dynamic agent substitutions with state preservation and budget checks</p>
         </div>
         <div className="text-xs font-mono px-2.5 py-1 rounded bg-slate-900 border border-slate-700 text-slate-300">
-          Total Swaps: <span className="font-semibold text-white">{replacements.length}</span>
+          Total Swaps: <span className="font-semibold text-white">{replacements.filter((ev) => ev.outcome === 'executed').length}</span>
         </div>
       </div>
 
@@ -28,11 +28,11 @@ export const ReplacementTimeline: React.FC<ReplacementTimelineProps> = ({ replac
         </div>
       ) : (
         <div className="space-y-3">
-          {replacements.map((ev, idx) => {
+          {replacements.map((ev) => {
             const isExecuted = ev.outcome === 'executed';
             return (
               <div
-                key={idx}
+                key={ev.event_id}
                 className={`p-4 rounded-lg border text-sm flex flex-col gap-2 ${
                   isExecuted
                     ? 'bg-slate-900/80 border-slate-700'
@@ -41,9 +41,9 @@ export const ReplacementTimeline: React.FC<ReplacementTimelineProps> = ({ replac
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2 font-mono">
-                    <span className="text-slate-300 font-semibold">{ev.incumbent_agent || 'Incumbent'}</span>
+                    <span className="text-slate-300 font-semibold">{ev.out_agent_id}</span>
                     <ArrowRight className="w-4 h-4 text-slate-500" />
-                    <span className="text-sky-300 font-semibold">{ev.replacement_candidate || 'Candidate'}</span>
+                    <span className="text-sky-300 font-semibold">{ev.in_agent_id ?? ev.candidate_agent_id ?? ev.template_id ?? '—'}</span>
                   </div>
 
                   <div className="flex items-center gap-2">
@@ -51,21 +51,29 @@ export const ReplacementTimeline: React.FC<ReplacementTimelineProps> = ({ replac
                       <span className="inline-flex items-center gap-1 text-xs px-2.5 py-0.5 rounded-full bg-emerald-950 text-emerald-400 border border-emerald-800 font-medium">
                         <CheckCircle className="w-3.5 h-3.5" /> Executed
                       </span>
+                    ) : ev.outcome === 'pending' || ev.outcome === 'cancelled' ? (
+                      <span className="text-amber-300">{ev.outcome === 'pending' ? 'Pending' : 'Cancelled'}</span>
                     ) : (
                       <span className="inline-flex items-center gap-1 text-xs px-2.5 py-0.5 rounded-full bg-rose-950 text-rose-400 border border-rose-800 font-medium">
-                        <XCircle className="w-3.5 h-3.5" /> Denied ({ev.outcome})
+                        <XCircle className="w-3.5 h-3.5" /> Denied ({ev.reason ?? ev.outcome})
                       </span>
                     )}
                     <span className="text-[11px] text-slate-500 font-mono">
-                      {ev.timestamp ? new Date(ev.timestamp).toLocaleTimeString() : ''}
+                      {ev.created_at ? new Date(ev.created_at).toLocaleTimeString() : ''}
                     </span>
                   </div>
                 </div>
 
-                {ev.trigger_reason && (
+                <div className="text-xs text-slate-400 font-mono">
+                  {ev.event_id} · Step {ev.step} {ev.swap_mode && `· ${ev.swap_mode}`}
+                  {ev.decision && ` · ${ev.decision}`}
+                  {ev.handoff_tokens != null && ` · ${ev.handoff_tokens} tokens`}
+                  {ev.handoff_cost_usd != null && ` · $${ev.handoff_cost_usd}`}
+                </div>
+                {ev.trigger_dimension && (
                   <div className="text-xs text-amber-300/90 font-mono flex items-center gap-1.5">
                     <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
-                    <span>Trigger: {ev.trigger_reason}</span>
+                    <span>Trigger: {ev.trigger_dimension} ({ev.trigger_value} / {ev.threshold})</span>
                   </div>
                 )}
 

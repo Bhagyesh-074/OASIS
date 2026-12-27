@@ -56,6 +56,11 @@ export interface RunDetail {
   run_id: string;
   task_id?: string | null;
   task_statement?: string | null;
+  attempt_id?: string;
+  job_id?: string | null;
+  oracle_k?: number | null;
+  retry_of_run_id?: string | null;
+  replay_session_id?: string | null;
   status: RunStatus;
   status_detail?: string | null;
   arm?: string;
@@ -69,6 +74,7 @@ export interface RunDetail {
   budget?: BudgetLimits | null;
   replacements: number;
   replacements_denied: number;
+  replacements_pending?: number;
   final_output_ref?: string | null;
   created_at?: string;
 }
@@ -86,37 +92,41 @@ export interface DecisionRecord {
 
 export interface ReplacementEvent {
   event_id: string;
-  run_id?: string;
-  agent_instance_id?: string;
-  incumbent_agent?: string;
-  replacement_candidate?: string;
-  trigger_reason?: string;
-  outcome: 'executed' | 'denied_budget' | 'denied_cap' | 'denied_adapter';
+  run_id: string;
+  out_agent_id: string;
+  in_agent_id: string | null;
+  candidate_agent_id: string | null;
+  output_id: string | null;
+  template_id: string | null;
+  swap_mode: 'immediate' | 'boundary' | null;
+  outcome: 'executed' | 'pending' | 'cancelled' | 'denied_budget' | 'denied_cap' | 'unsupported_adapter';
+  decision: 'replacement_denied_budget' | null;
+  reason: string | null;
+  step: number;
+  trigger_dimension: string;
+  trigger_value: number | null;
+  threshold: number | null;
+  window_size: number | null;
+  handoff_tokens: number | null;
+  handoff_cost_usd: number | null;
+  quality_before: number | null;
+  quality_after: number | null;
   justification: string;
-  timestamp?: string;
+  created_at: string;
 }
 
 export interface ScoreRecord {
   score_id: string;
-  output_id?: string;
+  output_id: string;
   layer: 'l1_embed' | 'l2_judge' | 'l3_verifier';
   composite: number | null;
-  timestamp?: string;
+  details_json?: Record<string, unknown> | null;
+  computed_at: string;
 }
 
-export interface RunEventData {
-  event_id?: string;
+export interface RunEventData extends Partial<ReplacementEvent>, Partial<Omit<ScoreRecord, 'output_id'>> {
   action?: string;
   dimension?: string;
-  justification?: string;
-  outcome?: ReplacementEvent['outcome'];
-  incumbent_agent?: string;
-  replacement_candidate?: string;
-  trigger_reason?: string;
-  score_id?: string;
-  output_id?: string;
-  layer?: ScoreRecord['layer'];
-  composite?: number | null;
   status?: RunStatus;
 }
 

@@ -151,6 +151,46 @@ describe('OASIS React Dashboard (FR-25)', () => {
     expect(screen.getByText('researcher')).toBeInTheDocument();
   });
 
+  it('keeps budget denials visible and counts a confirmed swap only once', async () => {
+    const details = {
+      run_id: runId, step: 3, output_id: 'out-3', out_agent_id: 'worker',
+      trigger_dimension: 'factuality', trigger_value: 0.2, threshold: 0.5,
+      template_id: 'accurate_slow', handoff_tokens: 250, handoff_cost_usd: 0.0025,
+      created_at: '2026-01-01T00:00:00Z',
+    };
+    const denial = {
+      ...details, event_id: 'denial-1', outcome: 'denied_budget', reason: 'budget',
+      decision: 'replacement_denied_budget', justification: 'Handoff exceeds remaining budget.',
+    };
+    const pending = {
+      ...details, event_id: 'swap-1', outcome: 'pending', swap_mode: 'boundary',
+      candidate_agent_id: 'next', justification: 'Waiting for a boundary.',
+    };
+    const applied = { ...pending, outcome: 'executed', in_agent_id: 'next' };
+    const stream = [
+      ['replacement_denied', denial], ['replacement', pending], ['replacement', applied],
+      ['score_computed', {
+        run_id: runId, score_id: 'score-1', output_id: 'out-3', layer: 'l3_verifier',
+        composite: 0.75, details_json: { passed: 3 },
+      }],
+    ].map(([name, data]) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`).join('');
+    const fetchMock = vi.mocked(fetch);
+    const original = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation((input, options) => String(input).endsWith('/events')
+      ? Promise.resolve(new Response(stream))
+      : original(input, options));
+    render(<App />);
+    fireEvent.change(screen.getByRole('textbox', { name: 'Run ID to inspect' }), { target: { value: runId } });
+    fireEvent.click(screen.getByRole('button', { name: /Inspect run/ }));
+    expect(await screen.findByText(/replacement_denied_budget/)).toHaveTextContent('denial-1');
+    expect(screen.getByText('Denied (budget)')).toBeInTheDocument();
+    expect(screen.getByText('Handoff exceeds remaining budget.')).toBeInTheDocument();
+    expect(screen.getByText('Executed')).toBeInTheDocument();
+    expect(screen.queryByText('Pending')).toBeNull();
+    expect(screen.getByText(/Total Swaps/)).toHaveTextContent('Total Swaps: 1');
+    expect(screen.getByText('{"passed":3}')).toBeInTheDocument();
+  });
+
   it('displays API benchmark summaries instead of hardcoded benchmark results', async () => {
     render(<App />);
     fireEvent.click(screen.getByText('Benchmark analysis'));
