@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.metadata
+import json
 import os
 import platform
 import subprocess
@@ -73,9 +74,11 @@ def capture_environment(*, strict: bool) -> dict[str, Any]:
 def run_manifest(run: RunRecord) -> dict[str, Any]:
     return {
         "schema_version": 1,
+        "budget_json": json.loads(run.budget_json) if isinstance(run.budget_json, str) else run.budget_json,
+        "agent_temperatures": {},
         **capture_environment(strict=False),
         **run.model_dump(include={
             "run_id", "attempt_id", "task_id", "job_id", "arm", "seed", "framework", "mode",
-            "budget_json", "retry_of_run_id", "oracle_k", "replay_session_id",
+            "retry_of_run_id", "oracle_k", "replay_session_id",
         }),
     }

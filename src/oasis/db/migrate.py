@@ -54,6 +54,8 @@ def init_connection(db_path: Path | str) -> sqlite3.Connection:
                 raise
             time.sleep(0.05)
     conn.execute("PRAGMA foreign_keys = ON;")
+    # REPLACE deletes conflicting rows implicitly, including conflicts on SQLite rowid.
+    conn.execute("PRAGMA recursive_triggers = ON;")
     conn.execute("PRAGMA busy_timeout = 5000;")
     conn.row_factory = sqlite3.Row
     return conn
