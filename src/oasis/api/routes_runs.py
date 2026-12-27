@@ -30,6 +30,7 @@ from oasis.api.schemas import (
     TeamConfigModel,
 )
 from oasis.db.models import Database, ReplacementEventRecord, RunRecord, TaskRecord
+from oasis.eval.manifest import run_manifest
 from oasis.replacement.events import ReplacementEvent
 
 router = APIRouter(tags=["Runs"])
@@ -165,6 +166,7 @@ def create_run(
         status="queued",
         started_at=datetime.datetime.now(datetime.UTC).isoformat(),
     )
+    run_rec.manifest_json = run_manifest(run_rec)
     db.create_run(run_rec)
     background_tasks.add_task(_execute_single_run, run_id, req)
 

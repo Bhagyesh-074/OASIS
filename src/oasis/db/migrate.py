@@ -13,6 +13,7 @@ import os
 import re
 import sqlite3
 import sys
+import time
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -41,7 +42,17 @@ def init_connection(db_path: Path | str) -> sqlite3.Connection:
     resolved = Path(db_path)
     ensure_parent_dir(resolved)
     conn = sqlite3.connect(str(resolved), timeout=10.0)
-    conn.execute("PRAGMA journal_mode = WAL;")
+    # SQLite can return BUSY immediately when two connections first enable WAL.
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            conn.execute("PRAGMA journal_mode = WAL;")
+            break
+        except sqlite3.OperationalError as exc:
+            if exc.sqlite_errorcode != sqlite3.SQLITE_BUSY or time.monotonic() >= deadline:
+                conn.close()
+                raise
+            time.sleep(0.05)
     conn.execute("PRAGMA foreign_keys = ON;")
     conn.execute("PRAGMA busy_timeout = 5000;")
     conn.row_factory = sqlite3.Row
@@ -102,10 +113,23 @@ def apply_migrations(
 
                 sql_script = filepath.read_text(encoding="utf-8")
                 # Rebuilding a parent table must not cascade deletes to its children.
-                # executescript commits any prior transaction, so start inside the script.
                 conn.execute("PRAGMA foreign_keys = OFF")
                 try:
-                    conn.executescript("BEGIN IMMEDIATE;\n" + sql_script)
+                    conn.execute("BEGIN IMMEDIATE")
+                    # Another worker may have migrated while we waited for the lock.
+                    if version in get_applied_migrations(conn):
+                        conn.rollback()
+                        continue
+                    # executescript commits open transactions. Execute complete statements
+                    # individually to keep the lock through the version write.
+                    statement = ""
+                    for char in sql_script:
+                        statement += char
+                        if char == ";" and sqlite3.complete_statement(statement):
+                            conn.execute(statement)
+                            statement = ""
+                    if statement.strip():
+                        conn.execute(statement)
                     violation = conn.execute("PRAGMA foreign_key_check").fetchone()
                     if violation is not None:
                         raise sqlite3.IntegrityError(f"Invalid foreign key in {violation[0]}")

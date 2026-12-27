@@ -398,11 +398,11 @@ class Database:
     # -----------------------------------------------------------------
 
     def insert_task(self, task: TaskRecord) -> None:
-        """Insert or replace a benchmark task."""
+        """Insert a benchmark task without replacing its history."""
         with self._write_lock, self.get_connection() as conn:
             conn.execute(
                 """
-                INSERT OR REPLACE INTO task (
+                INSERT INTO task (
                     task_id, domain, source, source_ref, statement, reference_answer,
                     verifier_type, verifier_spec, complexity_label, split, created_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
@@ -515,6 +515,7 @@ class Database:
         status: str,
         status_detail: str | None = None,
         ended_at: str | None = None,
+        manifest: dict[str, Any] | None = None,
     ) -> bool:
         """Advance an open run once. Terminal results are immutable."""
         if status in ("completed", "cancelled", "halted_budget", "failed") and ended_at is None:
@@ -525,11 +526,12 @@ class Database:
                 UPDATE run
                 SET status = ?,
                     status_detail = COALESCE(?, status_detail),
-                    ended_at = COALESCE(?, ended_at)
+                    ended_at = COALESCE(?, ended_at),
+                    manifest_json = COALESCE(?, manifest_json)
                 WHERE run_id = ? AND status IN ('queued', 'running')
                     AND (status = 'queued' OR ? != 'running');
                 """,
-                (status, status_detail, ended_at, run_id, status),
+                (status, status_detail, ended_at, json.dumps(manifest) if manifest is not None else None, run_id, status),
             )
             return cursor.rowcount == 1
 
@@ -544,6 +546,7 @@ class Database:
         status_detail: str | None = None,
         wall_ms: int | None = None,
         orchestration_ms: int | None = None,
+        observed_models: set[str] | None = None,
     ) -> None:
         """Finalize run with final totals, compliance status, and quality score."""
         now_utc = datetime.datetime.now(datetime.UTC).isoformat()
@@ -562,7 +565,9 @@ class Database:
                     supervision_cost_usd = ?,
                     orchestration_ms = ?,
                     quality_composite = ?,
-                    compliant_all = ?
+                    compliant_all = ?,
+                    manifest_json = CASE WHEN ? THEN manifest_json
+                        ELSE json_set(manifest_json, '$.model_identifiers.observed', json(?)) END
                 WHERE run_id = ? AND status IN ('queued', 'running');
                 """,
                 (
@@ -578,6 +583,8 @@ class Database:
                     orchestration_ms,
                     quality_composite,
                     1 if compliant_all else 0,
+                    observed_models is None,
+                    json.dumps(sorted(observed_models or ())),
                     run_id,
                 ),
             )
@@ -610,7 +617,7 @@ class Database:
         with self._write_lock, self.get_connection() as conn:
             conn.execute(
                 """
-                INSERT OR REPLACE INTO team_config (
+                INSERT INTO team_config (
                     config_id, run_id, team_size, origin, topology, roles_json,
                     mvts_proposed, subscores_json, memory_mem_id, memory_similarity
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
@@ -726,9 +733,16 @@ class Database:
             )
             return [AgentOutputRecord(**dict(row)) for row in cursor.fetchall()]
 
-    def insert_score(self, score: ScoreRecord) -> None:
+    def insert_score(self, score: ScoreRecord, *, run_id: str | None = None) -> None:
         """Insert a score layer. Never collapses layers (FR-15)."""
         with self._write_lock, self.get_connection() as conn:
+            if run_id is not None:
+                conn.execute("BEGIN IMMEDIATE")
+                owner = conn.execute(
+                    "SELECT run_id FROM agent_output WHERE output_id = ?", (score.output_id,)
+                ).fetchone()
+                if owner is None or owner[0] != run_id:
+                    raise ValueError("Score output must belong to the sink run")
             conn.execute(
                 """
                 INSERT INTO score (
@@ -950,7 +964,7 @@ class Database:
         with self.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(
-                "SELECT * FROM decision_log WHERE run_id = ? ORDER BY created_at ASC;",
+                "SELECT * FROM decision_log WHERE run_id = ? ORDER BY created_at ASC, rowid ASC;",
                 (run_id,),
             )
             return [DecisionLogRecord(**dict(row)) for row in cursor.fetchall()]
@@ -959,10 +973,23 @@ class Database:
     # Configuration Memory (FR-21..FR-23)
     # -----------------------------------------------------------------
 
-    def insert_config_memory(self, memory: ConfigMemoryRecord) -> None:
+    def insert_config_memory(self, memory: ConfigMemoryRecord, *, validate_embedding: bool = False) -> None:
         """Store validated configuration into memory."""
         with self._write_lock, self.get_connection() as conn:
-            source = conn.execute("SELECT task_id FROM run WHERE run_id = ?", (memory.source_run_id,)).fetchone()
+            if validate_embedding:
+                conn.execute("BEGIN IMMEDIATE")
+                mismatch = conn.execute(
+                    "SELECT 1 FROM config_memory WHERE embed_model != ? OR length(embedding) != ?",
+                    (memory.embed_model, len(memory.embedding)),
+                ).fetchone()
+                if mismatch:
+                    raise ValueError("Memory embedding model and dimension must match the store")
+            source = conn.execute(
+                "SELECT r.task_id, t.domain FROM run r JOIN task t ON t.task_id = r.task_id WHERE r.run_id = ?",
+                (memory.source_run_id,),
+            ).fetchone()
+            if source is not None and source[1] != memory.domain:
+                raise ValueError("Memory domain must match its source task")
             if source is None or source[0] != memory.task_id:
                 raise ValueError("Memory task must match its source run")
             conn.execute(
@@ -1009,10 +1036,13 @@ class Database:
             cursor.execute(query, tuple(params))
             return [ConfigMemoryRecord(**dict(row)) for row in cursor.fetchall()]
 
-    def delete_config_memory(self) -> int:
+    def delete_config_memory(self, *, source_run_id: str | None = None) -> int:
         """Reset memory store (FR-23 / API_SPEC DELETE /v1/memory)."""
         with self._write_lock, self.get_connection() as conn:
-            cursor = conn.execute("DELETE FROM config_memory;")
+            if source_run_id is None:
+                cursor = conn.execute("DELETE FROM config_memory;")
+            else:
+                cursor = conn.execute("DELETE FROM config_memory WHERE source_run_id = ?", (source_run_id,))
             return cursor.rowcount
 
     # -----------------------------------------------------------------

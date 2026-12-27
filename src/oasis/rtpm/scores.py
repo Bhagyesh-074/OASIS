@@ -101,9 +101,6 @@ class ScoreSink(Protocol):
         ...  # pragma: no cover
 
 
-# TODO: Add SqliteScoreSink implementing ScoreSink against oasis.db once db/
-#       schema writers are available (kept decoupled per FR-15 and module boundaries).
-
 
 class InMemoryScoreSink:
     """In-memory :class:`ScoreSink` preserving per-layer rows and uniqueness.

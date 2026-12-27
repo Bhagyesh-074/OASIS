@@ -5,7 +5,11 @@ Embeddings are stored as 384-float little-endian BLOBs from all-MiniLM-L6-v2. Fr
 
 Schema
 
-The numbered migrations in `src/oasis/db/schema` define the executable schema. Version 2 backfills memory task IDs from source runs and uses `legacy:<run_id>` for old attempts. It preserves historical sweep rows under `legacy` and leaves unknown swap modes and call IDs null. Each migration runs in a transaction with a foreign-key check before commit.
+The numbered migrations in `src/oasis/db/schema` define the executable schema. Version 2 backfills memory task IDs from source runs and uses `legacy:<run_id>` for old attempts. It preserves historical sweep rows under `legacy` and leaves unknown swap modes and call IDs null. Each migration runs in a transaction with a foreign-key check before commit. Version 3 prevents decision updates, deletes and replacement writes. A run with decisions cannot be deleted through a cascade. Agent predecessors, outputs and injected failures must belong to the same run.
+
+The runner and API record a versioned manifest with attempt identity, budget, seed, configuration hashes, configured models, Python and dependency versions, lock hash and Git revision. Finalization records observed model identifiers with the totals. Packaged builds can supply `OASIS_GIT_COMMIT`. Unavailable metadata is recorded as null. CLI reproduction requires a clean checkout.
+
+The SQLite sinks in `oasis.db.sinks` bind writes to a run. Memory reads span runs for retrieval. Embeddings use little-endian float32 values and must share a model and dimension. A duplicate output and layer raises `DuplicateLayerScoreError` in the score sink.
 
 ```sql
 -- ============ Benchmark definition ============

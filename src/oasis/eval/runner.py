@@ -45,7 +45,9 @@ from oasis.db.models import (
     TaskRecord,
     TeamConfigRecord,
 )
+from oasis.db.sinks import SQLiteDecisionSink
 from oasis.eval.lifecycle import RunCancelled, RunControl, own_run
+from oasis.eval.manifest import run_manifest
 from oasis.gateway._hash import hash_request
 from oasis.gateway.fake_llm import FakeLLM
 from oasis.gateway.jsonl_sink import JSONLSink
@@ -53,7 +55,7 @@ from oasis.gateway.litellm_hooks import Gateway, GatewayHaltError
 from oasis.rbe.budget import Budget, BudgetState
 from oasis.rbe.reducer import BudgetInfeasibleError, TeamReducer
 from oasis.tce import estimate as estimate_complexity
-from oasis.xai.decision_log import DecisionLog, InMemorySink
+from oasis.xai.decision_log import DecisionLog
 
 CONFIG_DIR = Path(__file__).resolve().parent.parent.parent.parent / "config"
 
@@ -391,8 +393,9 @@ class BenchmarkRunner:
             started_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         )
         if existing is None:
+            run_record.manifest_json = run_manifest(run_record)
             self.db.create_run(run_record)
-        elif not self.db.update_run_status(run_id, status="running"):
+        elif not self.db.update_run_status(run_id, status="running", manifest=run_manifest(existing)):
             raise ValueError(f"Run {run_id!r} is no longer queued")
 
         if control.cancelled.is_set() or self.db.get_cumulative_spend() >= self.spend_ceiling_usd:
@@ -405,7 +408,7 @@ class BenchmarkRunner:
             assert final_run is not None
             return final_run
 
-        decision_log = DecisionLog(run_id, InMemorySink())
+        decision_log = DecisionLog(run_id, SQLiteDecisionSink(self.db, run_id))
         try:
             roles, origin, _reductions = self.prepare_team_roles(
                 task,
@@ -511,6 +514,7 @@ class BenchmarkRunner:
             response = gw.call(
                 model=model, messages=call_messages, temperature=temperature, agent_id=current_ag_id
             )
+            observed_models.add(response.get("model") or model)
             return {
                 "agent_id": current_ag_id,
                 "role_slot": role_name,
@@ -520,6 +524,7 @@ class BenchmarkRunner:
                 "prompt_sha": response["_prompt_sha"],
             }
 
+        observed_models: set[str] = set()
         try:
             runnable = adapter.build({
                 "roles": roles, "topology": "hub_and_spoke", "complete_turn": complete_turn,
@@ -634,6 +639,7 @@ class BenchmarkRunner:
                 status_detail=status_detail,
                 wall_ms=wall_ms,
                 orchestration_ms=orch_ms,
+                observed_models=observed_models,
             )
 
         broadcast_run_event(run_id, "run_completed", {"run_id": run_id, "status": status, "compliant": compliant_all})
@@ -721,6 +727,7 @@ class BenchmarkRunner:
                             status_detail=f"execution_error: {type(exc).__name__}",
                             ended_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                         )
+                        existing.manifest_json = run_manifest(existing)
                         self.db.create_run(existing)
                     elif existing.status in ("queued", "running"):
                         self.db.update_run_status(

@@ -27,7 +27,6 @@ from oasis.gateway.jsonl_sink import JSONLSink
 from oasis.gateway.litellm_hooks import Gateway
 from oasis.rbe.budget import Budget
 from oasis.tce.types import Estimate, SubScores
-from oasis.xai.decision_log import InMemorySink, assert_all_justified
 
 
 @pytest.fixture
@@ -192,7 +191,7 @@ async def test_cancel_queued_run_prevents_start_and_late_writes(
 
 @pytest.mark.asyncio
 async def test_runner_shares_decision_log_for_planning_and_execution(
-    runner_env: tuple[Database, BenchmarkRunner], monkeypatch: pytest.MonkeyPatch,
+    runner_env: tuple[Database, BenchmarkRunner],
 ) -> None:
     db, runner = runner_env
     task = TaskRecord(
@@ -200,16 +199,19 @@ async def test_runner_shares_decision_log_for_planning_and_execution(
         statement="Write a parser", split="eval",
     )
     db.insert_task(task)
-    sink = InMemorySink()
-    monkeypatch.setattr("oasis.eval.runner.InMemorySink", lambda: sink)
     result = await runner.run_task(
         task, arm="rbe_only", seed=1,
         budget=Budget(max_tokens=40000, max_cost_usd=1, max_wall_seconds=120, max_calls=20),
     )
     assert result.status == "completed"
-    assert all(record.run_id == result.run_id for record in sink.records)
-    assert_all_justified(sink.records)
-    names = [record.decision for record in sink.records]
+    reopened = Database(db.db_path)
+    records = reopened.get_decisions(result.run_id)
+    assert all(record.run_id == result.run_id and record.justification.strip() for record in records)
+    manifest = json.loads(str(result.manifest_json))
+    assert manifest["seed"] == 1 and manifest["attempt_id"] == result.attempt_id
+    assert manifest["library_versions"] and manifest["config_sha256"] and manifest["uv_lock_sha256"]
+    assert manifest["model_identifiers"]["observed"]
+    names = [record.decision for record in records]
     assert "reduce_merge" in names
     assert "admit_allow" in names
     assert names.index("reduce_merge") < names.index("admit_allow")
@@ -380,7 +382,7 @@ async def test_tce_arm_uses_configured_estimator_and_persists_run_decision(
     role_names = [role["role"] for role in roles]
     assert len(set(role_names)) == 8
     decisions = db.get_decisions(result.run_id)
-    assert len(decisions) == 1
+    assert sum(d.decision == "estimate_mvts" for d in decisions) == 1
     assert decisions[0].component == "TCE"
     assert decisions[0].decision == "estimate_mvts"
     assert decisions[0].justification == "MVTS=8 from the configured estimator"

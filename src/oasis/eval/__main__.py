@@ -4,43 +4,15 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import hashlib
-import importlib.metadata
 import json
-import os
-import platform
 import subprocess
 from collections.abc import Sequence
 from pathlib import Path
 
 from oasis.db.models import Database
+from oasis.eval.manifest import REPO_ROOT, capture_environment
 from oasis.eval.runner import DEFAULT_MATRIX_ARMS, BenchmarkRunner
 from oasis.eval.stats import compute_metrics_summary
-
-REPO_ROOT = Path(__file__).resolve().parents[3]
-CONFIG_DIR = REPO_ROOT / "config"
-MODEL_ENV_DEFAULTS = {
-    "OASIS_MODEL_DEFAULT": "gpt-4o-mini-2024-07-18",
-    "OASIS_MODEL_CHEAP": "gpt-4o-mini-2024-07-18",
-    "OASIS_MODEL_STRONG": "gpt-4o-2024-11-20",
-    "OASIS_MODEL_JUDGE": "gpt-4o-mini-2024-07-18",
-}
-MANIFEST_DISTRIBUTIONS = (
-    "oasis",
-    "datasets",
-    "fastapi",
-    "litellm",
-    "networkx",
-    "numpy",
-    "pandas",
-    "pydantic",
-    "python-dotenv",
-    "python-ulid",
-    "scipy",
-    "sentence-transformers",
-    "spacy",
-    "uvicorn",
-)
 
 
 def build_result_manifest(
@@ -55,18 +27,8 @@ def build_result_manifest(
     observed_models: Sequence[str],
 ) -> dict[str, object]:
     """Capture the code, configuration, model, and dependency versions for a result."""
-    commit = subprocess.run(
-        ["git", "rev-parse", "HEAD"],
-        cwd=REPO_ROOT,
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
-    config_hashes = {
-        path.relative_to(REPO_ROOT).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
-        for path in sorted(CONFIG_DIR.rglob("*.yaml"))
-    }
-
+    environment = capture_environment(strict=True)
+    environment["model_identifiers"]["observed"] = sorted(set(observed_models))
     return {
         "job_id": job_id,
         "mode": mode,
@@ -76,21 +38,7 @@ def build_result_manifest(
         "run_ids": list(run_ids),
         "planned_cells": planned_cells,
         "recorded_cells": len(run_ids),
-        "git_commit": commit,
-        "python_version": platform.python_version(),
-        "library_versions": {
-            distribution: importlib.metadata.version(distribution)
-            for distribution in MANIFEST_DISTRIBUTIONS
-        },
-        "uv_lock_sha256": hashlib.sha256((REPO_ROOT / "uv.lock").read_bytes()).hexdigest(),
-        "model_identifiers": {
-            "configured": {
-                name: os.environ.get(name, default)
-                for name, default in MODEL_ENV_DEFAULTS.items()
-            },
-            "observed": sorted(set(observed_models)),
-        },
-        "config_sha256": config_hashes,
+        **environment,
     }
 
 
