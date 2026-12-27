@@ -1,0 +1,7 @@
+# RTPM configuration (FR-11, FR-12, FR-14, NFR-4).
+window_size: 3  # PLACEHOLDER: tune on calibration split
+flag_threshold: 0.5  # PLACEHOLDER: tune on calibration split
+escalation_floor: 0.5  # PLACEHOLDER: tune on calibration split
+audit_fraction: 0.1  # PLACEHOLDER: tune on calibration split
+task_weight: 0.5  # PLACEHOLDER: tune on calibration split
+composite_policy: "mean"  # PLACEHOLDER: tune on calibration split
