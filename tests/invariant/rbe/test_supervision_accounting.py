@@ -155,6 +155,7 @@ class TestSupervisionAccounting:
         gw = Gateway(
             sink=sink,
             llm=FakeLLM(),
+            budget_state=BudgetState(Budget(max_tokens=10000, max_cost_usd=1, max_wall_seconds=60, max_calls=20)),
             decision_log=DecisionLog(run_id="test-run", sink=InMemorySink()),
         )
         with pytest.raises(ValueError, match="Invalid purpose"):

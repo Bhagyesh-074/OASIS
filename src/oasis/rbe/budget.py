@@ -13,6 +13,7 @@ Budget state tracks consumption against each dimension and exposes
 from __future__ import annotations
 
 import enum
+from threading import Lock
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -116,6 +117,8 @@ class BudgetState:
 
     def __init__(self, budget: Budget) -> None:
         self._budget = budget
+        # Serialize admission and settlement for callers sharing this budget.
+        self.dispatch_lock = Lock()
         self._tokens: int = 0
         self._cost_usd: float = 0.0
         self._wall_seconds: float = 0.0

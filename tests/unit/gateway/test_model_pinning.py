@@ -18,6 +18,7 @@ from oasis.gateway.litellm_hooks import (
     pre_call_hook,
     validate_model_pinning,
 )
+from oasis.rbe.budget import Budget, BudgetState
 from oasis.xai.decision_log import DecisionLog, InMemorySink
 
 
@@ -46,6 +47,10 @@ class TestModelPinningPureChecks:
     def test_unpinned_models_with_latest_are_rejected(self) -> None:
         """Any model containing 'latest' is recognized as unpinned."""
         unpinned_models = [
+            "gpt-4o",
+            "gpt-4o-mini",
+            "claude-3-5-sonnet",
+            "gpt-4o-2024-02-30",
             "gpt-4o-latest",
             "chatgpt-4o-latest",
             "claude-3-5-sonnet-latest",
@@ -85,6 +90,7 @@ class TestGatewayModelPinningEnforcement:
         gw = Gateway(
             sink=sink,
             llm=fake,
+            budget_state=BudgetState(Budget(max_tokens=10000, max_cost_usd=1, max_wall_seconds=60, max_calls=20)),
             decision_log=DecisionLog(run_id="test-run", sink=InMemorySink()),
         )
 
@@ -113,6 +119,7 @@ class TestGatewayModelPinningEnforcement:
         gw = Gateway(
             sink=sink,
             llm=fake,
+            budget_state=BudgetState(Budget(max_tokens=10000, max_cost_usd=1, max_wall_seconds=60, max_calls=20)),
             decision_log=DecisionLog(run_id="test-run", sink=InMemorySink()),
         )
         resp = gw.call(model=model, messages=[{"role": "user", "content": "hello"}])

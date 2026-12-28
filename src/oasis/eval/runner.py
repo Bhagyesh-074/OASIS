@@ -114,6 +114,7 @@ class _LiteLLMBackend:
             messages=messages,
             temperature=temperature,
             tools=tool_schema,
+            num_retries=0,
         )
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         choice = response.choices[0]
@@ -182,8 +183,8 @@ class RunContext:
     scores: SQLiteScoreSink
     injections: SQLiteInjectionSink
     memory: SQLiteMemoryStore
-    backend: FakeLLM | _LiteLLMBackend | _ReplayLLMBackend
-    call_sink: JSONLSink
+    gateway: Gateway
+    backend_type: type
     adapter: AdapterBase
 
 
@@ -397,11 +398,17 @@ class BenchmarkRunner:
                 raise ValueError(f"Run {run_id!r} is no longer queued")
             try:
                 backend, call_sink = self._backend_and_sink(run)
+                state = BudgetState(run_budget)
+                gateway = Gateway(
+                    sink=call_sink, llm=backend, decision_log=decision_log, budget_state=state,
+                    check_dispatch=control.check_dispatch, on_admission=self._persist_admission,
+                    run_id=run_id,
+                )
                 context = RunContext(
-                    run=run, task=stored, control=control, budget_state=BudgetState(run_budget),
+                    run=run, task=stored, control=control, budget_state=state,
                     decision_log=decision_log, scores=SQLiteScoreSink(self.db, run_id),
                     injections=SQLiteInjectionSink(self.db, run_id), memory=SQLiteMemoryStore(self.db, run_id),
-                    backend=backend, call_sink=call_sink, adapter=self.get_adapter(run.framework),
+                    gateway=gateway, backend_type=type(backend), adapter=self.get_adapter(run.framework),
                 )
                 worker = asyncio.create_task(self._execute_run(context))
                 try:
@@ -442,7 +449,7 @@ class BenchmarkRunner:
         status = "completed"
         status_detail: str | None = None
         observed_models: set[str] = set()
-        gw: Gateway | None = None
+        gw = context.gateway
         try:
             control.check_dispatch()
             if check_spend_ceiling(
@@ -455,13 +462,12 @@ class BenchmarkRunner:
                     task, arm, run_budget, run_id=run_id, decision_log=decision_log,
                 )
                 control.check_dispatch()
-                gw, agents = self._prepare_gateway(context, roles, origin)
+                agents = self._prepare_team(context, roles, origin)
                 await self._run_turns(context, gw, roles, agents, observed_models)
         except (RunCancelled, asyncio.CancelledError):
             control.request_cancel()
             status = "cancelled"
         except GatewayHaltError as exc:
-            assert gw is not None
             refused = next(
                 (event for event in reversed(gw.admission_controller.events)
                  if event["action"] == "halt" and event["call_id"] == exc.call_data.get("call_id")),
@@ -494,18 +500,19 @@ class BenchmarkRunner:
         t_orch_end = time.perf_counter()
         elapsed_ms = int((t_orch_end - t0_orch) * 1000)
         provider_latency_ms = sum(
-            float(record.get("latency_ms", 0.0)) for record in (gw.accounting_log if gw is not None else [])
+            float(record.get("latency_ms", 0.0)) for record in gw.accounting_log
         )
-        if isinstance(context.backend, _ReplayLLMBackend):
+        if context.backend_type is _ReplayLLMBackend:
             orch_ms = elapsed_ms
             wall_ms = elapsed_ms + int(provider_latency_ms)
-        elif isinstance(context.backend, _LiteLLMBackend):
+        elif context.backend_type is _LiteLLMBackend:
             wall_ms = elapsed_ms
             orch_ms = max(0, int(elapsed_ms - provider_latency_ms))
         else:
             wall_ms = elapsed_ms
             orch_ms = elapsed_ms
 
+        observed_models.update(record["model"] for record in gw.accounting_log)
         tot_tokens = budget_state.consumed("max_tokens")
         tot_cost = budget_state.consumed("max_cost_usd")
         tot_calls = budget_state.consumed("max_calls")
@@ -545,14 +552,16 @@ class BenchmarkRunner:
         assert final_run is not None
         return final_run
 
-    def _prepare_gateway(
+    def _persist_admission(self, admission: dict[str, Any]) -> None:
+        event = BudgetEventRecord.model_validate(admission)
+        self.db.insert_budget_event(event)
+        broadcast_run_event(event.run_id, "budget_event", event.model_dump(mode="json"))
+
+    def _prepare_team(
         self, context: RunContext, roles: list[dict[str, Any]], origin: str,
-    ) -> tuple[Gateway, dict[str, str]]:
+    ) -> dict[str, str]:
         run_id = context.run.run_id
         arm = context.run.arm
-        control = context.control
-        decision_log = context.decision_log
-        budget_state = context.budget_state
         team_cfg = TeamConfigRecord(
             run_id=run_id,
             team_size=len(roles),
@@ -581,18 +590,7 @@ class BenchmarkRunner:
 
         broadcast_run_event(run_id, "run_started", {"run_id": run_id, "arm": arm, "team_size": len(roles)})
 
-        gateway = Gateway(
-            sink=context.call_sink,
-            llm=context.backend,
-            check_dispatch=control.check_dispatch,
-            decision_log=decision_log,
-            budget_state=budget_state,
-            run_id=run_id,
-            agent_id=next(iter(agent_instances.values())),
-            purpose="productive",
-        )
-
-        return gateway, agent_instances
+        return agent_instances
 
     async def _run_turns(
         self, context: RunContext, gw: Gateway, roles: list[dict[str, Any]],
@@ -656,15 +654,7 @@ class BenchmarkRunner:
         events = adapter.run(runnable, task_prompt)
         try:
             while not control.cancelled.is_set():
-                controller = gw.admission_controller
-                before = len(controller.events)
-                try:
-                    event = await asyncio.to_thread(next, events, None)
-                finally:
-                    for admission in controller.events[before:]:
-                        budget_event = BudgetEventRecord.model_validate(admission)
-                        self.db.insert_budget_event(budget_event)
-                        broadcast_run_event(run_id, "budget_event", budget_event.model_dump(mode="json"))
+                event = await asyncio.to_thread(next, events, None)
                 if event is None:
                     break
                 role_name = event["agent"]
@@ -692,7 +682,7 @@ class BenchmarkRunner:
                     tokens_in=accounting["tokens_in"],
                     tokens_out=accounting["tokens_out"],
                     cost_usd=accounting["cost_usd"],
-                    latency_ms=accounting["latency_ms"],
+                    latency_ms=round(accounting["latency_ms"]),
                 )
                 self.db.insert_agent_output(output_rec)
                 prior_outputs.append((role_name, content))

@@ -36,7 +36,7 @@ class TestCallCountReconciliation:
         budget_state = BudgetState(budget)
         fake = FakeLLM()
         fake.script(
-            model="gpt-4o",
+            model="gpt-4o-2024-08-06",
             messages=[{"role": "user", "content": "ping"}],
             response={"content": "pong", "usage": {"prompt_tokens": 5, "completion_tokens": 5}},
         )
@@ -49,7 +49,7 @@ class TestCallCountReconciliation:
         )
 
         for _ in range(3):
-            gw.call(model="gpt-4o", messages=[{"role": "user", "content": "ping"}])
+            gw.call(model="gpt-4o-2024-08-06", messages=[{"role": "user", "content": "ping"}])
 
         assert gw.call_count == 3
         assert len(gw.admission_controller.events) == 3
@@ -70,12 +70,12 @@ class TestAccountingReconciliation:
         budget_state = BudgetState(budget)
         fake = FakeLLM()
         fake.script(
-            model="gpt-4o",
+            model="gpt-4o-2024-08-06",
             messages=[{"role": "user", "content": "a"}],
             response={"content": "res a", "usage": {"prompt_tokens": 10, "completion_tokens": 15}, "cost_usd": 0.00025, "latency_ms": 20.0},
         )
         fake.script(
-            model="gpt-4o",
+            model="gpt-4o-2024-08-06",
             messages=[{"role": "user", "content": "b"}],
             response={"content": "res b", "usage": {"prompt_tokens": 20, "completion_tokens": 30}, "cost_usd": 0.00050, "latency_ms": 40.0},
         )
@@ -86,8 +86,8 @@ class TestAccountingReconciliation:
             budget_state=budget_state,
             decision_log=DecisionLog(run_id="test-run", sink=InMemorySink()),
         )
-        gw.call(model="gpt-4o", messages=[{"role": "user", "content": "a"}])
-        gw.call(model="gpt-4o", messages=[{"role": "user", "content": "b"}])
+        gw.call(model="gpt-4o-2024-08-06", messages=[{"role": "user", "content": "a"}])
+        gw.call(model="gpt-4o-2024-08-06", messages=[{"role": "user", "content": "b"}])
 
         expected_tokens = sum(
             r["tokens_in"] + r["tokens_out"] for r in gw.accounting_log
@@ -109,7 +109,7 @@ class TestAccountingReconciliation:
         budget_state = BudgetState(budget)
         fake = FakeLLM()
         fake.script(
-            model="gpt-4o",
+            model="gpt-4o-2024-08-06",
             messages=[{"role": "user", "content": "supervise"}],
             response={"content": "evaluation", "usage": {"prompt_tokens": 50, "completion_tokens": 25}, "cost_usd": 0.00075},
         )
@@ -121,7 +121,7 @@ class TestAccountingReconciliation:
             decision_log=DecisionLog(run_id="test-run", sink=InMemorySink()),
         )
         gw.call(
-            model="gpt-4o",
+            model="gpt-4o-2024-08-06",
             messages=[{"role": "user", "content": "supervise"}],
             purpose="supervision",
         )

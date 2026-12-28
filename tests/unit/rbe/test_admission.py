@@ -90,7 +90,7 @@ class TestProjectCallCost:
 
     def test_project_explicit_overrides(self) -> None:
         call_data = {
-            "model": "gpt-4o",
+            "model": "gpt-4o-2024-08-06",
             "messages": [],
             "projected_tokens": 500,
             "projected_cost_usd": 0.05,
@@ -108,11 +108,11 @@ class TestDowngradeModelMap:
     """Test model downgrade selection."""
 
     def test_gpt4o_downgrades_to_mini(self) -> None:
-        assert get_downgrade_model("gpt-4o") == "gpt-4o-mini"
-        assert get_downgrade_model("gpt-4o-2024-08-06") == "gpt-4o-mini"
+        assert get_downgrade_model("gpt-4o") is None
+        assert get_downgrade_model("gpt-4o-2024-08-06") == "gpt-4o-mini-2024-07-18"
 
     def test_claude_downgrades_to_haiku(self) -> None:
-        assert get_downgrade_model("claude-3-5-sonnet") == "claude-3-haiku"
+        assert get_downgrade_model("claude-3-5-sonnet-20241022") == "claude-3-haiku-20240307"
 
 
 class TestBudgetEventSchemaCompliance:
@@ -129,7 +129,7 @@ class TestBudgetEventSchemaCompliance:
         controller = AdmissionController(state, decision_log=DecisionLog("run-xyz", InMemorySink()))
 
         controller.check({
-            "model": "gpt-4o",
+            "model": "gpt-4o-2024-08-06",
             "messages": [{"role": "user", "content": "test"}],
             "step": 3,
         })
@@ -161,7 +161,7 @@ class TestBudgetEventSchemaCompliance:
         assert event["step"] == 3
         assert isinstance(event["justification"], str)
         assert len(event["justification"]) > 0
-        assert event["model_before"] == "gpt-4o"
+        assert event["model_before"] == "gpt-4o-2024-08-06"
 
 
 class TestHandleHalt:

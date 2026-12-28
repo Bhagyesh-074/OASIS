@@ -269,11 +269,11 @@ class TestRBEDecisionPathsThroughXAI:
         ctrl_a = AdmissionController(BudgetState(budget), run_id="run-a", decision_log=log_a)
         ctrl_b = AdmissionController(BudgetState(budget), run_id="run-b", decision_log=log_b)
 
-        ctrl_a.check({"model": "gpt-4o", "messages": [{"role": "user", "content": "a"}]})
+        ctrl_a.check({"model": "gpt-4o-2024-08-06", "messages": [{"role": "user", "content": "a"}]})
         assert len(sink_a.records) == 1
         assert len(sink_b.records) == 0
 
-        ctrl_b.check({"model": "gpt-4o", "messages": [{"role": "user", "content": "b"}]})
+        ctrl_b.check({"model": "gpt-4o-2024-08-06", "messages": [{"role": "user", "content": "b"}]})
         assert len(sink_a.records) == 1
         assert len(sink_b.records) == 1
 

@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from oasis.gateway.jsonl_sink import JSONLSink
 from oasis.gateway.litellm_hooks import (
     get_call_count,
@@ -13,6 +15,15 @@ from oasis.gateway.litellm_hooks import (
     pre_call_hook,
     reset_call_counter,
 )
+from oasis.rbe.budget import Budget, BudgetState
+from oasis.xai.decision_log import DecisionLog, InMemorySink
+
+
+def admission() -> dict[str, Any]:
+    return {
+        "run_budget_state": BudgetState(Budget(max_tokens=10000, max_cost_usd=1, max_wall_seconds=60, max_calls=5)),
+        "decision_log": DecisionLog("run", InMemorySink()),
+    }
 
 
 class TestPreCallHook:
@@ -20,8 +31,8 @@ class TestPreCallHook:
 
     def test_pre_call_hook_returns_verdict(self) -> None:
         """Hook returns a dict containing a verdict key."""
-        req = {"model": "gpt-4o", "messages": [{"role": "user", "content": "hello"}]}
-        verdict = pre_call_hook(req)
+        req = {"model": "gpt-4o-2024-08-06", "messages": [{"role": "user", "content": "hello"}]}
+        verdict = pre_call_hook(req, **admission())
         assert isinstance(verdict, dict)
         assert "verdict" in verdict
         assert verdict["verdict"] == "allow"
@@ -29,18 +40,17 @@ class TestPreCallHook:
         assert verdict.verdict == "allow"
 
     def test_pre_call_hook_with_custom_admission_fn(self) -> None:
-        """Admission check override is called if provided."""
-        req = {"model": "gpt-4o", "messages": [{"role": "user", "content": "hello"}]}
-        verdict = pre_call_hook(req, admission_fn=lambda _: {"verdict": "downgrade"})
-        assert verdict == "downgrade"
-        assert verdict["verdict"] == "downgrade"
+        """Custom callbacks cannot replace admission."""
+        req = {"model": "gpt-4o-2024-08-06", "messages": [{"role": "user", "content": "hello"}]}
+        with pytest.raises(ValueError, match="Custom admission"):
+            pre_call_hook(req, admission_fn=lambda _: {"verdict": "downgrade"})
 
     def test_pre_call_hook_increments_call_counter(self) -> None:
         """Every pre_call_hook invocation increments the in-memory call counter."""
         reset_call_counter()
         count_before = get_call_count()
-        req = {"model": "gpt-4o", "messages": [{"role": "user", "content": "hello"}]}
-        pre_call_hook(req)
+        req = {"model": "gpt-4o-2024-08-06", "messages": [{"role": "user", "content": "hello"}]}
+        pre_call_hook(req, **admission())
         assert get_call_count() == count_before + 1
 
 
@@ -69,7 +79,7 @@ class TestPostCallHook:
                 })
 
         state = MockBudgetState()
-        req = {"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]}
+        req = {"model": "gpt-4o-2024-08-06", "messages": [{"role": "user", "content": "hi"}]}
         resp = {
             "content": "ok",
             "usage": {"prompt_tokens": 12, "completion_tokens": 8, "total_tokens": 20},
@@ -129,7 +139,7 @@ class TestPostCallHook:
         """post_call_hook must never increment the call counter."""
         reset_call_counter()
         count = get_call_count()
-        req = {"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]}
+        req = {"model": "gpt-4o-2024-08-06", "messages": [{"role": "user", "content": "hi"}]}
         resp = {"usage": {"prompt_tokens": 1, "completion_tokens": 1}, "cost_usd": 0.00001}
         post_call_hook(req, resp)
         assert get_call_count() == count
