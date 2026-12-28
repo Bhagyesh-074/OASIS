@@ -111,7 +111,19 @@ FakeLLM charges $0.00001 per token. The local handoff reserves 128 tokens and $0
 
 The test reopens the database and verifies one completed, compliant run. Six outputs and nine separate score rows link to the correct agent and call IDs. The nine admissions match the nine calls. The 32 decisions include the flag, request, grant, application and follow-up. One replacement links the outgoing agent to the successor in the same slot. The final decision links one memory entry to the source task, active configuration, final quality and cost. Retrying finalization leaves the same entry.
 
-Run the entire acceptance file to include missing references, low quality, a budget halt and a failed decision insert.
+### Alternate outcomes
+
+Run the entire acceptance file to exercise the same full LangGraph runner with different scripted responses and budgets. Each case checks the terminal result in a reopened database.
+
+| Scenario | Expected result |
+|---|---|
+| Six strong answers | The original agent finishes without a flag or swap. The qualifying answer seeds memory. |
+| Handoff costs more than the remaining budget | RBE denies the handoff. The original agent completes the remaining turns and earns a memory entry. |
+| Persistent weakness with a one-swap cap | The successor also scores poorly. The engine denies a second swap before requesting another handoff. Final quality is zero and memory stays empty. |
+| Budget exhausted during execution | The run halts before the next call and returns the best observed output. A separate case verifies that an earlier answer wins when the last answer scores lower. |
+| Teardown failure or cancellation | The run remains active until cleanup finishes. Cancellation takes precedence and preserves any cleanup error. Exactly one terminal event follows the commit. Neither outcome seeds memory. |
+
+The suite also checks missing references, low quality and rollback of a failed decision insert.
 
 ```sh
 uv run --offline --frozen python -m pytest -q --require-models tests/integration/eval/test_supervisor_acceptance.py

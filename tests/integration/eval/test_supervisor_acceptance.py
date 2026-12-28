@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import random
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 import numpy as np
@@ -14,12 +17,15 @@ import pytest
 import pytest_asyncio
 import sentence_transformers
 
+from oasis.adapters.langgraph_adapter import LangGraphAdapter
 from oasis.db.migrate import apply_migrations
 from oasis.db.models import Database, RunRecord, TaskRecord
 from oasis.eval.fixture_quality import reference_quality
+from oasis.eval.lifecycle import request_cancellation
 from oasis.eval.runner import BenchmarkRunner
 from oasis.gateway.fake_llm import FakeLLM
 from oasis.rbe.budget import Budget
+from oasis.replacement.config import load_replacement_config
 from oasis.rtpm.config import load_rtpm_config
 from oasis.rtpm.embedder import MiniLMEmbedder, load_encoder
 from oasis.rtpm.escalation import should_escalate
@@ -80,23 +86,28 @@ def embeddings(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 class TriageLLM(FakeLLM):
     """Bind the ordered script to the actual prompt hashes as the framework runs."""
 
-    def __init__(self) -> None:
+    def __init__(self, script: tuple[str, ...] = SCRIPT, *, costs: tuple[float, ...] | None = None) -> None:
         super().__init__(default_fallback=False)
+        self.responses = script
+        self.costs = costs
 
     def complete(
         self, model: str, messages: list[dict[str, Any]], temperature: float = 0.0,
         tool_schema: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         index = self.call_count
-        assert index < len(SCRIPT), "Unexpected extra provider call"
-        if index in (1, 3, 5):
+        assert index < len(self.responses), "Unexpected extra provider call"
+        if self.responses[index] in JUDGMENTS:
             assert temperature == 0
-            assert SCRIPT[index - 1] in json.dumps(messages)
+            assert self.responses[index - 1] in json.dumps(messages)
         else:
             assert TASK in json.dumps(messages)
+        response: dict[str, Any] = {"content": self.responses[index]}
+        if self.costs is not None:
+            response["cost_usd"] = self.costs[index]
         self.script(
             model=model, messages=messages, temperature=temperature, tool_schema=tool_schema,
-            response={"content": SCRIPT[index]},
+            response=response,
         )
         return super().complete(model, messages, temperature, tool_schema)
 
@@ -137,18 +148,25 @@ def test_triage_fixture_has_one_role_and_six_distinct_observations(embeddings: N
     assert reference_quality(ANSWERS[-2], reference=REFERENCE) == 0.0
 
 
-@pytest_asyncio.fixture
-async def triage_run(
-    tmp_path: Path, embeddings: None, monkeypatch: pytest.MonkeyPatch,
-) -> tuple[Database, RunRecord, TriageLLM]:
-    path = tmp_path / "triage.db"
+@pytest.fixture
+def triage_case(tmp_path: Path, embeddings: None) -> tuple[Database, TaskRecord]:
+    path = tmp_path / "outcome.db"
     apply_migrations(path)
     db = Database(path)
     task = TaskRecord(
         task_id="support-triage", domain="support_triage", source="authored", split="eval",
-        statement=TASK, reference_answer=REFERENCE, verifier_type=None, verifier_spec=None,
+        statement=TASK, reference_answer=REFERENCE,
     )
     db.insert_task(task)
+    return db, task
+
+
+@pytest_asyncio.fixture
+async def triage_run(
+    tmp_path: Path, triage_case: tuple[Database, TaskRecord], monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Database, RunRecord, TriageLLM]:
+    db, task = triage_case
+    path = db.db_path
     assert db.list_config_memory() == []
     stored_task = db.get_task(task.task_id)
     assert stored_task is not None and stored_task.verifier_type is None and stored_task.verifier_spec is None
@@ -357,6 +375,7 @@ async def test_full_supervisor_budget_denial_keeps_original_agent(tmp_path: Path
     assert run.status == "halted_budget" and run.total_calls == provider.call_count == 6
     assert run.quality_composite is None and not db.list_config_memory()
     saved = Database(path)
+    assert saved.get_run(run.run_id) == run and run.ended_at
     (agent,) = saved.get_agent_instances(run.run_id)
     assert agent.active_to_step is None
     (denial,) = saved.get_replacement_events(run.run_id)
@@ -396,15 +415,11 @@ async def test_unqualified_run_skips_memory(
 
 
 @pytest.mark.asyncio
-async def test_failed_terminal_write_rolls_back_memory_and_preserves_usage(tmp_path: Path, embeddings: None) -> None:
-    path = tmp_path / "rollback.db"
-    apply_migrations(path)
-    db = Database(path)
-    task = TaskRecord(
-        task_id="triage", domain="support_triage", source="authored", split="eval",
-        statement=TASK, reference_answer=REFERENCE,
-    )
-    db.insert_task(task)
+async def test_failed_terminal_write_rolls_back_memory_and_preserves_usage(
+    tmp_path: Path, triage_case: tuple[Database, TaskRecord],
+) -> None:
+    db, task = triage_case
+    path = db.db_path
     with db.get_connection() as conn:
         conn.execute("""CREATE TRIGGER reject_store BEFORE INSERT ON decision_log
                         WHEN NEW.decision = 'store_config'
@@ -412,8 +427,174 @@ async def test_failed_terminal_write_rolls_back_memory_and_preserves_usage(tmp_p
     runner = BenchmarkRunner(db=db, fake_llm=TriageLLM(), cache_dir=tmp_path / "calls")
     run = await runner.run_task(task, arm="full", seed=1)
     saved = Database(path)
+    assert saved.get_run(run.run_id) == run and run.ended_at
     assert run.status == "failed" and run.status_detail == "finalization_error: IntegrityError"
     assert run.total_calls == 9 and run.supervision_tokens > 0 and run.total_cost_usd > 0
+    assert run.quality_composite is None and not saved.list_config_memory()
+    assert "final_config" not in json.loads(str(run.manifest_json))
+    assert saved.get_decisions(run.run_id)[-1].decision == "post_swap_scored"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refuse_handoff", [False, True])
+async def test_original_agent_completes(
+    triage_case: tuple[Database, TaskRecord], tmp_path: Path, refuse_handoff: bool,
+) -> None:
+    db, task = triage_case
+    # Leave $0.0008 after six calls. The handoff needs $0.00128, but three
+    # further cheap turns still fit. The first three outputs trigger a flag.
+    if refuse_handoff:
+        provider = TriageLLM(SCRIPT, costs=(0.0032,) * 6 + (0.0001,) * 3)
+    else:
+        provider = TriageLLM(ANSWERS[3:] * 2)
+    runner = BenchmarkRunner(db=db, fake_llm=provider, cache_dir=tmp_path / "calls")
+    result = await runner.run_task(
+        task, budget=Budget(max_tokens=80000, max_cost_usd=0.02, max_wall_seconds=150, max_calls=25),
+    )
+    saved = Database(db.db_path)
+    run = saved.get_run(result.run_id)
+    assert run == result and run.status == "completed" and run.ended_at
+    assert run.quality_composite == 1.0 and run.compliant_all
+    assert run.total_calls == provider.call_count == (9 if refuse_handoff else 6)
+    (agent,) = saved.get_agent_instances(run.run_id)
+    outputs = saved.get_agent_outputs(run.run_id)
+    assert len(outputs) == 6 and all(row.agent_id == agent.agent_id for row in outputs)
+    assert outputs[-1].content == REFERENCE
+    events = saved.get_replacement_events(run.run_id)
+    decisions = [row.decision for row in saved.get_decisions(run.run_id)]
+    assert "replace_agent" not in decisions
+    if refuse_handoff:
+        (denial,) = events
+        assert denial.outcome == "denied_budget" and denial.output_id == outputs[2].output_id
+        assert denial.in_agent_id is None and denial.out_agent_id == agent.agent_id
+        assert decisions.count("replacement_denied_budget") == decisions.count("replacement_aborted_budget") == 1
+        (refusal,) = [row for row in saved.get_decisions(run.run_id) if row.decision == "replacement_denied_budget"]
+        evidence = json.loads(refusal.inputs_json)
+        assert evidence["dimension"] == "cost" and evidence["event_id"] == denial.event_id
+        assert evidence["estimated_cost_usd"] == pytest.approx(0.00128)
+        assert run.total_cost_usd == pytest.approx(0.0195)
+    else:
+        assert not events and "flag_agent" not in decisions
+    (memory,) = saved.list_config_memory()
+    assert memory.source_run_id == run.run_id
+    assert json.loads(str(run.manifest_json))["final_config"]["roles"][0]["agent_id"] == agent.agent_id
+
+
+@pytest.mark.asyncio
+async def test_persistent_weakness_hits_run_cap(
+    triage_case: tuple[Database, TaskRecord], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db, task = triage_case
+    config = replace(load_replacement_config(), max_replacements_per_run=1)
+    monkeypatch.setattr("oasis.eval.runner.load_replacement_config", lambda: config)
+    provider = TriageLLM(SCRIPT[:6] * 2)
+    runner = BenchmarkRunner(db=db, fake_llm=provider, cache_dir=tmp_path / "calls")
+    result = await runner.run_task(task)
+    saved = Database(db.db_path)
+    run = saved.get_run(result.run_id)
+    assert run == result and run.status == "completed" and run.ended_at
+    assert run.total_calls == provider.call_count == 12
+    assert run.quality_composite == 0.0 and not saved.list_config_memory()
+    original, successor = saved.get_agent_instances(run.run_id)
+    outputs = saved.get_agent_outputs(run.run_id)
+    assert [row.agent_id for row in outputs] == [original.agent_id] * 3 + [successor.agent_id] * 3
+    swap, denial = saved.get_replacement_events(run.run_id)
+    assert swap.outcome == "executed" and swap.in_agent_id == successor.agent_id
+    assert swap.quality_after == pytest.approx(0.35)
+    assert denial.outcome == "denied_cap" and denial.out_agent_id == successor.agent_id
+    assert denial.in_agent_id is None and denial.output_id == outputs[-1].output_id
+    decisions = saved.get_decisions(run.run_id)
+    assert sum(row.decision == "request_handoff" for row in decisions) == 1
+    (cap,) = [row for row in decisions if row.decision == "replacement_denied_cap"]
+    evidence = json.loads(cap.inputs_json)
+    assert evidence["event_id"] == denial.event_id
+    assert evidence["swaps_done"] == evidence["max_replacements_per_run"] == 1
+
+
+@pytest.mark.asyncio
+async def test_tiny_budget_halts_before_next_turn(
+    triage_case: tuple[Database, TaskRecord], tmp_path: Path,
+) -> None:
+    db, task = triage_case
+    provider = TriageLLM((REFERENCE,), costs=(0.01499,))
+    runner = BenchmarkRunner(db=db, fake_llm=provider, cache_dir=tmp_path / "calls")
+    # The team fits the initial estimate. The first charge leaves $0.00001
+    # for the next call, which cannot fit even at the cheap model's rate.
+    result = await runner.run_task(
+        task, budget=Budget(max_tokens=15000, max_cost_usd=0.015, max_wall_seconds=150, max_calls=4),
+    )
+    saved = Database(db.db_path)
+    run = saved.get_run(result.run_id)
+    assert run == result and run.status == "halted_budget" and run.ended_at
+    assert run.total_calls == provider.call_count == 1
+    allowed, refused = saved.get_budget_events(run.run_id)
+    assert allowed.action == "allow" and refused.action == "halt" and refused.dimension == "cost"
+    assert refused.remaining == pytest.approx(0.00001)
+    (output,) = saved.get_agent_outputs(run.run_id)
+    assert output.call_id == allowed.call_id
+    assert run.best_output == {"output_id": output.output_id, "content": REFERENCE}
+    assert run.quality_composite is None and not saved.list_config_memory()
+    assert not saved.get_replacement_events(run.run_id)
+    assert [row.decision for row in saved.get_decisions(run.run_id)][-2:] == ["admit_halt", "run_halt"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel,fail", [(False, True), (True, False), (True, True)])
+async def test_terminal_state_during_teardown(
+    triage_case: tuple[Database, TaskRecord], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    cancel: bool, fail: bool,
+) -> None:
+    db, task = triage_case
+    provider = TriageLLM()
+    runner = BenchmarkRunner(db=db, fake_llm=provider, cache_dir=tmp_path / "calls")
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release = Event()
+    teardown = LangGraphAdapter.teardown
+    calls = []
+    terminal = []
+
+    def pause(adapter: LangGraphAdapter) -> None:
+        calls.append(adapter)
+        loop.call_soon_threadsafe(entered.set)
+        if not release.wait(timeout=10):
+            raise TimeoutError("Teardown was not released")
+        teardown(adapter)
+        if fail:
+            raise RuntimeError("Teardown failed")
+
+    def publish(run_id: str, kind: str, data: dict[str, Any]) -> None:
+        if kind == "run_completed":
+            saved = Database(db.db_path).get_run(run_id)
+            assert saved is not None and saved.status == data["status"]
+            terminal.append(saved.status)
+
+    monkeypatch.setattr(LangGraphAdapter, "teardown", pause)
+    monkeypatch.setattr("oasis.api.routes_runs.broadcast_run_event", publish)
+    worker = asyncio.create_task(runner.run_task(task, run_id="cleanup"))
+    cancellation = None
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=30)
+        if cancel:
+            cancellation = asyncio.create_task(request_cancellation(db, "cleanup"))
+            await asyncio.sleep(0)
+            assert not cancellation.done()
+        pending = Database(db.db_path).get_run("cleanup")
+        assert pending is not None and pending.status == "running" and pending.ended_at is None
+        assert not worker.done() and not terminal and not db.list_config_memory()
+    finally:
+        release.set()
+    result = await worker
+    if cancellation is not None:
+        assert not await cancellation
+    saved = Database(db.db_path)
+    run = saved.get_run("cleanup")
+    assert run == result and run.ended_at and run.status == ("cancelled" if cancel else "failed")
+    assert run.status_detail == ("adapter_teardown_error: RuntimeError" if fail else "Cancelled by user request")
+    assert len(calls) == 1 and terminal == [run.status]
+    assert run.total_calls == provider.call_count == 9 and run.supervision_tokens > 0
+    assert run.total_cost_usd == pytest.approx(0.01343)
+    assert saved.get_agent_outputs(run.run_id)[-1].content == REFERENCE
     assert run.quality_composite is None and not saved.list_config_memory()
     assert "final_config" not in json.loads(str(run.manifest_json))
     assert saved.get_decisions(run.run_id)[-1].decision == "post_swap_scored"
