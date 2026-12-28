@@ -320,3 +320,18 @@ def test_post_call_rejects_missing_or_conflicting_run_id(tmp_path: Path) -> None
         gateway.post_call_hook({"model": MODEL, "run_id": "B"}, {})
     gateway.post_call_hook({"model": MODEL}, {})
     assert json.loads(path.read_text(encoding="utf-8"))["run_id"] == "A"
+
+
+def test_reject_conflicting_budget_states(tmp_path: Path) -> None:
+    from oasis.rbe.admission import AdmissionController
+
+    budget = Budget(max_tokens=10000, max_cost_usd=1, max_wall_seconds=60, max_calls=5)
+    log = DecisionLog("A", InMemorySink())
+    controller = AdmissionController(BudgetState(budget), decision_log=log)
+    other = BudgetState(budget)
+    with pytest.raises(ValueError, match="budget state"):
+        Gateway(sink=JSONLSink(tmp_path / "calls.jsonl"), decision_log=log,
+                admission_controller=controller, budget_state=other)
+    with pytest.raises(ValueError, match="budget state"):
+        pre_call_hook({"model": MODEL}, other, decision_log=log, admission_controller=controller)
+    assert not controller.events and other.calls == 0

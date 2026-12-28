@@ -71,6 +71,8 @@ async def _execute_single_run(run_id: str, request: RunCreateRequest) -> None:
         from oasis.rbe.budget import Budget
 
         runner = BenchmarkRunner(db=db, mode=request.mode)
+        if request.task_id is not None and request.task_id != run.task_id:
+            raise ValueError("Queued task ID does not match the request")
         await runner.run_task(
             task,
             arm=request.arm,
@@ -151,6 +153,14 @@ def create_run(
                     status_code=404,
                     detail={"code": "unknown_task", "message": f"Task '{task_id}' not found"},
                 )
+        elif (
+            (req.statement is not None and req.statement != existing_task.statement)
+            or (req.domain is not None and req.domain != existing_task.domain)
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail={"code": "validation_error", "message": "Task content conflicts with the stored task"},
+            )
 
     run_id = str(ulid.ULID())
     budget_dict = req.budget.model_dump()

@@ -18,6 +18,7 @@ from oasis.db.models import Database, RunRecord, TaskRecord
 from oasis.eval.runner import (
     BenchmarkRunner,
     ReplayCacheMissError,
+    RunContext,
     _LiteLLMBackend,
     _ReplayLLMBackend,
 )
@@ -662,3 +663,128 @@ async def test_budget_halt_links_to_refused_call_once(runner_env: tuple[Database
         assert inputs["event_id"] == refused.event_id
         assert row.justification.strip()
     assert json.loads(history[-1].inputs_json)["outputs_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_queued_identity_checked_before_claim(runner_env: tuple[Database, BenchmarkRunner]) -> None:
+    db, runner = runner_env
+    task = TaskRecord(task_id="A", domain="code_generation", source="mbpp", statement="Task A", split="eval")
+    other = task.model_copy(update={"task_id": "B", "statement": "Task B"})
+    db.insert_task(task)
+    db.insert_task(other)
+    budget = Budget(max_tokens=10000, max_cost_usd=1, max_wall_seconds=120, max_calls=1)
+    queued = RunRecord(
+        task_id="A", arm="single_agent", seed=1, framework="langgraph", mode="live",
+        budget_json=budget.model_dump(),
+    )
+    db.create_run(queued)
+    initial = db.get_run(queued.run_id)
+    for override in (
+        {"task": other}, {"task": task.model_copy(update={"statement": "Task B"})},
+        {"arm": "vanilla_fixed"}, {"seed": 2}, {"framework": "autogen"}, {"job_id": "other"},
+        {"budget": budget.model_copy(update={"max_calls": 2})}, {"retry_of_run_id": "other"},
+    ):
+        params = {"task": task, "arm": "single_agent", "run_id": queued.run_id, **override}
+        with pytest.raises(ValueError, match="match"):
+            await runner.run_task(**params)
+    runner.mode = "replay"
+    with pytest.raises(ValueError, match="mode"):
+        await runner.run_task(task, arm="single_agent", run_id=queued.run_id)
+    runner.mode = "live"
+    assert runner.fake_llm is not None and runner.fake_llm.call_count == 0
+    assert db.get_run(queued.run_id) == initial
+    assert not db.get_agent_instances(queued.run_id)
+    assert not db.get_agent_outputs(queued.run_id)
+    assert not db.get_decisions(queued.run_id)
+    assert not db.get_budget_events(queued.run_id)
+    assert not list(runner.cache_dir.glob("*.jsonl"))
+    result = await runner.run_task(task, arm="single_agent", run_id=queued.run_id)
+    assert result.status == "completed" and result.attempt_id == queued.attempt_id
+    assert result.total_calls == 1 and result.task_id == "A"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_contexts_finalize_once(
+    runner_env: tuple[Database, BenchmarkRunner], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db, runner = runner_env
+    contexts: list[RunContext] = []
+    finalized: list[str] = []
+    published: list[str] = []
+    execute = runner._execute_run
+    finalize = db.finalize_run
+
+    async def observe(context: RunContext) -> RunRecord:
+        contexts.append(context)
+        return await execute(context)
+
+    def finish(**kwargs: Any) -> bool:
+        finalized.append(kwargs["run_id"])
+        return finalize(**kwargs)
+
+    def publish(run_id: str, kind: str, payload: dict[str, Any]) -> None:
+        if kind == "run_completed":
+            assert db.get_run(run_id).status == payload["status"]
+            published.append(run_id)
+
+    monkeypatch.setattr(runner, "_execute_run", observe)
+    monkeypatch.setattr(db, "finalize_run", finish)
+    monkeypatch.setattr("oasis.eval.runner.broadcast_run_event", publish)
+    tasks = [TaskRecord(task_id=key, domain="code_generation", source="mbpp", statement=key, split="eval")
+             for key in ("A", "B")]
+    for task in tasks:
+        db.insert_task(task)
+    results = await asyncio.gather(*(
+        runner.run_task(task, arm="vanilla_fixed", budget=Budget(
+            max_tokens=40000, max_cost_usd=1, max_wall_seconds=120, max_calls=limit,
+        )) for task, limit in zip(tasks, (1, 5), strict=True)
+    ))
+    assert [r.status for r in results] == ["halted_budget", "completed"]
+    assert [r.total_calls for r in results] == [1, 3]
+    ids = sorted(r.run_id for r in results)
+    assert sorted(finalized) == sorted(published) == ids
+    assert len({r.attempt_id for r in results}) == 2
+    first, second = contexts
+    for key in ("adapter", "budget_state", "decision_log", "scores", "injections", "memory", "control"):
+        assert getattr(first, key) is not getattr(second, key)
+    for ctx in contexts:
+        run_id = ctx.run.run_id
+        assert ctx.scores.run_id == ctx.memory.run_id == ctx.injections.run_id == run_id
+        assert ctx.decision_log.sealed
+        assert not finalize(run_id=run_id, totals={}, compliant_all=False)
+        assert not db.update_run_status(run_id, "running")
+        assert db.get_run(run_id) in results
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["planning", "build", "teardown"])
+async def test_cleanup_on_error(
+    runner_env: tuple[Database, BenchmarkRunner], monkeypatch: pytest.MonkeyPatch, failure: str,
+) -> None:
+    db, runner = runner_env
+    task = TaskRecord(task_id="fail", domain="code_generation", source="mbpp", statement="Task", split="eval")
+    db.insert_task(task)
+    adapter = runner.get_adapter("langgraph")
+    monkeypatch.setattr(runner, "get_adapter", lambda framework: adapter)
+    calls = []
+
+    def fail(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("failure")
+
+    def teardown() -> None:
+        calls.append("teardown")
+        if failure == "teardown":
+            fail()
+
+    monkeypatch.setattr(adapter, "teardown", teardown)
+    if failure == "planning":
+        monkeypatch.setattr(runner, "prepare_team_roles", fail)
+    elif failure == "build":
+        monkeypatch.setattr(adapter, "build", fail)
+    result = await runner.run_task(task, arm="single_agent")
+    assert calls == ["teardown"]
+    assert result.status == "failed" and result.ended_at
+    assert result.total_calls == int(failure == "teardown")
+    assert result.status_detail == (
+        "adapter_teardown_error: RuntimeError" if failure == "teardown" else "execution_error: RuntimeError"
+    )

@@ -126,7 +126,7 @@ def reset_call_counter() -> None:
 # Standalone hook functions
 # ------------------------------------------------------------------
 
-def _validate_controller(controller: Any, decision_log: DecisionLog | None) -> None:
+def _validate_controller(controller: Any, decision_log: DecisionLog | None, budget_state: Any) -> None:
     """Only the RBE controller records its own admission decisions."""
     from oasis.rbe.admission import AdmissionController
 
@@ -134,6 +134,8 @@ def _validate_controller(controller: Any, decision_log: DecisionLog | None) -> N
         raise TypeError("Budget admission requires an RBE AdmissionController")
     if decision_log is not None and controller.decision_log is not decision_log:
         raise ValueError("Budget admission must share the same decision log")
+    if budget_state is not None and controller.budget_state is not budget_state:
+        raise ValueError("Budget admission must share the same budget state")
 
 
 def pre_call_hook(
@@ -184,6 +186,11 @@ def pre_call_hook(
     if decision_log is not None:
         decision_log.require_open()
         decision_log.require_run(req.get("run_id"))
+    if admission_fn is not None and (
+        admission_controller is not None or hasattr(run_budget_state, "remaining")
+        or getattr(run_budget_state, "admission_controller", None) is not None
+    ):
+        raise ValueError("An admission callback cannot override a budget controller")
     if admission_controller is None and admission_fn is None:
         admission_controller = getattr(run_budget_state, "admission_controller", None)
         if admission_controller is None and hasattr(run_budget_state, "check_admission"):
@@ -200,7 +207,8 @@ def pre_call_hook(
             admission_controller = run_budget_state._admission_controller
 
     if admission_controller is not None:
-        _validate_controller(admission_controller, decision_log)
+        state = run_budget_state if hasattr(run_budget_state, "remaining") else None
+        _validate_controller(admission_controller, decision_log, state)
 
     global _CALL_COUNTER
     _CALL_COUNTER += 1
@@ -439,7 +447,10 @@ class Gateway:
             self._admission_controller = None
 
         if self._admission_controller is not None:
-            _validate_controller(self._admission_controller, decision_log)
+            _validate_controller(self._admission_controller, decision_log, budget_state)
+            if admission_fn is not None:
+                raise ValueError("An admission callback cannot override a budget controller")
+            self._budget_state = self._admission_controller.budget_state
 
         # Call counter: incremented exactly once per pre_call_hook
         # invocation. Prompt 7's invariant test will compare this
@@ -576,6 +587,8 @@ class Gateway:
         the gateway's accounting log.
         """
         run_id = self._decision_log.require_run(request.get("run_id"))
+        if "budget_state" in request and request["budget_state"] is not self._budget_state:
+            raise ValueError("Accounting must share the same budget state")
         accounting = post_call_hook(
             request={**request, "run_id": run_id},
             response=response,

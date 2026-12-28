@@ -518,6 +518,8 @@ class Database:
         manifest: dict[str, Any] | None = None,
     ) -> bool:
         """Advance an open run once. Terminal results are immutable."""
+        if status not in ("running", "completed", "cancelled", "halted_budget", "failed"):
+            raise ValueError(f"Invalid run transition to {status!r}")
         if status in ("completed", "cancelled", "halted_budget", "failed") and ended_at is None:
             ended_at = datetime.datetime.now(datetime.UTC).isoformat()
         with self._write_lock, self.get_connection() as conn:
@@ -547,11 +549,13 @@ class Database:
         wall_ms: int | None = None,
         orchestration_ms: int | None = None,
         observed_models: set[str] | None = None,
-    ) -> None:
-        """Finalize run with final totals, compliance status, and quality score."""
+    ) -> bool:
+        """Commit final totals once and report whether this caller won the transition."""
+        if status not in ("completed", "cancelled", "halted_budget", "failed"):
+            raise ValueError(f"Invalid terminal status {status!r}")
         now_utc = datetime.datetime.now(datetime.UTC).isoformat()
         with self._write_lock, self.get_connection() as conn:
-            conn.execute(
+            cursor = conn.execute(
                 """
                 UPDATE run
                 SET status = ?,
@@ -594,6 +598,7 @@ class Database:
                     run_id,
                 ),
             )
+            return cursor.rowcount == 1
 
     def list_runs(
         self, job_id: str | None = None, arm: str | None = None
