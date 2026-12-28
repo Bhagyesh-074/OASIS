@@ -41,6 +41,8 @@ class FlagEvent:
     window_size: int
     dimension_means: dict[str, float]
     breached_dimension: str
+    # Monotonic within a run. Equal scores after recovery still form a new episode.
+    episode: int = 0
 
 
 @dataclass(frozen=True)
@@ -68,6 +70,7 @@ class RollingWindow:
         self._decision_log = decision_log
         self._windows: dict[str, deque[_WindowEntry]] = {}
         self._flagged: dict[str, bool] = {}
+        self._episode = 0
 
     @property
     def decision_log(self) -> DecisionLog:
@@ -188,6 +191,7 @@ class RollingWindow:
             "dimension_means": dimension_means,
             "breached_dimension": breached_dimension,
             "window_scores": window_scores,
+            "episode": self._episode + 1,
         }
         if output_id is not None:
             inputs["output_id"] = output_id
@@ -204,6 +208,7 @@ class RollingWindow:
             justification=justification,
         )
         self._flagged[agent_id] = True
+        self._episode += 1
 
         return FlagEvent(
             agent_id=agent_id,
@@ -212,6 +217,7 @@ class RollingWindow:
             window_size=self._cfg.window_size,
             dimension_means=dimension_means,
             breached_dimension=breached_dimension,
+            episode=self._episode,
         )
 
     def reset(self, agent_id: str) -> None:

@@ -129,5 +129,13 @@ The suite also checks missing references, low quality and rollback of a failed d
 uv run --offline --frozen python -m pytest -q --require-models tests/integration/eval/test_supervisor_acceptance.py
 ```
 
+### Replacement policy
+
+Run the replacement unit and integration suites with the database contract and supervisor acceptance tests to verify the [transition table](INTEGRATION_CONTRACT.md#template-selection-and-recovery). The tests cover both starting templates, all dimensions, fallback, duplicate flags, recovery after refusal, pending capacity, unsupported adapters and history across swaps. Migration 005 preserves historical rows and distinguishes template exhaustion in SQLite, run summaries and event streams.
+
+```sh
+uv run --offline --frozen python -m pytest -q --require-models tests/unit/replacement tests/integration/replacement tests/contract/db/test_event_contracts.py tests/integration/eval/test_supervisor_acceptance.py
+```
+
 Definition of done
 A component is done when its FR-mapped unit tests pass, it participates in a green end-to-end integration run, its decisions appear in the decision log with justifications, its costs appear in the accounting reconciliation, and its section of the paper's method description is drafted. The last condition exists because writing the method reveals design incoherence faster than any test.

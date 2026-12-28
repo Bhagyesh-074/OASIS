@@ -99,7 +99,7 @@ export interface ReplacementEvent {
   output_id: string | null;
   template_id: string | null;
   swap_mode: 'immediate' | 'boundary' | null;
-  outcome: 'executed' | 'pending' | 'cancelled' | 'denied_budget' | 'denied_cap' | 'unsupported_adapter';
+  outcome: 'executed' | 'pending' | 'cancelled' | 'denied_budget' | 'denied_cap' | 'denied_exhausted' | 'unsupported_adapter';
   decision: 'replacement_denied_budget' | null;
   reason: string | null;
   step: number;

@@ -10,6 +10,9 @@ from typing import Any
 
 import yaml
 
+from oasis.gateway.litellm_hooks import validate_model_pinning
+from oasis.rbe.admission import project_call_cost
+
 
 @dataclass(frozen=True)
 class AgentTemplate:
@@ -29,6 +32,11 @@ class AgentTemplate:
     model: str
     temperature: float
     system_prompt: str | None = None
+
+    @property
+    def estimated_usd_per_1000_tokens(self) -> float:
+        """Use the admission projection for comparison, separate from handoff pricing."""
+        return project_call_cost({"model": self.model, "estimated_tokens": 1000})["cost"]
 
 
 class TemplateLibrary:
@@ -86,6 +94,7 @@ class TemplateLibrary:
             model = entry.get("model")
             if not isinstance(model, str) or not model.strip():
                 raise ValueError(f"Template {tid_raw!r} missing non-empty 'model'")
+            validate_model_pinning(model.strip())
             temp_raw = entry.get("temperature")
             if isinstance(temp_raw, bool) or not isinstance(temp_raw, (int, float)):
                 raise TypeError(
@@ -98,8 +107,8 @@ class TemplateLibrary:
                     f"Template {tid_raw!r} 'temperature' must be finite; got {temp!r}"
                 )
             prompt = entry.get("system_prompt")
-            if prompt is not None and (not isinstance(prompt, str) or not prompt.strip()):
-                raise ValueError(f"Template {tid_raw!r} requires a non-empty system prompt when supplied")
+            if not isinstance(prompt, str) or not prompt.strip():
+                raise ValueError(f"Template {tid_raw!r} requires a non-empty system prompt")
             parsed[tid_raw] = AgentTemplate(
                 template_id=tid_raw,
                 model=model.strip(),

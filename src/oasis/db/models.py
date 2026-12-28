@@ -214,7 +214,9 @@ class ReplacementEventRecord(BaseModel):
     run_id: str
     step: int
     out_agent_id: str
-    outcome: Literal["pending", "executed", "cancelled", "denied_budget", "denied_cap", "unsupported_adapter"]
+    outcome: Literal[
+        "pending", "executed", "cancelled", "denied_budget", "denied_cap", "denied_exhausted", "unsupported_adapter",
+    ]
     trigger_dimension: str
     justification: str
     in_agent_id: str | None = None
@@ -248,7 +250,7 @@ class ReplacementEventRecord(BaseModel):
 
     @property
     def denied(self) -> bool:
-        return self.outcome in ("denied_budget", "denied_cap", "unsupported_adapter")
+        return self.outcome in ("denied_budget", "denied_cap", "denied_exhausted", "unsupported_adapter")
 
 
 class ConfigMemoryRecord(BaseModel):

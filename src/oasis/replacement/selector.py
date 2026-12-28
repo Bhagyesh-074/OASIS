@@ -52,6 +52,11 @@ def _used_for_slot(
     return used
 
 
+def candidate_key(dimension: str, cfg: ReplacementConfig) -> str:
+    """Use the same fallback for selection and exhaustion evidence."""
+    return dimension if dimension in cfg.dimension_to_templates else "composite"
+
+
 def select_template(
     flag_event: FlagEvent,
     role_slot: str,
@@ -95,7 +100,7 @@ def select_template(
         template remains for *role_slot*.
     """
     dim = flag_event.breached_dimension
-    matched_key = dim if dim in cfg.dimension_to_templates else "composite"
+    matched_key = candidate_key(dim, cfg)
     candidates = cfg.dimension_to_templates[matched_key]
     excluded = _used_for_slot(already_used, role_slot)
     if current_template_id is not None and current_template_id.strip():

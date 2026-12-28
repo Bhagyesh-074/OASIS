@@ -12,6 +12,40 @@ At baseline `ea0150e`, [the adapter](../src/oasis/adapters/base.py) yields conte
 
 When the supervisor flags an agent, the replacement engine checks the cap, template history and adapter capability. It selects a template for the breached dimension and requests handoff budget. A refusal records `replacement_denied_budget` and leaves the current agent active. A grant permits handoff preparation. The runner records a pending replacement and asks the adapter to apply it. LangGraph can confirm before the next turn. AutoGen must report application at a task boundary. CrewAI reports unsupported. Only confirmation changes the active instance, counts a swap and starts a fresh window. Preserve prior state and link the incoming agent to its predecessor. Cancel an unapplied request at teardown.
 
+### Template selection and recovery
+
+The full runner reads the same [template library](../config/templates.yaml) for initial roles and replacements. Estimated teams start on `fast_cheap`. Each turn uses the role name in “You are the {role} agent.” followed by the template instructions. A merged role keeps the selected model, template, temperature and instructions together. A replacement keeps the slot and receives the new instructions and handoff.
+
+| Template | Pinned model | Temperature | Estimated USD per 1,000 tokens | Instructions |
+|---|---|---:|---:|---|
+| `fast_cheap` | `gpt-4o-mini-2024-07-18` | 0.2 | 0.001 | Work on the task and use prior agent output where helpful. |
+| `accurate_slow` | `gpt-4o-2024-11-20` | 0.2 | 0.010 | Check the task requirements and prior work carefully. Correct errors and verify the answer before responding. |
+
+These provisional rates use RBE projections. The handoff request records the selected model rate separately from the reservation. The default reservation estimates one token per four characters of summary and context, with a minimum of ten tokens plus 100 framing tokens at $0.00001 per token. The Gateway accounts for actual model calls.
+
+The engine takes the first eligible candidate from [replacement.yaml](../config/replacement.yaml). The table assumes a fresh slot with capacity and a supporting adapter. Unknown dimensions use the composite list.
+
+| Breach | Ordered candidates | Starting on fast_cheap | Starting on accurate_slow |
+|---|---|---|---|
+| Relevance | accurate_slow, fast_cheap | accurate_slow | fast_cheap |
+| Factuality | accurate_slow | accurate_slow | Exhausted |
+| Adherence | accurate_slow | accurate_slow | Exhausted |
+| Completeness | accurate_slow | accurate_slow | Exhausted |
+| Efficiency | fast_cheap | Exhausted | fast_cheap |
+| Composite or unknown | accurate_slow, fast_cheap | accurate_slow | fast_cheap |
+
+The slot excludes its starting template and every confirmed replacement. Once both templates have served, all dimensions are exhausted. A denial leaves the candidate available. The engine rejects stale agents and mismatched templates. An outstanding boundary request reserves a cap slot and blocks another request for that role. Only confirmation increments the swap count.
+
+| Check in order | Outcome | Handoff request |
+|---|---|---|
+| Confirmed swaps plus pending requests fill the run limit | `denied_cap` | None |
+| Every candidate is excluded | `denied_exhausted` | None |
+| Adapter declares no swap capability | `unsupported_adapter` | None |
+| RBE refuses the reservation | `denied_budget` | One refusal |
+| Adapter declines after a grant | `unsupported_adapter` | One grant, then release |
+
+Each full window of consecutive scores strictly below threshold starts a breach episode. The monitor emits one flag during sustained weakness. A duplicate flag records `replacement_duplicate_flag` without another request or event. After denial, a score at or above threshold ends the episode. Only a fresh full window below threshold can trigger reconsideration. The configured window requires three weak outputs. A confirmed swap starts a separate window for the successor.
+
 The runner writes events to storage before publishing them to subscribers. Each automated decision carries its inputs, component and human-readable justification.
 
 On normal completion, evaluate final quality independently. On every exit, tear down any acquired adapter once, record cleanup failures and reconcile totals. Only a qualifying completed run may seed CM. Under the terminal lock, resolve cancellation, record the memory decision, seal the log and commit the terminal result with any eligible memory write. Publish `run_completed` after commit. A teardown failure prevents successful completion.

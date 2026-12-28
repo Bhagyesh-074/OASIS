@@ -7,16 +7,18 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Literal, Protocol, runtime_checkable
 
-Outcome = Literal["executed", "pending", "denied_budget", "denied_cap", "unsupported_adapter"]
+Outcome = Literal[
+    "executed", "pending", "denied_budget", "denied_cap", "denied_exhausted", "unsupported_adapter",
+]
 SwapMode = Literal["immediate", "boundary"]
 
 VALID_OUTCOMES: frozenset[str] = frozenset(
-    {"executed", "pending", "denied_budget", "denied_cap", "unsupported_adapter"}
+    {"executed", "pending", "denied_budget", "denied_cap", "denied_exhausted", "unsupported_adapter"}
 )
 VALID_SWAP_MODES: frozenset[str] = frozenset({"immediate", "boundary"})
 
 # NOTE (ADR-007): Interference denials MUST be counted from
-# ReplacementEvent.outcome ('denied_budget', 'denied_cap', 'unsupported_adapter'),
+# ReplacementEvent.outcome ('denied_budget', 'denied_cap', 'denied_exhausted', 'unsupported_adapter'),
 # NEVER by counting DecisionLog decision names across RBE and RE.
 
 
@@ -52,7 +54,7 @@ class ReplacementEvent:
     in_agent_id:
         Identifier of the replacement agent, or ``None`` on denial/unsupported.
     outcome:
-        One of ``pending``, ``executed``, ``denied_budget``, ``denied_cap``, ``unsupported_adapter``.
+        One of ``pending``, ``executed``, ``denied_budget``, ``denied_cap``, ``denied_exhausted``, ``unsupported_adapter``.
     trigger_dimension:
         Breached score dimension that triggered the flag (FR-16).
     trigger_value:
@@ -74,7 +76,7 @@ class ReplacementEvent:
         Non-empty human-readable explanation of the outcome (FR-24).
     template_id:
         Selected substitute template ID from ``config/templates.yaml`` when
-        selection occurred (FR-16), or ``None`` when denied by cap beforehand.
+        selection occurred (FR-16), or ``None`` when the cap or template history prevents selection.
     swap_mode:
         ``"immediate"`` or ``"boundary"`` for an applied swap. Pending swaps use
         boundary mode. Denials use None.
