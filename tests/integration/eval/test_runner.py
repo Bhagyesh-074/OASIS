@@ -641,3 +641,24 @@ async def test_tiny_budget_halt_behavior(runner_env: tuple[Database, BenchmarkRu
     assert result.status == "halted_budget"
     assert result.status_detail is not None
     assert "halt" in result.status_detail.lower() or "budget" in result.status_detail.lower()
+
+
+@pytest.mark.asyncio
+async def test_budget_halt_links_to_refused_call_once(runner_env: tuple[Database, BenchmarkRunner]) -> None:
+    db, runner = runner_env
+    task = TaskRecord(task_id="halt", domain="quant_analysis", source="gsm8k", statement="Add 1 and 2", split="eval")
+    db.insert_task(task)
+    budget = Budget(max_tokens=10000, max_cost_usd=1, max_wall_seconds=120, max_calls=1)
+    result = await runner.run_task(task, arm="vanilla_fixed", budget=budget)
+    assert result.status == "halted_budget"
+    history = db.get_decisions(result.run_id)
+    assert [row.decision for row in history] == ["admit_allow", "admit_halt", "run_halt"]
+    allowed, refused = db.get_budget_events(result.run_id)
+    (output,) = db.get_agent_outputs(result.run_id)
+    assert output.call_id == allowed.call_id != refused.call_id
+    for row in history[-2:]:
+        inputs = json.loads(row.inputs_json)
+        assert inputs["call_id"] == refused.call_id
+        assert inputs["event_id"] == refused.event_id
+        assert row.justification.strip()
+    assert json.loads(history[-1].inputs_json)["outputs_count"] == 1

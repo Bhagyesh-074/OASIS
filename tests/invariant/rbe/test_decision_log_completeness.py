@@ -13,7 +13,7 @@ import pytest
 from oasis.gateway.fake_llm import FakeLLM
 from oasis.gateway.jsonl_sink import JSONLSink
 from oasis.gateway.litellm_hooks import Gateway
-from oasis.rbe.admission import AdmissionController, handle_halt
+from oasis.rbe.admission import AdmissionController
 from oasis.rbe.budget import Budget, BudgetState
 from oasis.rbe.reducer import TeamReducer
 from oasis.xai.decision_log import DecisionLog, InMemorySink, assert_all_justified
@@ -96,15 +96,6 @@ class TestDecisionLogCompleteness:
         res_2 = gw.call(model=model, messages=msgs_2, outputs_so_far=[{"content": "draft v1"}])
         assert res_2["status"] == "halted_budget"
 
-        # Verify handle_halt logs run_halt through injected DecisionLog
-        halt_res = handle_halt(
-            outputs=[{"content": "draft v1"}],
-            run_id="run-decisions-1",
-            budget_event=controller.events[-1],
-            decision_log=xai_log,
-        )
-        assert halt_res["status"] == "halted_budget"
-
         # 3. Decision Log Verification (FR-24 Invariant)
         decisions = xai_sink.records
         assert len(decisions) >= 4  # reduce_merge(s), admit_allow, admit_halt, run_halt
@@ -113,9 +104,9 @@ class TestDecisionLogCompleteness:
 
         decision_names = [d.decision for d in decisions]
         assert "reduce_merge" in decision_names
-        assert "admit_allow" in decision_names
-        assert "admit_halt" in decision_names
-        assert "run_halt" in decision_names
+        assert decision_names[len(reduction_log):] == ["admit_allow", "admit_halt", "run_halt"]
+        assert decisions[-1].inputs["call_id"] == controller.events[-1]["call_id"]
+        assert decisions[-1].inputs["event_id"] == controller.events[-1]["event_id"]
 
         for d in decisions:
             # Component invariant

@@ -19,13 +19,8 @@ call without the pre-call hook running first and the post-call hook
 running after.  This is the seam that FR-7's "no call may bypass the
 check" requirement hangs on.
 
-Admission placeholder
----------------------
-The admission decision itself is a placeholder that always returns
-``allow``.  Real admission logic (FR-7/FR-8) will be dropped in at
-Prompt 7, after RBE's budget model and reducer exist.  The swap point
-is :meth:`Gateway._admission_check` — replace its body without
-changing any call site.
+The runner supplies an RBE budget state. The corresponding admission
+controller owns the verdict record and must share the Gateway's log.
 """
 
 from __future__ import annotations
@@ -131,6 +126,16 @@ def reset_call_counter() -> None:
 # Standalone hook functions
 # ------------------------------------------------------------------
 
+def _validate_controller(controller: Any, decision_log: DecisionLog | None) -> None:
+    """Only the RBE controller records its own admission decisions."""
+    from oasis.rbe.admission import AdmissionController
+
+    if not isinstance(controller, AdmissionController):
+        raise TypeError("Budget admission requires an RBE AdmissionController")
+    if decision_log is not None and controller.decision_log is not decision_log:
+        raise ValueError("Budget admission must share the same decision log")
+
+
 def pre_call_hook(
     request: dict[str, Any] | None = None,
     run_budget_state: Any = None,
@@ -176,35 +181,34 @@ def pre_call_hook(
     model = req.get("model", "")
     validate_model_pinning(model)
 
-    global _CALL_COUNTER
-    _CALL_COUNTER += 1
-
     if decision_log is not None:
         decision_log.require_open()
         decision_log.require_run(req.get("run_id"))
-        if getattr(admission_controller, "decision_log", decision_log) is not decision_log:
-            raise ValueError("Budget admission must share the same decision log")
-    # Check if admission_controller or admission_fn is provided
+    if admission_controller is None and admission_fn is None:
+        admission_controller = getattr(run_budget_state, "admission_controller", None)
+        if admission_controller is None and hasattr(run_budget_state, "check_admission"):
+            admission_fn = run_budget_state.check_admission
+        elif admission_controller is None and hasattr(run_budget_state, "remaining"):
+            from oasis.rbe.admission import AdmissionController
+
+            if decision_log is None:
+                raise ValueError("Budget admission requires a decision log")
+            if getattr(run_budget_state, "_admission_controller", None) is None:
+                run_budget_state._admission_controller = AdmissionController(
+                    run_budget_state, decision_log=decision_log
+                )
+            admission_controller = run_budget_state._admission_controller
+
+    if admission_controller is not None:
+        _validate_controller(admission_controller, decision_log)
+
+    global _CALL_COUNTER
+    _CALL_COUNTER += 1
+
     if admission_controller is not None:
         result = admission_controller.check(req)
     elif admission_fn is not None:
         result = admission_fn(req)
-    elif run_budget_state is not None and hasattr(run_budget_state, "admission_controller"):
-        result = run_budget_state.admission_controller.check(req)
-    elif run_budget_state is not None and hasattr(run_budget_state, "check_admission"):
-        result = run_budget_state.check_admission(req)
-    elif run_budget_state is not None and hasattr(run_budget_state, "remaining"):
-        from oasis.rbe.admission import AdmissionController
-
-        if decision_log is None:
-            raise ValueError("Budget admission requires a decision log")
-        if not hasattr(run_budget_state, "_admission_controller"):
-            run_budget_state._admission_controller = AdmissionController(
-                run_budget_state, decision_log=decision_log
-            )
-        if run_budget_state._admission_controller.decision_log is not decision_log:
-            raise ValueError("Budget admission must share the same decision log")
-        result = run_budget_state._admission_controller.check(req)
     else:
         result = {"verdict": VERDICT_ALLOW}
 
@@ -226,9 +230,7 @@ def pre_call_hook(
             f"Invalid admission verdict {verdict_val!r}; "
             f"must be one of {sorted(_VALID_VERDICTS)}"
         )
-    if decision_log is not None and admission_controller is None and (
-        admission_fn is not None or run_budget_state is None
-    ):
+    if decision_log is not None and admission_controller is None:
         decision_log.record(
             "RBE", f"admit_{verdict_val}",
             {"call_id": req.get("call_id"), "model": model},
@@ -308,6 +310,9 @@ def post_call_hook(
     # Write to JSONL sink if provided
     target_sink = sink if sink is not None else (req.get("sink") or kwargs.get("sink"))
     if target_sink is not None:
+        run_id = req.get("run_id")
+        if not isinstance(run_id, str) or not run_id.strip():
+            raise ValueError("Writing a call requires a non-blank run ID")
         target_sink.write(
             prompt_sha=prompt_sha,
             model=model,
@@ -320,7 +325,7 @@ def post_call_hook(
             cost_usd=cost_usd,
             latency_ms=latency_ms,
             call_id=req.get("call_id"),
-            run_id=req.get("run_id", ""),
+            run_id=run_id,
             agent_id=req.get("agent_id", ""),
             purpose=purpose,
         )
@@ -378,8 +383,7 @@ class Gateway:
 
     - A call counter (incremented exactly once per pre-call hook).
     - A JSONL sink for raw request/response logging (FR-30).
-    - The admission-check plug point (placeholder now, real RBE in
-      Prompt 7).
+    - Admission checks and the run's shared decision log.
 
     Parameters
     ----------
@@ -391,9 +395,8 @@ class Gateway:
         :class:`~oasis.gateway.fake_llm.FakeLLM`; in production it
         would be the LiteLLM completion function.
     admission_fn:
-        Optional override for the admission check.  If ``None``, the
-        built-in placeholder (always ``allow``) is used.  Prompt 7
-        will supply the real RBE admission controller here.
+        Optional callback for standalone tests. The Gateway logs callback
+        verdicts itself. The runner uses the RBE controller instead.
     """
 
     def __init__(
@@ -425,21 +428,18 @@ class Gateway:
         if admission_controller is not None:
             self._admission_controller = admission_controller
         elif budget_state is not None:
-            if hasattr(budget_state, "admission_controller"):
-                self._admission_controller = budget_state.admission_controller
-            elif hasattr(budget_state, "remaining"):
+            self._admission_controller = getattr(budget_state, "admission_controller", None)
+            if self._admission_controller is None and hasattr(budget_state, "remaining"):
                 from oasis.rbe.admission import AdmissionController
 
                 self._admission_controller = AdmissionController(
                     budget_state, run_id=run_id, decision_log=decision_log
                 )
-            else:
-                self._admission_controller = None
         else:
             self._admission_controller = None
 
-        if getattr(self._admission_controller, "decision_log", decision_log) is not decision_log:
-            raise ValueError("Gateway and admission must share the same decision log")
+        if self._admission_controller is not None:
+            _validate_controller(self._admission_controller, decision_log)
 
         # Call counter: incremented exactly once per pre_call_hook
         # invocation. Prompt 7's invariant test will compare this
@@ -508,16 +508,6 @@ class Gateway:
             result = self._admission_fn(call_data)
         elif self._admission_controller is not None:
             result = self._admission_controller.check(call_data)
-        elif self._budget_state is not None and hasattr(self._budget_state, "admission_controller"):
-            result = self._budget_state.admission_controller.check(call_data)
-        elif self._budget_state is not None and hasattr(self._budget_state, "remaining"):
-            from oasis.rbe.admission import AdmissionController
-
-            if not hasattr(self._budget_state, "_admission_controller"):
-                self._budget_state._admission_controller = AdmissionController(
-                    self._budget_state, run_id=self._run_id, decision_log=self._decision_log
-                )
-            result = self._budget_state._admission_controller.check(call_data)
         else:
             result = {"verdict": VERDICT_ALLOW}
 
@@ -585,8 +575,9 @@ class Gateway:
         Extracts accounting fields, writes to JSONLSink, and records into
         the gateway's accounting log.
         """
+        run_id = self._decision_log.require_run(request.get("run_id"))
         accounting = post_call_hook(
-            request=request,
+            request={**request, "run_id": run_id},
             response=response,
             sink=self._sink,
             run_budget_state=self._budget_state,
