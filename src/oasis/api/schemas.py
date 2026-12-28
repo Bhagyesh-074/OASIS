@@ -292,6 +292,7 @@ class RunDetailResponse(BaseModel):
     replacements_denied: int = 0
     replacements_pending: int = 0
     final_output_ref: str | None = None
+    best_output: dict[str, str] | None = None
 
 
 class DecisionRecordResponse(BaseModel):

@@ -141,8 +141,9 @@ class TestReplacementIntegration:
         assert runnable.state["handoffs"][ev.in_agent_id]["tokens"] == 200
         assert runnable.supervisor.route_table["researcher"] == ev.in_agent_id
         # Budget consumed and window reset
-        assert budget_state.tokens == 200
-        assert budget_state.cost_usd == pytest.approx(0.002)
+        assert budget_state.tokens == budget_state.cost_usd == budget_state.calls == 0
+        assert budget_state.remaining("max_tokens") == 5000
+        assert budget_state.remaining("max_calls") == 20
         assert rw.window_scores("researcher") == []
 
         # H4 post-swap quality_after populated on window_size scores

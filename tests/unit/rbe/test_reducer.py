@@ -228,3 +228,12 @@ class TestTeamReducer:
 
         assert len(log) == 1
         assert set(log[0]["merged_roles"]) == {"researcher", "coder"}
+
+
+def test_model_pricing_and_small_budget_boundaries() -> None:
+    reducer = TeamReducer(decision_log=DecisionLog("test-run", InMemorySink()))
+    role = {"role": "analyst", "model": "gpt-4o-mini-2024-07-18", "est_tokens": 1000}
+    assert reducer.project_cost([role])["max_cost_usd"] == pytest.approx(0.001)
+    budget = Budget(max_tokens=1000, max_cost_usd=0.00099999, max_wall_seconds=60, max_calls=1)
+    with pytest.raises(BudgetInfeasibleError, match="max_cost_usd"):
+        reducer.reduce([role], budget)

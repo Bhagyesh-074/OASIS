@@ -79,6 +79,7 @@ class RunRecord(BaseModel):
     oracle_k: int | None = Field(default=None, ge=1, le=5, strict=True)
     replay_session_id: str | None = None
     status_detail: str | None = None
+    best_output: dict[str, str] | None = None
     started_at: str | None = None
     ended_at: str | None = None
     total_tokens: int = 0
@@ -507,7 +508,22 @@ class Database:
             row = cursor.fetchone()
             if not row:
                 return None
-            return RunRecord(**dict(row))
+            run = RunRecord(**dict(row))
+            if run.status == "halted_budget":
+                # Resolve the immutable halt decision against the original output.
+                best = conn.execute(
+                    """
+                    SELECT o.output_id, o.content FROM decision_log d
+                    JOIN agent_output o ON o.run_id = d.run_id
+                        AND o.output_id = json_extract(d.inputs_json, '$.best_output_id')
+                    WHERE d.run_id = ? AND d.component = 'RBE' AND d.decision = 'run_halt'
+                    ORDER BY d.rowid DESC LIMIT 1
+                    """,
+                    (run_id,),
+                ).fetchone()
+                if best is not None:
+                    run.best_output = dict(best)
+            return run
 
     def update_run_status(
         self,

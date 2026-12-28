@@ -295,7 +295,8 @@ def get_run(run_id: str) -> RunDetailResponse:
         replacements=executed_swaps,
         replacements_denied=denied_swaps,
         replacements_pending=sum(1 for r in replacements if r.outcome == "pending"),
-        final_output_ref=f"artifacts/{run.run_id}.md",
+        final_output_ref=None if run.status == "halted_budget" else f"artifacts/{run.run_id}.md",
+        best_output=run.best_output,
     )
 
 

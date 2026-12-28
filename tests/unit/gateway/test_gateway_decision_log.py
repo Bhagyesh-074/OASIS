@@ -416,3 +416,26 @@ def test_concurrent_calls_share_last_budget_slot(tmp_path: Path) -> None:
     assert sum(r.get("status") == "halted_budget" for r in results) == 1
     assert state.calls == fake.call_count == len(gateway.accounting_log) == 1
     assert [event["action"] for event in gateway.admission_controller.events] == ["allow", "halt"]
+
+
+def test_handoff_reservation_is_replaced_by_actual_supervision_usage(tmp_path: Path) -> None:
+    state = BudgetState(Budget(max_tokens=1000, max_cost_usd=1, max_wall_seconds=60, max_calls=1))
+    gateway = Gateway(
+        JSONLSink(tmp_path / "handoff.jsonl"), FakeLLM(), decision_log=DecisionLog("run", InMemorySink()),
+        budget_state=state, return_on_halt=True,
+    )
+    controller = gateway.admission_controller
+    assert controller.request_handoff_budget(500, 0.05, event_id="swap")
+    messages = [{"role": "user", "content": "Summarize"}]
+    blocked = gateway.call_supervision("judge", model=MODEL, messages=messages, trigger_id="score")
+    assert blocked["status"] == "halted_budget"
+    assert state.calls == 0
+    result = gateway.call_supervision("handoff", model=MODEL, messages=messages, trigger_id="swap")
+    usage = result["_accounting"]
+    controller.release_handoff("swap")
+    assert state.calls == 1
+    assert state.tokens == state.supervision_tokens == usage["tokens_in"] + usage["tokens_out"]
+    assert state.cost_usd == state.supervision_cost_usd == usage["cost_usd"]
+    assert state.remaining("max_tokens") == 1000 - state.tokens
+    assert state.productive_tokens == 0
+    assert len(gateway.accounting_log) == 1

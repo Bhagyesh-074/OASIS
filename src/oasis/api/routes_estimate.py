@@ -153,7 +153,6 @@ def plan_team(req: PlanRequest) -> PlanResponse:
                 "model": "gpt-4o-mini-2024-07-18",
                 "temperature": 0.2,
                 "est_tokens": 20000,
-                "est_cost_usd": 0.05,
                 "est_wall_seconds": 30.0,
                 "est_calls": 8,
             })
@@ -187,7 +186,7 @@ def plan_team(req: PlanRequest) -> PlanResponse:
             detail={
                 "code": "budget_infeasible",
                 "message": str(err),
-                "details": {"binding": "budget"},
+                "details": {"binding": err.binding_constraint},
             },
         ) from err
 
@@ -207,8 +206,8 @@ def plan_team(req: PlanRequest) -> PlanResponse:
     projected = reducer.project_cost(reduced_team, rbe_budget)
     projection = EnforcementProjectionModel(
         tokens=int(projected["max_tokens"]),
-        cost_usd=round(projected["max_cost_usd"], 4),
-        wall_seconds=round(projected["max_wall_seconds"], 1),
+        cost_usd=projected["max_cost_usd"],
+        wall_seconds=projected["max_wall_seconds"],
         calls=int(projected["max_calls"]),
     )
 

@@ -619,6 +619,9 @@ class Gateway:
         }
 
         with self._budget_state.dispatch_lock:
+            # Recheck the actual request under the same lock that protects settlement.
+            if operation == "handoff" and purpose == "supervision" and trigger_id:
+                self._budget_state.release_handoff(trigger_id)
             return self._admit_and_dispatch(call_data, return_on_halt, outputs_so_far)
 
     def _admit_and_dispatch(
