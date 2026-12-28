@@ -46,9 +46,12 @@ from oasis.replacement.config import load_replacement_config
 from oasis.replacement.engine import ReplacementEngine
 from oasis.replacement.templates import load_template_library
 from oasis.rtpm.config import load_rtpm_config
+from oasis.rtpm.escalation import EscalationDecision
+from oasis.rtpm.l2_judge import parse_judgment
 from oasis.rtpm.rolling_window import RollingWindow
 from oasis.rtpm.scores import DuplicateLayerScoreError
 from oasis.rtpm.scores import ScoreRecord as LayerScore
+from oasis.rtpm.scoring import monitor_composite
 from oasis.xai.decision_log import DecisionLog, DecisionRecord
 
 
@@ -380,3 +383,20 @@ def test_memory_reset_preserves_prior_team_provenance(db: Database) -> None:
         "new", "a", "t", "code_generation", "Add numbers", [0.5], "embed-v2", {}, {}, {}, 0.9, 0.1,
     ))
     assert [row.mem_id for row in reopened.list_config_memory()] == ["new"]
+
+
+def test_monitor_reads_separate_committed_layers(db: Database) -> None:
+    seed_output(db)
+    sink = SQLiteScoreSink(db, "r")
+    sink.write(LayerScore("s1", "o", "l1_embed", relevance=0.2, composite=0.2))
+    sink.write(parse_judgment('{"factuality":0.2,"adherence":0.4,"completeness":0.6}').record(
+        score_id="s2", output_id="o", model="gpt-4o-2024-11-20", cost_usd=0.01,
+    ))
+    rows = Database(db.db_path).get_scores_for_output("o")
+    layers = {row.layer: row for row in rows}
+    assert set(layers) == {"l1_embed", "l2_judge"}
+    assert layers["l1_embed"].composite == 0.2
+    assert layers["l2_judge"].composite == pytest.approx(0.4)
+    assert layers["l2_judge"].cost_usd == 0.01
+    decision = EscalationDecision(True, "below_floor", 0.2, 0.5, 0.1)
+    assert monitor_composite(rows, escalation=decision, policy="mean") == pytest.approx(0.3)

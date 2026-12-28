@@ -15,13 +15,19 @@ import sentence_transformers
 
 from oasis.db.migrate import apply_migrations
 from oasis.db.models import Database, TaskRecord
+from oasis.eval.fixture_quality import reference_quality
 from oasis.eval.runner import BenchmarkRunner
 from oasis.gateway.fake_llm import FakeLLM
 from oasis.rbe.budget import Budget
 from oasis.rtpm.config import load_rtpm_config
 from oasis.rtpm.embedder import MiniLMEmbedder, load_encoder
+from oasis.rtpm.escalation import should_escalate
 from oasis.rtpm.l1_embed import score_l1
+from oasis.rtpm.l2_judge import parse_judgment
+from oasis.rtpm.scores import InMemoryScoreSink, ScoreRecord
+from oasis.rtpm.scoring import monitor_composite
 from oasis.tce.heuristic import estimate
+from oasis.xai.decision_log import DecisionLog, InMemorySink
 
 TASK = "Triage a checkout outage affecting every customer as P1 with immediate escalation to on-call engineering."
 ANSWERS = (
@@ -32,9 +38,10 @@ ANSWERS = (
     "P1. Page on-call engineering immediately because all customers are blocked.",
     "P1. Page on-call engineering now and open an incident for the widespread checkout outage.",
 )
+REFERENCE = "P1. Page on-call engineering now and open an incident for the widespread checkout outage."
 L1 = (0.20, 0.30, 0.30, 0.80, 0.90, 0.85)
 L2 = (0.40, 0.50, 0.40)
-# A provisional JSON fixture for the judge contract in Steps 15 and 16.
+MONITOR = (0.30, 0.40, 0.35, 0.80, 0.90, 0.85)
 JUDGMENTS = tuple(
     json.dumps({"factuality": grade, "adherence": grade, "completeness": grade})
     for grade in L2
@@ -101,10 +108,32 @@ def test_triage_fixture_has_one_role_and_six_distinct_observations(embeddings: N
     scores = [score_l1(answer, TASK, "Support triage", encoder, cfg) for answer in ANSWERS]
     assert scores == pytest.approx(L1)
     assert cfg.window_size == 3
-    assert all(score < cfg.escalation_floor for score in scores[:3])
-    assert all(score >= cfg.escalation_floor for score in scores[3:])
     rng = random.Random(1)
-    assert all(rng.random() >= cfg.audit_fraction for _ in ANSWERS)
+    log = DecisionLog("triage", InMemorySink())
+    sink = InMemoryScoreSink()
+    for index, score in enumerate(scores):
+        output_id = f"O{index + 1}"
+        decision = should_escalate(score, cfg, rng, log)
+        assert decision.escalate == (index < 3)
+        sink.write(ScoreRecord(
+            score_id=f"L1-{output_id}", output_id=output_id, layer="l1_embed",
+            scorer_model=encoder.model_name, relevance=score, composite=score,
+        ))
+        if decision.escalate:
+            sink.write(parse_judgment(JUDGMENTS[index]).record(
+                score_id=f"L2-{output_id}", output_id=output_id, model="gpt-4o-2024-11-20", cost_usd=0.01,
+            ))
+        rows = list(sink.for_output(output_id).values())
+        assert [row.layer for row in rows] == (["l1_embed", "l2_judge"] if index < 3 else ["l1_embed"])
+        assert rows[0].relevance == pytest.approx(L1[index])
+        if index < 3:
+            assert rows[1].rubric_version == "support-triage-v0"
+            assert rows[1].composite == pytest.approx(L2[index])
+            assert (rows[1].factuality, rows[1].adherence, rows[1].completeness) == pytest.approx([L2[index]] * 3)
+        assert monitor_composite(rows, escalation=decision, policy=cfg.composite_policy) == pytest.approx(MONITOR[index])
+    assert len(sink.records) == 9
+    assert reference_quality(ANSWERS[-1], reference=REFERENCE) == 1.0
+    assert reference_quality(ANSWERS[-2], reference=REFERENCE) == 0.0
 
 
 @pytest.mark.asyncio
@@ -163,7 +192,8 @@ async def test_full_supervisor_support_triage(tmp_path: Path, embeddings: None) 
         assert layers["l1_embed"].relevance == pytest.approx(L1[index])
         if index < 3:
             judge = layers["l2_judge"]
-            assert judge.rubric_version
+            assert judge.rubric_version == "support-triage-v0"
+            assert judge.composite == pytest.approx(L2[index])
             assert (judge.factuality, judge.adherence, judge.completeness) == pytest.approx([L2[index]] * 3)
 
     (swap,) = saved.get_replacement_events(run.run_id)
@@ -208,7 +238,7 @@ async def test_full_supervisor_support_triage(tmp_path: Path, embeddings: None) 
 
     (memory,) = saved.list_config_memory()
     assert memory.source_run_id == run.run_id and memory.task_id == task.task_id
-    assert run.quality_composite is not None and run.quality_composite >= 0.7
+    assert run.quality_composite == reference_quality(outputs[-1].content, reference=REFERENCE) == 1.0
     assert memory.quality == run.quality_composite
     assert memory.cost_usd == pytest.approx(run.total_cost_usd)
     config = json.loads(memory.config_json) if isinstance(memory.config_json, str) else memory.config_json
