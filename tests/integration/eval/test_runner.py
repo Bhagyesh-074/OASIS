@@ -279,7 +279,7 @@ async def test_unimplemented_arms_are_rejected_before_run_creation(
     """Do not include hard-coded monitor/replacement behavior in experiment results."""
     db, runner = runner_env
     task = TaskRecord(
-        task_id="task_full",
+        task_id="task_captain",
         domain="code_generation",
         source="mbpp",
         statement="Write a sorting function",
@@ -287,10 +287,12 @@ async def test_unimplemented_arms_are_rejected_before_run_creation(
     )
     db.insert_task(task)
 
-    with pytest.raises(NotImplementedError, match="RTPM and replacement pipelines"):
-        await runner.run_task(task, arm="full", seed=1)
-    with pytest.raises(NotImplementedError, match="RTPM and replacement pipelines"):
-        await runner.run_matrix([task], arms=["vanilla_fixed", "full"])
+    with pytest.raises(NotImplementedError, match="CaptainAgent"):
+        await runner.run_task(task, arm="captainagent", seed=1)
+    with pytest.raises(NotImplementedError, match="CaptainAgent"):
+        await runner.run_matrix([task], arms=["vanilla_fixed", "captainagent"])
+    with pytest.raises(NotImplementedError, match="requires LangGraph"):
+        await runner.run_task(task, arm="full", framework="autogen")
 
     assert db.list_runs() == []
     assert runner.fake_llm is not None

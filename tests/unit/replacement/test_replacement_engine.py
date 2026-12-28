@@ -318,8 +318,9 @@ class TestReplacementEngine:
         assert events.events == [ev]
 
         re_records = [r for r in xai_sink.records if r.component == "RE"]
-        assert [r.decision for r in re_records] == ["replace_agent"]
-        assert re_records[0].inputs["swap_mode"] == "immediate"
+        assert [r.decision for r in re_records] == ["request_handoff", "replace_agent"]
+        assert re_records[0].inputs["event_id"] == ev.event_id
+        assert re_records[1].inputs["swap_mode"] == "immediate"
         assert_all_justified(xai_sink.records)
         assert not log.sealed
 
@@ -355,8 +356,8 @@ class TestReplacementEngine:
 
         re_records = [r for r in xai_sink.records if r.component == "RE"]
         assert [r.decision for r in re_records] == [
-            "replacement_aborted_budget",
-            "replacement_aborted_budget",
+            "request_handoff", "replacement_aborted_budget",
+            "request_handoff", "replacement_aborted_budget",
         ]
         # Never duplicates RBE's 'replacement_denied_budget' under component='RE'
         assert all(r.decision != "replacement_denied_budget" for r in re_records)
@@ -497,7 +498,7 @@ class TestReplacementEngine:
         assert len(adapter.swap_calls) == swaps_before
 
         re_decisions = [r.decision for r in xai_sink.records if r.component == "RE"]
-        assert re_decisions == ["replacement_pending", "replacement_already_pending"]
+        assert re_decisions == ["request_handoff", "replacement_pending", "replacement_already_pending"]
 
         # Confirm boundary swap -> clears PENDING, resets outgoing agent window, starts H4 tracker
         engine.confirm_boundary_swap("worker-slot", ev_1.in_agent_id)
@@ -545,8 +546,8 @@ class TestReplacementEngine:
         assert len(admission.requests) == 1
         assert len(adapter.swap_calls) == 1
         re_records = [r for r in xai_sink.records if r.component == "RE"]
-        assert [r.decision for r in re_records] == ["replacement_unsupported_adapter"]
-        assert re_records[0].inputs["budget_already_granted"] is True
+        assert [r.decision for r in re_records] == ["request_handoff", "replacement_unsupported_adapter"]
+        assert re_records[1].inputs["budget_already_granted"] is True
         assert_all_justified(xai_sink.records)
 
     def test_h4_quality_after_populated_only_at_window_size(self) -> None:
@@ -566,6 +567,7 @@ class TestReplacementEngine:
         assert events.get(ev.event_id).quality_after is None
         mean = engine.record_post_swap_score(ev.in_agent_id, 1.0)
         assert mean == pytest.approx(0.8)
+        assert engine.record_post_swap_score(ev.in_agent_id, 0.1) is None
         assert events.get(ev.event_id).quality_after == pytest.approx(0.8)
 
     def test_factuality_breach_on_agent_already_on_accurate_slow_returns_denied_cap(

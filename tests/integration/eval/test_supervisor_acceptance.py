@@ -11,10 +11,11 @@ from typing import Any
 
 import numpy as np
 import pytest
+import pytest_asyncio
 import sentence_transformers
 
 from oasis.db.migrate import apply_migrations
-from oasis.db.models import Database, TaskRecord
+from oasis.db.models import Database, RunRecord, TaskRecord
 from oasis.eval.fixture_quality import reference_quality
 from oasis.eval.runner import BenchmarkRunner
 from oasis.gateway.fake_llm import FakeLLM
@@ -136,12 +137,10 @@ def test_triage_fixture_has_one_role_and_six_distinct_observations(embeddings: N
     assert reference_quality(ANSWERS[-2], reference=REFERENCE) == 0.0
 
 
-@pytest.mark.asyncio
-@pytest.mark.xfail(
-    strict=True, raises=NotImplementedError,
-    reason="Step 13 reproduces the missing full supervisor. Remove this marker when the arm opens.",
-)
-async def test_full_supervisor_support_triage(tmp_path: Path, embeddings: None) -> None:
+@pytest_asyncio.fixture
+async def triage_run(
+    tmp_path: Path, embeddings: None, monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Database, RunRecord, TriageLLM]:
     path = tmp_path / "triage.db"
     apply_migrations(path)
     db = Database(path)
@@ -154,21 +153,35 @@ async def test_full_supervisor_support_triage(tmp_path: Path, embeddings: None) 
     stored_task = db.get_task(task.task_id)
     assert stored_task is not None and stored_task.verifier_type is None and stored_task.verifier_spec is None
     provider = TriageLLM()
-    runner = BenchmarkRunner(db=db, fake_llm=provider, cache_dir=tmp_path / "calls")
-    try:
-        result = await runner.run_task(
-            task, arm="full", framework="langgraph", seed=1,
-            budget=Budget(max_tokens=80000, max_cost_usd=0.30, max_wall_seconds=150, max_calls=25),
-        )
-    except NotImplementedError as exc:
-        # Only the current entry-point refusal qualifies as the expected failure.
-        assert str(exc) == "Cannot execute arm 'full': the RTPM and replacement pipelines are not implemented"
-        assert provider.call_count == 0 and db.list_runs() == []
-        raise
+    published = []
 
+    def publish(run_id: str, kind: str, data: dict[str, Any]) -> None:
+        if kind == "replacement":
+            stored = Database(path)
+            event = stored.get_replacement_event(data["event_id"])
+            assert event.run_id == run_id and event.quality_after == data["quality_after"]
+            assert event.in_agent_id in {row.agent_id for row in stored.get_agent_instances(run_id)}
+            published.append((event.event_id, provider.call_count, event.quality_after))
+
+    monkeypatch.setattr("oasis.api.routes_runs.broadcast_run_event", publish)
+    runner = BenchmarkRunner(db=db, fake_llm=provider, cache_dir=tmp_path / "calls")
+    result = await runner.run_task(
+        task, arm="full", framework="langgraph", seed=1,
+        budget=Budget(max_tokens=80000, max_cost_usd=0.30, max_wall_seconds=150, max_calls=25),
+    )
     saved = Database(path)
     run = saved.get_run(result.run_id)
-    assert run is not None and run.status == "completed" and run.compliant_all
+    assert run is not None and run.status == "completed", result.status_detail
+    (swap,) = saved.get_replacement_events(run.run_id)
+    assert published == [(swap.event_id, 6, None), (swap.event_id, 9, pytest.approx(0.85))]
+    return saved, run, provider
+
+
+def test_full_supervisor_support_triage(
+    triage_run: tuple[Database, RunRecord, TriageLLM], tmp_path: Path,
+) -> None:
+    saved, run, provider = triage_run
+    assert run.status == "completed" and run.compliant_all, run.status_detail
     assert saved.list_runs() == [run]
     team = saved.get_team_config(run.run_id)
     assert team is not None and team.team_size == team.mvts_proposed == 1
@@ -207,12 +220,29 @@ async def test_full_supervisor_support_triage(tmp_path: Path, embeddings: None) 
     assert all(row.justification.strip() for row in history)
     names = [row.decision for row in history]
     assert names.count("escalate_l2") == names.count("skip_l2") == 3
-    sequence = ["retrieve_miss", "estimate_mvts", "flag_agent", "handoff_budget_granted", "replace_agent", "store_config"]
+    sequence = [
+        "retrieve_miss", "estimate_mvts", "flag_agent", "request_handoff", "handoff_budget_granted",
+        "replace_agent", "post_swap_scored",
+    ]
     assert [name for name in names if name in sequence] == sequence
     flag = history[names.index("flag_agent")]
     assert json.loads(flag.inputs_json)["window_scores"] == pytest.approx([0.30, 0.40, 0.35])
+    assert json.loads(flag.inputs_json)["output_id"] == swap.output_id
+    trace = {row.decision: json.loads(row.inputs_json) for row in history if row.decision in sequence}
+    for key in ("request_handoff", "handoff_budget_granted", "replace_agent", "post_swap_scored"):
+        assert trace[key]["event_id"] == swap.event_id
+    request = trace["request_handoff"]
+    assert request["role_slot"] == outgoing.role_slot
+    assert request["output_id"] == outputs[2].output_id and request["template_id"] == incoming.template_id
+    assert request["handoff_tokens"] == swap.handoff_tokens
+    assert request["handoff_cost_usd"] == swap.handoff_cost_usd
+    assert trace["post_swap_scored"]["scores"] == pytest.approx([0.80, 0.90, 0.85])
+    assert trace["post_swap_scored"]["agent_id"] == incoming.agent_id
+    observations = [json.loads(row.inputs_json) for row in history if row.decision == "monitor_scored"]
+    assert [item["composite"] for item in observations] == pytest.approx(MONITOR)
+    assert [item["output_id"] for item in observations] == [row.output_id for row in outputs]
 
-    calls = [json.loads(line) for line in (runner.cache_dir / "runs.jsonl").read_text("utf8").splitlines()]
+    calls = [json.loads(line) for line in (tmp_path / "calls" / "runs.jsonl").read_text("utf8").splitlines()]
     assert provider.call_count == run.total_calls == len(calls) == 9
     assert [call["response"]["content"] for call in calls] == list(SCRIPT)
     assert all(call["run_id"] == run.run_id for call in calls)
@@ -230,17 +260,65 @@ async def test_full_supervisor_support_triage(tmp_path: Path, embeddings: None) 
     assert sum(row.cost_usd or 0.0 for row in outputs) + run.supervision_cost_usd == pytest.approx(run.total_cost_usd)
     assert productive[2]["model"] == outgoing.model != incoming.model == productive[3]["model"]
     assert productive[2]["messages"][0] != productive[3]["messages"][0]
-    assert ANSWERS[2] in json.dumps(productive[3]["messages"])
+    assert all(answer in productive[3]["messages"][1]["content"] for answer in ANSWERS[:3])
+    assert "Handoff:" in productive[3]["messages"][1]["content"]
     assert run.total_tokens == sum(call["tokens_in"] + call["tokens_out"] for call in calls)
     assert run.total_cost_usd == pytest.approx(sum(call["cost_usd"] for call in calls))
     assert run.supervision_tokens == sum(call["tokens_in"] + call["tokens_out"] for call in judges)
     assert run.supervision_cost_usd == pytest.approx(sum(call["cost_usd"] for call in judges))
 
+
+class FinalizationPending(Exception):
+    """The supervisor completed the turns and awaits the Step 20 quality policy."""
+
+
+@pytest.mark.xfail(strict=True, raises=FinalizationPending, reason="Step 20 adds final quality and memory.")
+def test_full_supervisor_finalization(triage_run: tuple[Database, RunRecord, TriageLLM]) -> None:
+    saved, run, _ = triage_run
+    assert run.status == "completed"
+    outputs = saved.get_agent_outputs(run.run_id)
+    _, incoming = saved.get_agent_instances(run.run_id)
+    if run.quality_composite is None and not saved.list_config_memory():
+        raise FinalizationPending()
     (memory,) = saved.list_config_memory()
-    assert memory.source_run_id == run.run_id and memory.task_id == task.task_id
+    assert saved.get_decisions(run.run_id)[-1].decision == "store_config"
+    assert memory.source_run_id == run.run_id and memory.task_id == run.task_id
     assert run.quality_composite == reference_quality(outputs[-1].content, reference=REFERENCE) == 1.0
     assert memory.quality == run.quality_composite
     assert memory.cost_usd == pytest.approx(run.total_cost_usd)
     config = json.loads(memory.config_json) if isinstance(memory.config_json, str) else memory.config_json
     (role,) = config["roles"]
     assert role["template_id"] == incoming.template_id and role["model"] == incoming.model
+
+
+@pytest.mark.asyncio
+async def test_full_supervisor_budget_denial_keeps_original_agent(tmp_path: Path, embeddings: None) -> None:
+    path = tmp_path / "denied.db"
+    apply_migrations(path)
+    db = Database(path)
+    task = TaskRecord(
+        task_id="support-triage", domain="support_triage", source="authored", split="eval", statement=TASK,
+    )
+    db.insert_task(task)
+    provider = TriageLLM()
+    runner = BenchmarkRunner(db=db, fake_llm=provider, cache_dir=tmp_path / "calls")
+    run = await runner.run_task(
+        task, arm="full", framework="langgraph", seed=1,
+        budget=Budget(max_tokens=80000, max_cost_usd=0.30, max_wall_seconds=150, max_calls=6),
+    )
+    assert run.status == "halted_budget" and run.total_calls == provider.call_count == 6
+    saved = Database(path)
+    (agent,) = saved.get_agent_instances(run.run_id)
+    assert agent.active_to_step is None
+    (denial,) = saved.get_replacement_events(run.run_id)
+    assert denial.outcome == "denied_budget" and denial.out_agent_id == agent.agent_id
+    assert denial.in_agent_id is None and denial.quality_after is None
+    outputs = saved.get_agent_outputs(run.run_id)
+    assert len(outputs) == 3 and all(row.agent_id == agent.agent_id for row in outputs)
+    assert denial.output_id == outputs[-1].output_id
+    assert run.best_output == {"output_id": outputs[1].output_id, "content": outputs[1].content}
+    trace = [row.decision for row in saved.get_decisions(run.run_id)]
+    assert trace[-6:] == [
+        "flag_agent", "request_handoff", "replacement_denied_budget", "replacement_aborted_budget",
+        "admit_halt", "run_halt",
+    ]

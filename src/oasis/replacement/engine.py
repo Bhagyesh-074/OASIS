@@ -135,6 +135,7 @@ class ReplacementEngine:
         rolling_window: RollingWindow,
         initial_templates: Mapping[str, str],
         *,
+        initial_agents: Mapping[str, str] | None = None,
         handoff_builder: HandoffBuilder | None = None,
         run_id: str | None = None,
         id_factory: Callable[[], str] | None = None,
@@ -170,6 +171,8 @@ class ReplacementEngine:
         self._initial_template_by_slot: dict[str, str] = {}
         self._current_template_by_slot: dict[str, str] = {}
         self._current_template_by_agent: dict[str, str] = {}
+        if initial_agents is not None and initial_agents.keys() != initial_templates.keys():
+            raise ValueError("Initial agent IDs must cover the initial role slots")
         for key, tid in initial_templates.items():
             if not isinstance(key, str) or not key.strip():
                 raise ValueError("initial_templates keys must be non-empty role slots")
@@ -185,8 +188,11 @@ class ReplacementEngine:
                 )
             self._initial_template_by_slot[clean_key] = clean_tid
             self._current_template_by_slot[clean_key] = clean_tid
-            self._current_template_by_agent[clean_key] = clean_tid
-            self._slot_by_agent[clean_key] = clean_key
+            agent_id = initial_agents[key] if initial_agents is not None else clean_key
+            if not agent_id.strip() or agent_id in self._slot_by_agent:
+                raise ValueError("Initial agent IDs must be non-blank and unique")
+            self._current_template_by_agent[agent_id] = clean_tid
+            self._slot_by_agent[agent_id] = clean_key
         self._pending_by_slot: dict[str, _PendingBoundarySwap] = {}
         self._active_post_swap: dict[str, _PostSwapTracker] = {}
 
@@ -519,6 +525,16 @@ class ReplacementEngine:
             context=context,
             summary=summary,
         )
+        self._decision_log.record(
+            "RE", "request_handoff",
+            {"event_id": event_id, "output_id": output_id, "role_slot": effective_slot,
+             "out_agent_id": out_agent_id, "in_agent_id": candidate_in_agent,
+             "template_id": choice.template_id, "model": choice.template.model,
+             "handoff_tokens": handoff.estimated_tokens, "handoff_cost_usd": handoff.estimated_cost_usd,
+             "trigger_dimension": flag_event.breached_dimension, "trigger_value": flag_event.window_mean},
+            f"Requested a handoff to {choice.template_id} for {flag_event.breached_dimension} "
+            f"below threshold {flag_event.threshold:.4f}.",
+        )
         granted = self._admission.request_handoff_budget(
             handoff.estimated_tokens,
             handoff.estimated_cost_usd,
@@ -621,9 +637,6 @@ class ReplacementEngine:
             return event
 
         if swap_mode == "immediate":
-            self._activate(effective_slot, candidate_in_agent, choice.template_id)
-
-        if swap_mode == "immediate":
             justification = (
                 f"Executed immediate replacement of {out_agent_id!r} with {candidate_in_agent!r} "
                 f"(template={choice.template_id!r}, model={choice.template.model!r}) on "
@@ -652,6 +665,8 @@ class ReplacementEngine:
             template_id=choice.template_id,
             swap_mode=swap_mode,
         )
+        if swap_mode == "immediate":
+            self._activate(effective_slot, candidate_in_agent, choice.template_id)
         self._decision_log.record(
             component="RE",
             decision="replace_agent" if swap_mode == "immediate" else "replacement_pending",
@@ -787,4 +802,10 @@ class ReplacementEngine:
         post_mean = sum(tracker.scores) / len(tracker.scores)
         self._event_sink.set_quality_after(tracker.event_id, post_mean)
         self._active_post_swap.pop(agent_id, None)
+        self._decision_log.record(
+            "RE", "post_swap_scored",
+            {"event_id": tracker.event_id, "agent_id": agent_id, "scores": tracker.scores,
+             "quality_after": post_mean},
+            f"Recorded the mean of {tracker.window_size} incoming observations for the applied replacement.",
+        )
         return post_mean

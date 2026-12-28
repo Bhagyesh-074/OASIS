@@ -179,7 +179,7 @@ class TestRunLifecycleContract:
                 "max_wall_seconds": 60,
                 "max_calls": 10,
             },
-            "arm": "full",
+            "arm": "captainagent",
             "framework": "langgraph",
             "seed": 42,
         }
@@ -301,7 +301,7 @@ class TestOpsAndBenchmarkContract:
         job_payload = {
             "name": "test-ablation-job",
             "task_split": "eval",
-            "arms": ["vanilla_fixed", "full"],
+            "arms": ["vanilla_fixed", "captainagent"],
             "seeds": [1],
             "concurrency": 4,
         }
