@@ -11,7 +11,6 @@ Guards:
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import Any
 
@@ -26,11 +25,11 @@ AUTH_HEADER = {"X-API-Key": "dev-local-key"}
 
 
 @pytest.fixture
-def client(tmp_path: Path) -> TestClient:
+def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     """Fixture providing a TestClient backed by a fresh isolated database."""
     test_db = tmp_path / "api_test.db"
-    os.environ["OASIS_DB_PATH"] = str(test_db)
-    os.environ["OASIS_API_KEY"] = "dev-local-key"
+    monkeypatch.setenv("OASIS_DB_PATH", str(test_db))
+    monkeypatch.setenv("OASIS_API_KEY", "dev-local-key")
     apply_migrations(test_db)
     app = create_app()
     return TestClient(app)

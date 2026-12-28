@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-import litellm
 import pytest
 
 from oasis.api.routes_runs import _execute_single_run, cancel_run
@@ -487,12 +487,8 @@ def test_litellm_backend_normalizes_provider_response(monkeypatch: pytest.Monkey
         assert kwargs["num_retries"] == 0
         return response
 
-    monkeypatch.setattr(litellm, "completion", completion)
-    monkeypatch.setattr(
-        litellm,
-        "completion_cost",
-        lambda *, completion_response: 0.001,
-    )
+    provider = SimpleNamespace(completion=completion, completion_cost=lambda *, completion_response: 0.001)
+    monkeypatch.setitem(sys.modules, "litellm", provider)
 
     result = _LiteLLMBackend().complete(
         model="gpt-4o-mini-2024-07-18",

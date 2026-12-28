@@ -169,7 +169,7 @@ def test_gsm8k_transformation_and_numeric_extraction(fixtures_dir: Path) -> None
 
 
 def test_gsm8k_filtering_and_null_value_rejection(
-    fixtures_dir: Path, caplog: pytest.LogCaptureFixture
+    fixtures_dir: Path, caplog: pytest.LogCaptureFixture, tmp_path: Path
 ) -> None:
     """Filter out GSM8K records with no extractable numeric answer before sampling, and reject null expected_value."""
     raw_items = load_raw_from_fixture(fixtures_dir / "gsm8k_sample.jsonl")
@@ -186,6 +186,7 @@ def test_gsm8k_filtering_and_null_value_rejection(
             count_override=10,
             fixtures_dir=fixtures_dir,
             use_fixtures=True,
+            output_path=tmp_path / "tasks.jsonl",
             write_db=False,
         )
 
@@ -438,6 +439,7 @@ def test_jsonl_output_and_adapter(tmp_path: Path, fixtures_dir: Path) -> None:
         fixtures_dir=fixtures_dir,
         use_fixtures=True,
         output_path=out_file,
+        write_db=False,
     )
 
     assert len(records) == 4
@@ -477,7 +479,7 @@ def test_cli_all_with_fixtures(tmp_path: Path, fixtures_dir: Path) -> None:
 # 5. Marker for real download (skipped by default)
 # ---------------------------------------------------------------------------
 @pytest.mark.real_download
-def test_real_download_from_huggingface() -> None:
+def test_real_download_from_huggingface(tmp_path: Path) -> None:
     """Test downloading live datasets from HuggingFace (skipped by default)."""
     config = load_benchmark_config()
     records = ingest_benchmarks(
@@ -485,5 +487,7 @@ def test_real_download_from_huggingface() -> None:
         config=config,
         count_override=2,
         use_fixtures=False,
+        output_path=tmp_path / "tasks.jsonl",
+        write_db=False,
     )
     assert len(records) == 2

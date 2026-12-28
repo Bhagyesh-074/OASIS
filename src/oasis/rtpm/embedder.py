@@ -7,6 +7,7 @@ from typing import Any, Protocol, runtime_checkable
 # Parallel to tce/heuristic.get_sbert_model; consolidate into a shared module once the owners agree.
 
 DEFAULT_EMBED_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+MINILM_REVISION = "1110a243fdf4706b3f48f1d95db1a4f5529b4d41"
 EMBED_DIM = 384
 
 
@@ -82,7 +83,8 @@ class MiniLMEmbedder:
 
         try:
             self._model = SentenceTransformer(
-                self._model_name, local_files_only=True
+                self._model_name, local_files_only=True,
+                revision=MINILM_REVISION if self._model_name == DEFAULT_EMBED_MODEL else None,
             )
         except Exception as exc:
             raise RuntimeError(

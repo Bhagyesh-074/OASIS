@@ -18,7 +18,7 @@ def pytest_configure(config: pytest.Config) -> None:
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     """Skip real_download tests by default unless explicitly requested with -m real_download."""
     markexpr = config.getoption("-m", default="")
-    if "real_download" not in markexpr:
+    if markexpr != "real_download":
         skip_download = pytest.mark.skip(
             reason="Real dataset download test skipped by default. Run with '-m real_download' to execute."
         )

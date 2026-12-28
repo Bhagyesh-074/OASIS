@@ -30,8 +30,10 @@ def test_hash_seed_determinism_across_pythonhashseeds(tmp_path: Path) -> None:
         str(FIXTURES_DIR),
     ]
 
-    env1 = {**os.environ, "PYTHONHASHSEED": "1", "PYTHONPATH": str(REPO_ROOT / "src")}
-    env2 = {**os.environ, "PYTHONHASHSEED": "2", "PYTHONPATH": str(REPO_ROOT / "src")}
+    env = {**os.environ, "OASIS_DB_PATH": str(tmp_path / "ingest.db")}
+    env["PYTHONPATH"] = os.pathsep.join([str(REPO_ROOT / "src"), os.environ.get("PYTHONPATH", "")])
+    env1 = {**env, "PYTHONHASHSEED": "1"}
+    env2 = {**env, "PYTHONHASHSEED": "2"}
 
     res1 = subprocess.run(
         [*cmd, "--output", str(out1)],

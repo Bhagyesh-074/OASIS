@@ -13,12 +13,13 @@ import re
 import time
 from typing import Any
 
-import networkx as nx  # type: ignore[import-untyped]
+import networkx as nx
 import numpy as np
 import spacy
-from sentence_transformers import SentenceTransformer  # type: ignore[import-untyped]
-from sklearn.cluster import AgglomerativeClustering  # type: ignore[import-untyped]
+from sentence_transformers import SentenceTransformer
+from sklearn.cluster import AgglomerativeClustering
 
+from oasis.rtpm.embedder import DEFAULT_EMBED_MODEL, MINILM_REVISION
 from oasis.tce._log import log_tce_decision
 from oasis.tce.config import ComplexityConfig, load_complexity_config
 from oasis.tce.types import Estimate, SubScores, WeightedContribution
@@ -112,7 +113,10 @@ def get_sbert_model(model_name: str = "sentence-transformers/all-MiniLM-L6-v2") 
     global _SBERT_MODEL
     if _SBERT_MODEL is None:
         try:
-            _SBERT_MODEL = SentenceTransformer(model_name, local_files_only=True)
+            _SBERT_MODEL = SentenceTransformer(
+                model_name, local_files_only=True,
+                revision=MINILM_REVISION if model_name == DEFAULT_EMBED_MODEL else None,
+            )
         except Exception as exc:
             raise RuntimeError(
                 f"SBERT model {model_name!r} not available locally. "

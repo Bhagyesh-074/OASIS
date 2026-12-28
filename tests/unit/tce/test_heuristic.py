@@ -13,12 +13,12 @@ from oasis.tce.heuristic import (
     _extract_role_text,
     _extract_subtasks_with_cues,
     _reset_model_cache,
-    are_models_available_locally,
     build_dependency_graph,
     compute_dependency_density,
     compute_skill_clusters,
     estimate,
     extract_subtasks,
+    get_sbert_model,
     get_spacy_nlp,
     similarity,
     split_statement,
@@ -28,10 +28,16 @@ from oasis.xai.decision_log import DecisionLog, InMemorySink
 
 
 @pytest.fixture(autouse=True)
-def _check_models() -> None:
-    """Skip tests if spaCy or SBERT models are not cached locally (no network per NFR-1)."""
-    if not are_models_available_locally():
-        pytest.skip("Models not available locally (no network per NFR-1 / TESTING.md)")
+def _check_models(request: pytest.FixtureRequest) -> None:
+    if request.function in (test_split_statement, test_extract_role_text):
+        return
+    try:
+        get_spacy_nlp()
+        get_sbert_model()
+    except RuntimeError as exc:
+        if request.config.getoption("--require-models"):
+            raise
+        pytest.skip(f"{exc} Run the offline model setup in docs/TESTING.md.")
 
 
 # ---------------------------------------------------------------------------
