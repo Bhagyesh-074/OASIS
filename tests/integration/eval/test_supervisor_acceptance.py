@@ -570,7 +570,7 @@ async def test_terminal_state_during_teardown(
             terminal.append(saved.status)
 
     monkeypatch.setattr(LangGraphAdapter, "teardown", pause)
-    monkeypatch.setattr("oasis.api.routes_runs.broadcast_run_event", publish)
+    monkeypatch.setattr("oasis.eval.runner.broadcast_run_event", publish)
     worker = asyncio.create_task(runner.run_task(task, run_id="cleanup"))
     cancellation = None
     try:
