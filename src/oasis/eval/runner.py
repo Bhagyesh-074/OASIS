@@ -51,7 +51,7 @@ from oasis.db.sinks import (
     SQLiteMemoryStore,
     SQLiteScoreSink,
 )
-from oasis.eval.lifecycle import RunCancelled, RunControl, own_run
+from oasis.eval.lifecycle import RunCancelled, RunConflict, RunControl, own_run
 from oasis.eval.manifest import run_manifest
 from oasis.gateway._hash import hash_request
 from oasis.gateway.fake_llm import FakeLLM
@@ -182,6 +182,8 @@ class RunContext:
     scores: SQLiteScoreSink
     injections: SQLiteInjectionSink
     memory: SQLiteMemoryStore
+    backend: FakeLLM | _LiteLLMBackend | _ReplayLLMBackend
+    call_sink: JSONLSink
     adapter: AdapterBase
 
 
@@ -210,12 +212,13 @@ class BenchmarkRunner:
         self.fake_llm = fake_llm
 
     def _backend_and_sink(
-        self, job_id: str | None
-    ) -> tuple[Any, JSONLSink]:
+        self, run: RunRecord
+    ) -> tuple[FakeLLM | _LiteLLMBackend | _ReplayLLMBackend, JSONLSink]:
+        job_id = run.job_id
         cache_path = self.cache_dir / f"{job_id or 'runs'}.jsonl"
         if self.fake_llm is not None:
             return self.fake_llm, _SynchronizedJSONLSink(cache_path)
-        if self.mode == "live":
+        if run.mode == "live":
             return _LiteLLMBackend(), _SynchronizedJSONLSink(cache_path)
 
         replay_output = self.cache_dir / "replay" / f"{job_id or 'runs'}.jsonl"
@@ -359,7 +362,7 @@ class BenchmarkRunner:
                     else Budget.model_validate(existing.budget_json)
                 )
                 if budget is not None and budget != reserved:
-                    raise ValueError("Budget does not match the queued run")
+                    raise RunConflict("Budget does not match the queued run")
                 budget = reserved
             run_budget = budget or load_budget_profile("moderate")
             requested = RunRecord(
@@ -369,34 +372,48 @@ class BenchmarkRunner:
                 retry_of_run_id=retry_of_run_id, replay_session_id=replay_session_id,
                 status="running", started_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             )
+            condition = ("task_id", "arm", "seed", "job_id", "framework", "mode", "oracle_k")
             if existing is not None:
-                for key in ("task_id", "arm", "seed", "job_id", "framework", "mode",
-                            "retry_of_run_id", "replay_session_id", "oracle_k"):
+                for key in (*condition, "retry_of_run_id", "replay_session_id"):
                     if getattr(existing, key) != getattr(requested, key):
-                        raise ValueError(f"Queued run mismatch for {key}")
+                        raise RunConflict(f"Queued run mismatch for {key}")
                 requested.started_at = existing.started_at or requested.started_at
+            if retry_of_run_id is not None:
+                previous = self.db.get_run(retry_of_run_id)
+                if previous is None or previous.status in ("queued", "running"):
+                    raise ValueError("A retry requires a finished prior attempt")
+                for key in condition:
+                    if getattr(previous, key) != getattr(requested, key):
+                        raise ValueError(f"Retry mismatch for {key}")
             run = requested
             manifest = run_manifest(run)
             run.manifest_json = manifest
             decision_log = DecisionLog(run_id, SQLiteDecisionSink(self.db, run_id))
             if existing is None:
                 self.db.create_run(run)
-            elif not self.db.update_run_status(run_id, status="running", manifest=manifest):
+            elif not self.db.update_run_status(
+                run_id, status="running", manifest=manifest, started_at=run.started_at,
+            ):
                 raise ValueError(f"Run {run_id!r} is no longer queued")
             try:
+                backend, call_sink = self._backend_and_sink(run)
                 context = RunContext(
                     run=run, task=stored, control=control, budget_state=BudgetState(run_budget),
                     decision_log=decision_log, scores=SQLiteScoreSink(self.db, run_id),
                     injections=SQLiteInjectionSink(self.db, run_id), memory=SQLiteMemoryStore(self.db, run_id),
-                    adapter=self.get_adapter(run.framework),
+                    backend=backend, call_sink=call_sink, adapter=self.get_adapter(run.framework),
                 )
                 worker = asyncio.create_task(self._execute_run(context))
                 try:
                     return await asyncio.shield(worker)
                 except asyncio.CancelledError:
-                    # The provider thread can still finish. Account for its response before teardown.
+                    # Repeated cancellations must not release ownership while a call drains.
                     control.request_cancel()
-                    await asyncio.shield(worker)
+                    while not worker.done():
+                        try:
+                            await asyncio.shield(worker)
+                        except asyncio.CancelledError:
+                            continue
                     raise
             except Exception as exc:
                 with control.lock:
@@ -440,7 +457,8 @@ class BenchmarkRunner:
                 control.check_dispatch()
                 gw, agents = self._prepare_gateway(context, roles, origin)
                 await self._run_turns(context, gw, roles, agents, observed_models)
-        except RunCancelled:
+        except (RunCancelled, asyncio.CancelledError):
+            control.request_cancel()
             status = "cancelled"
         except GatewayHaltError as exc:
             assert gw is not None
@@ -478,10 +496,10 @@ class BenchmarkRunner:
         provider_latency_ms = sum(
             float(record.get("latency_ms", 0.0)) for record in (gw.accounting_log if gw is not None else [])
         )
-        if self.mode == "replay" and self.fake_llm is None:
+        if isinstance(context.backend, _ReplayLLMBackend):
             orch_ms = elapsed_ms
             wall_ms = elapsed_ms + int(provider_latency_ms)
-        elif self.mode == "live" and self.fake_llm is None:
+        elif isinstance(context.backend, _LiteLLMBackend):
             wall_ms = elapsed_ms
             orch_ms = max(0, int(elapsed_ms - provider_latency_ms))
         else:
@@ -563,10 +581,9 @@ class BenchmarkRunner:
 
         broadcast_run_event(run_id, "run_started", {"run_id": run_id, "arm": arm, "team_size": len(roles)})
 
-        llm_backend, sink = self._backend_and_sink(context.run.job_id)
         gateway = Gateway(
-            sink=sink,
-            llm=llm_backend,
+            sink=context.call_sink,
+            llm=context.backend,
             check_dispatch=control.check_dispatch,
             decision_log=decision_log,
             budget_state=budget_state,

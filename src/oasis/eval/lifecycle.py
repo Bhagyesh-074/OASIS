@@ -31,6 +31,10 @@ class RunControl:
                 raise RunCancelled()
 
 
+class RunConflict(ValueError):
+    """This caller cannot claim the attempt or change its status."""
+
+
 class RunCancelled(Exception):
     """The owner closed dispatch before the next model call."""
 
@@ -45,7 +49,7 @@ def own_run(db: Database, run_id: str) -> Iterator[RunControl]:
     control = RunControl()
     with _registry_lock:
         if key in _active:
-            raise ValueError(f"Run {run_id!r} already has an owner")
+            raise RunConflict(f"Run {run_id!r} already has an owner")
         _active[key] = control
     try:
         yield control
