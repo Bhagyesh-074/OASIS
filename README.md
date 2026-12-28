@@ -10,8 +10,17 @@ Run the [synthetic support-triage demo](docs/TESTING.md#offline-supervisor-demo)
 
 ## Setup (uv)
 
+Use uv 0.11.33 for this project. If your system has a different version, install the pinned release in a separate environment and activate it before running the commands below.
+
 ```bash
-uv sync                                   # installs from uv.lock
+python -m venv ../oasis-uv
+source ../oasis-uv/bin/activate  # PowerShell uses ..\oasis-uv\Scripts\Activate.ps1
+python -m pip install uv==0.11.33
+uv --version
+```
+
+```bash
+uv sync --frozen                          # installs from uv.lock
 uv run python -m spacy download en_core_web_sm
 uv run python -c "from sentence_transformers import SentenceTransformer as S; S('all-MiniLM-L6-v2')"
 
