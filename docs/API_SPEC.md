@@ -124,6 +124,8 @@ event: replacement_denied
 data: {"run_id":"r1","event_id":"e1","output_id":"o1","step":3,"out_agent_id":"a1","in_agent_id":null,"outcome":"denied_budget","decision":"replacement_denied_budget","reason":"budget","template_id":"accurate_slow","swap_mode":null,"handoff_tokens":8200,"justification":"Handoff would exceed the token budget by 5100."}
 ```
 
+A `replacement_denied` event reports `reason` as `budget`, `cap`, `template_exhausted` or `unsupported_adapter`. The corresponding outcomes are `denied_budget`, `denied_cap`, `denied_exhausted` and `unsupported_adapter`. Only a budget refusal includes `decision: "replacement_denied_budget"`. The decision history identifies the engine's reason for each denial.
+
 GET /v1/runs/{run_id}/decisions — the full XAI trail.
 
 ```

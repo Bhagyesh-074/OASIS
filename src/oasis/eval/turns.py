@@ -71,12 +71,8 @@ class TurnSession:
 
     def _prompt(self, agent: AgentInstanceRecord) -> str:
         role = agent.role
-        prompt = self.prompts[role] or (
-            f"You are the {role} agent. Work on the task and use prior agent output where helpful."
-        )
-        if agent.replaces_agent_id:
-            prompt = f"You are the {role} agent. {prompt}"
-        return prompt
+        prompt = self.prompts[role] or "Work on the task and use prior agent output where helpful."
+        return f"You are the {role} agent. {prompt}"
 
     def final_config(self) -> dict[str, Any]:
         """Preserve the original slot order and the effective prompt of each active agent."""

@@ -239,6 +239,46 @@ def test_budget_denial_from_engine_to_api_and_sse(db: Database) -> None:
     assert events["event: score_computed"]["details_json"] == {"passed": 2}
 
 
+def test_exhaustion_upgrade_preserves_history_and_distinguishes_denials(tmp_path: Path, db: Database) -> None:
+    path = tmp_path / "v4.db"
+    scripts = tmp_path / "v4"
+    scripts.mkdir()
+    for script in SCHEMA_DIR.glob("00[1-4]_*.sql"):
+        (scripts / script.name).write_bytes(script.read_bytes())
+    apply_migrations(path, scripts)
+    legacy = Database(path)
+    legacy.insert_task(TaskRecord(
+        task_id="t", source="mbpp", domain="code_generation", statement="Add numbers", split="eval",
+    ))
+    seed_output(legacy)
+    historical = ReplacementEventRecord(
+        event_id="old", run_id="r", step=3, output_id="o", out_agent_id="worker",
+        outcome="denied_cap", trigger_dimension="efficiency", justification="Historical denial",
+    )
+    legacy.insert_replacement_event(historical)
+    assert apply_migrations(path) == ["005_template_exhaustion.sql"]
+    assert not apply_migrations(path)
+    saved = Database(path)
+    assert saved.get_replacement_event("old") == historical
+    with saved.get_connection() as conn:
+        assert not conn.execute("PRAGMA foreign_key_check").fetchall()
+
+    seed_output(db)
+    exhausted = historical.model_copy(update={
+        "event_id": "new", "outcome": "denied_exhausted", "justification": "Only the starting template is eligible",
+    })
+    db.insert_replacement_event(exhausted)
+    assert Database(db.db_path).get_replacement_event("new") == exhausted
+    assert db.get_replacement_suppression_rate("r") == 1.0
+    with TestClient(create_app(), headers={"X-API-Key": "dev-local-key"}) as client:
+        assert client.get("/v1/runs/r").json()["replacements_denied"] == 1
+        stream = client.get("/v1/runs/r/events").text
+    event = next(e for e in stream.split("\n\n") if e.startswith("event: replacement_denied"))
+    payload = json.loads(event.splitlines()[1][6:])
+    assert payload["reason"] == "template_exhausted" and payload["outcome"] == "denied_exhausted"
+    assert payload["output_id"] == "o" and payload["decision"] is None
+
+
 def test_upgrade_preserves_v1_parents_and_children(tmp_path: Path) -> None:
     path = tmp_path / "legacy.db"
     initial = tmp_path / "initial"
@@ -256,7 +296,7 @@ def test_upgrade_preserves_v1_parents_and_children(tmp_path: Path) -> None:
                      "'model','{}','{}','{}',0.8,0.1,'now')")
         conn.execute("INSERT INTO oracle_sweep VALUES ('t',1,1,0.8,0.1,10,5)")
     assert apply_migrations(path) == [
-        "002_event_contracts.sql", "003_run_integrity.sql", "004_memory_reset.sql",
+        "002_event_contracts.sql", "003_run_integrity.sql", "004_memory_reset.sql", "005_template_exhaustion.sql",
     ]
     assert apply_migrations(path) == []
     assert db.list_config_memory()[0].task_id == "t"
@@ -339,7 +379,7 @@ def test_failed_upgrade_rolls_back_schema_data_and_version(tmp_path: Path) -> No
     )
     with pytest.raises(sqlite3.OperationalError, match="missing_table"):
         apply_migrations(path, scripts)
-    assert apply_migrations(path) == ["003_run_integrity.sql", "004_memory_reset.sql"]
+    assert apply_migrations(path) == ["003_run_integrity.sql", "004_memory_reset.sql", "005_template_exhaustion.sql"]
     with repo.get_connection() as conn:
         assert "extra" not in {row[1] for row in conn.execute("PRAGMA table_info(task)")}
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []

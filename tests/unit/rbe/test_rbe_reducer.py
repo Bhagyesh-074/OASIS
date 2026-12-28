@@ -25,6 +25,19 @@ class TestTeamReducer:
             assert projected["max_cost_usd"] == 0
             assert projected["max_wall_seconds"] == 0
 
+    def test_merged_role_keeps_model_template_and_prompt_together(self) -> None:
+        from oasis.tce.roles import roles_for_size
+
+        roles = roles_for_size(2)
+        reducer = TeamReducer(decision_log=DecisionLog("merge", InMemorySink()))
+        reduced, _ = reducer.reduce(
+            roles, Budget(max_tokens=23000, max_cost_usd=1, max_wall_seconds=100, max_calls=20),
+        )
+        (merged,) = reduced
+        for key in ("template_id", "model", "temperature", "system_prompt"):
+            assert merged[key] == roles[0][key]
+        assert merged["role"] == "researcher+analyst"
+
     def test_no_reduction_when_within_budget(self) -> None:
         """Team that already fits → returned unchanged, empty log."""
         team = [

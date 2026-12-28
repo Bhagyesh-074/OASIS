@@ -112,6 +112,8 @@ class ReplacementConfig:
                     raise ValueError(
                         f"Template ID in dimension_to_templates[{dim!r}] must be non-empty"
                     )
+                if tid.strip() in tids:
+                    raise ValueError(f"Duplicate template {tid!r} in dimension {dim!r}")
                 tids.append(tid.strip())
             if not tids:
                 raise ValueError(

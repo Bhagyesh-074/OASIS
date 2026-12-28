@@ -11,7 +11,7 @@ from typing import Any, Literal, Protocol, runtime_checkable
 from oasis.replacement.config import ReplacementConfig, validate_templates_exist
 from oasis.replacement.events import ReplacementEvent, ReplacementEventSink
 from oasis.replacement.handoff import HandoffBuilder, default_handoff_estimator
-from oasis.replacement.selector import select_template
+from oasis.replacement.selector import candidate_key, select_template
 from oasis.replacement.templates import TemplateLibrary
 from oasis.rtpm.rolling_window import FlagEvent, RollingWindow
 from oasis.xai.decision_log import DecisionLog
@@ -169,8 +169,8 @@ class ReplacementEngine:
         self._used_templates: dict[str, set[str]] = {}
         self._slot_by_agent: dict[str, str] = {}
         self._initial_template_by_slot: dict[str, str] = {}
-        self._current_template_by_slot: dict[str, str] = {}
-        self._current_template_by_agent: dict[str, str] = {}
+        self._active_by_slot: dict[str, tuple[str, str]] = {}
+        self._handled_episodes: dict[str, int] = {}
         if initial_agents is not None and initial_agents.keys() != initial_templates.keys():
             raise ValueError("Initial agent IDs must cover the initial role slots")
         for key, tid in initial_templates.items():
@@ -187,12 +187,11 @@ class ReplacementEngine:
                     f"Unknown template ID {clean_tid!r} in initial_templates[{key!r}]"
                 )
             self._initial_template_by_slot[clean_key] = clean_tid
-            self._current_template_by_slot[clean_key] = clean_tid
             agent_id = initial_agents[key] if initial_agents is not None else clean_key
             if not agent_id.strip() or agent_id in self._slot_by_agent:
                 raise ValueError("Initial agent IDs must be non-blank and unique")
-            self._current_template_by_agent[agent_id] = clean_tid
             self._slot_by_agent[agent_id] = clean_key
+            self._active_by_slot[clean_key] = (agent_id, clean_tid)
         self._pending_by_slot: dict[str, _PendingBoundarySwap] = {}
         self._active_post_swap: dict[str, _PostSwapTracker] = {}
 
@@ -252,6 +251,7 @@ class ReplacementEngine:
             swap_mode=swap_mode,
         )
         self._event_sink.write(event)
+        self._handled_episodes[out_agent_id] = flag_event.episode
         return event
 
     def handle_flag(
@@ -273,7 +273,7 @@ class ReplacementEngine:
           0. Pending guard: if *role_slot* is already ``PENDING`` boundary swap
              application, logs ``replacement_already_pending`` and returns ``None``.
           a. Run cap check: ``swaps_done >= max_replacements_per_run`` -> ``denied_cap``.
-          b. Template selection: no unused template for *role_slot* -> ``denied_cap``.
+          b. Template selection: no unused template for *role_slot* -> ``denied_exhausted``.
           c. Adapter capability check (before budget request): neither ``mid_run_swap``
              nor ``boundary_swap`` -> ``unsupported_adapter``.
           d. Handoff build + RBE budget negotiation: refusal -> ``denied_budget``, stop.
@@ -295,8 +295,7 @@ class ReplacementEngine:
         Returns
         -------
         ReplacementEvent | None
-            Persisted :class:`ReplacementEvent`, or ``None`` if the slot is already
-            ``PENDING`` a deferred boundary swap.
+            Persisted :class:`ReplacementEvent`, or ``None`` for a duplicate flag or pending swap.
         """
         if not isinstance(current_template_id, str):
             raise TypeError(
@@ -342,7 +341,7 @@ class ReplacementEngine:
             effective_slot = self._slot_by_agent[out_agent_id]
 
         self._decision_log.require_open()
-        # 0. Slot already awaiting deferred boundary swap: log once and return None.
+        # 0. Slot already awaiting deferred boundary swap: log and return None.
         pending = self._pending_by_slot.get(effective_slot)
         if pending is not None:
             self._decision_log.record(
@@ -366,12 +365,26 @@ class ReplacementEngine:
             )
             return None
 
+        active_id, active_template = self._active_by_slot[effective_slot]
+        if out_agent_id != active_id:
+            raise ValueError("Cannot replace a retired agent")
+        if active_template != clean_current_tid:
+            raise ValueError("Current template does not match the active role slot")
+        if flag_event.episode <= self._handled_episodes.get(out_agent_id, -1):
+            self._decision_log.record(
+                component="RE", decision="replacement_duplicate_flag",
+                inputs={"role_slot": effective_slot, "out_agent_id": out_agent_id, "episode": flag_event.episode},
+                justification="This breach was already handled. Reconsider only after recovery and a new weak window.",
+            )
+            return None
+
         # a. Per-run replacement cap check (FR-20).
         event_id = self._id_factory()
         if self._swaps_done + len(self._pending_by_slot) >= self._cfg.max_replacements_per_run:
             justification = (
                 f"Replacement denied for agent {out_agent_id!r} (slot {effective_slot!r}): "
-                f"run cap reached ({self._swaps_done}/{self._cfg.max_replacements_per_run} swaps); "
+                f"run cap reached ({self._swaps_done} confirmed, {len(self._pending_by_slot)} pending, "
+                f"limit {self._cfg.max_replacements_per_run}); "
                 f"trigger {flag_event.breached_dimension}={flag_event.window_mean:.4f} < {flag_event.threshold:.4f}."
             )
             event = self._write_event(
@@ -398,6 +411,7 @@ class ReplacementEngine:
                     "out_agent_id": out_agent_id,
                     "swaps_done": self._swaps_done,
                     "max_replacements_per_run": self._cfg.max_replacements_per_run,
+                    "pending_count": len(self._pending_by_slot),
                     "trigger_dimension": flag_event.breached_dimension,
                     "trigger_value": flag_event.window_mean,
                     "threshold": flag_event.threshold,
@@ -436,7 +450,7 @@ class ReplacementEngine:
                 output_id=output_id,
                 out_agent_id=out_agent_id,
                 in_agent_id=None,
-                outcome="denied_cap",
+                outcome="denied_exhausted",
                 flag_event=flag_event,
                 handoff_tokens=None,
                 handoff_cost_usd=None,
@@ -446,7 +460,7 @@ class ReplacementEngine:
             )
             self._decision_log.record(
                 component="RE",
-                decision="replacement_denied_cap",
+                decision="replacement_denied_exhausted",
                 inputs={
                     "event_id": event_id,
                     "output_id": output_id,
@@ -457,6 +471,9 @@ class ReplacementEngine:
                     "trigger_dimension": flag_event.breached_dimension,
                     "trigger_value": flag_event.window_mean,
                     "threshold": flag_event.threshold,
+                    "candidates": list(self._cfg.dimension_to_templates[
+                        candidate_key(flag_event.breached_dimension, self._cfg)
+                    ]),
                     "already_used": used_list,
                     "excluded": all_excluded,
                 },
@@ -516,6 +533,13 @@ class ReplacementEngine:
             else self._next_in_agent_id(effective_slot, choice.template_id)
         )
 
+        if not candidate_in_agent.strip():
+            raise ValueError("Replacement agent ID must not be blank")
+        if candidate_in_agent in self._slot_by_agent or any(
+            pending.in_agent_id == candidate_in_agent for pending in self._pending_by_slot.values()
+        ):
+            raise ValueError("Replacement agent ID already belongs to this run")
+
         # d. Build handoff and negotiate handoff budget with RBE (FR-17, ADR-007).
         handoff = self._handoff_builder.build(
             out_agent_id=out_agent_id,
@@ -530,6 +554,9 @@ class ReplacementEngine:
             {"event_id": event_id, "output_id": output_id, "role_slot": effective_slot,
              "out_agent_id": out_agent_id, "in_agent_id": candidate_in_agent,
              "template_id": choice.template_id, "model": choice.template.model,
+             "matched_key": choice.matched_key, "excluded": sorted(slot_exclusions | {clean_current_tid}),
+             "estimated_usd_per_1000_tokens": choice.template.estimated_usd_per_1000_tokens,
+             "threshold": flag_event.threshold, "episode": flag_event.episode,
              "handoff_tokens": handoff.estimated_tokens, "handoff_cost_usd": handoff.estimated_cost_usd,
              "trigger_dimension": flag_event.breached_dimension, "trigger_value": flag_event.window_mean},
             f"Requested a handoff to {choice.template_id} for {flag_event.breached_dimension} "
@@ -546,7 +573,7 @@ class ReplacementEngine:
                 f"(template={choice.template_id!r}): handoff request of {handoff.estimated_tokens} tokens "
                 f"(${handoff.estimated_cost_usd:.4f}) refused for trigger "
                 f"{flag_event.breached_dimension}={flag_event.window_mean:.4f} < {flag_event.threshold:.4f}; "
-                "no retry attempted (ADR-007)."
+                "no retry attempted (ADR-007). A new flag requires recovery and a fresh weak window."
             )
             event = self._write_event(
                 step=step,
@@ -712,8 +739,7 @@ class ReplacementEngine:
         self._used_templates.setdefault(slot, set()).add(template_id)
         self._swaps_done += 1
         self._slot_by_agent[agent_id] = slot
-        self._current_template_by_slot[slot] = template_id
-        self._current_template_by_agent[agent_id] = template_id
+        self._active_by_slot[slot] = (agent_id, template_id)
 
     def confirm_boundary_swap(self, out_agent_id: str, in_agent_id: str) -> None:
         """Finalize a boundary-deferred swap once the adapter applies it at a task boundary.

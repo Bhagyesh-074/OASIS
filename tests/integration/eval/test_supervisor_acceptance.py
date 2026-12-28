@@ -261,6 +261,9 @@ def test_full_supervisor_support_triage(
         assert trace[key]["event_id"] == swap.event_id
     request = trace["request_handoff"]
     assert request["role_slot"] == outgoing.role_slot
+    assert request["matched_key"] == "relevance" and request["excluded"] == ["fast_cheap"]
+    assert request["episode"] == trace["flag_agent"]["episode"]
+    assert request["estimated_usd_per_1000_tokens"] == pytest.approx(0.01)
     assert request["output_id"] == outputs[2].output_id and request["template_id"] == incoming.template_id
     assert request["handoff_tokens"] == swap.handoff_tokens
     assert request["handoff_cost_usd"] == swap.handoff_cost_usd
@@ -304,6 +307,9 @@ def test_full_supervisor_support_triage(
     assert sum(row.cost_usd or 0.0 for row in outputs) + run.supervision_cost_usd == pytest.approx(run.total_cost_usd)
     assert productive[2]["model"] == outgoing.model != incoming.model == productive[3]["model"]
     assert productive[2]["messages"][0] != productive[3]["messages"][0]
+    assert team is not None
+    initial = json.loads(str(team.roles_json))[0]
+    assert productive[0]["messages"][0]["content"] == f"You are the {outgoing.role} agent. {initial['system_prompt']}"
     assert all(answer in productive[3]["messages"][1]["content"] for answer in ANSWERS[:3])
     assert "Handoff:" in productive[3]["messages"][1]["content"]
     assert run.total_tokens == sum(call["tokens_in"] + call["tokens_out"] for call in calls)
@@ -481,12 +487,13 @@ async def test_original_agent_completes(
 
 
 @pytest.mark.asyncio
-async def test_persistent_weakness_hits_run_cap(
-    triage_case: tuple[Database, TaskRecord], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("limit", [1, 2])
+async def test_persistent_weakness_stops_at_cap_or_exhaustion(
+    triage_case: tuple[Database, TaskRecord], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: int,
 ) -> None:
     db, task = triage_case
-    config = replace(load_replacement_config(), max_replacements_per_run=1)
-    monkeypatch.setattr("oasis.eval.runner.load_replacement_config", lambda: config)
+    config = replace(load_replacement_config(), max_replacements_per_run=limit)
+    monkeypatch.setattr("oasis.eval.runner.load_replacement_config", lambda **kwargs: config)
     provider = TriageLLM(SCRIPT[:6] * 2)
     runner = BenchmarkRunner(db=db, fake_llm=provider, cache_dir=tmp_path / "calls")
     result = await runner.run_task(task)
@@ -501,14 +508,21 @@ async def test_persistent_weakness_hits_run_cap(
     swap, denial = saved.get_replacement_events(run.run_id)
     assert swap.outcome == "executed" and swap.in_agent_id == successor.agent_id
     assert swap.quality_after == pytest.approx(0.35)
-    assert denial.outcome == "denied_cap" and denial.out_agent_id == successor.agent_id
+    assert denial.outcome == ("denied_cap" if limit == 1 else "denied_exhausted")
+    assert denial.out_agent_id == successor.agent_id
+    assert denial.handoff_tokens is None and denial.template_id is None
     assert denial.in_agent_id is None and denial.output_id == outputs[-1].output_id
     decisions = saved.get_decisions(run.run_id)
     assert sum(row.decision == "request_handoff" for row in decisions) == 1
-    (cap,) = [row for row in decisions if row.decision == "replacement_denied_cap"]
-    evidence = json.loads(cap.inputs_json)
+    (reason,) = [row for row in decisions if row.decision == f"replacement_{denial.outcome}"]
+    evidence = json.loads(reason.inputs_json)
     assert evidence["event_id"] == denial.event_id
-    assert evidence["swaps_done"] == evidence["max_replacements_per_run"] == 1
+    if limit == 1:
+        assert evidence["swaps_done"] == evidence["max_replacements_per_run"] == 1
+    else:
+        assert evidence["excluded"] == ["accurate_slow", "fast_cheap"]
+        assert evidence["already_used"] == ["accurate_slow"]
+    assert saved.get_replacement_suppression_rate(run.run_id) == 0.5
 
 
 @pytest.mark.asyncio

@@ -358,7 +358,8 @@ def replacement_message(record: ReplacementEventRecord) -> tuple[str, dict[str, 
     data = record.model_dump(mode="json")
     data["decision"] = "replacement_denied_budget" if record.outcome == "denied_budget" else None
     data["reason"] = {
-        "denied_budget": "budget", "denied_cap": "cap", "unsupported_adapter": "unsupported_adapter",
+        "denied_budget": "budget", "denied_cap": "cap",
+        "denied_exhausted": "template_exhausted", "unsupported_adapter": "unsupported_adapter",
     }.get(record.outcome)
     return name, data
 

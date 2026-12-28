@@ -149,7 +149,7 @@ CREATE TABLE replacement_event (
   out_agent_id TEXT NOT NULL REFERENCES agent_instance(agent_id),
   in_agent_id  TEXT REFERENCES agent_instance(agent_id),   -- NULL until applied
   outcome      TEXT NOT NULL CHECK (outcome IN
-                 ('executed','pending','cancelled','denied_budget','denied_cap','unsupported_adapter')),
+                 ('executed','pending','cancelled','denied_budget','denied_cap','denied_exhausted','unsupported_adapter')),
   trigger_dimension TEXT NOT NULL,
   trigger_value REAL, threshold REAL, window_size INTEGER,
   handoff_tokens INTEGER, handoff_cost_usd REAL,
@@ -258,6 +258,8 @@ CREATE TABLE judge_validation (
 | Replacement | A boundary request stores a candidate and remains pending until confirmed. The same event becomes executed with an incoming agent, or cancelled at teardown. Immediate swaps record execution on confirmation. | `replacement` carries the outcome and mode. `replacement_denied` carries the reason, including the budget decision name. |
 | Memory | `config_memory.task_id` must match the source run. | Retrieval can exclude a task across runs. |
 | Evaluation | Record each layer observation by injection ID. Keep the first positive layer in the legacy summary. Each oracle point links to a sweep and run. | Ground truth and blinded labels stay in evaluation storage. |
+
+Migration 005 adds `denied_exhausted` for a slot with no unused candidate for the breached dimension. It preserves legacy outcomes, including historical `denied_cap` rows. New `denied_cap` rows indicate that confirmed swaps and pending reservations already fill the run limit.
 
 The RBE decision `replacement_denied_budget` and the RE decision `replacement_aborted_budget` share one event ID. Count the `denied_budget` event once. Pending and cancelled requests do not count as executed or denied. A confirmed request retains its original trigger, template and handoff estimates.
 

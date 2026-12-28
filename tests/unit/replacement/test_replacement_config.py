@@ -28,6 +28,17 @@ class TestTemplateLibrary:
         assert "fast_cheap" in lib
         assert len(lib) == 2
 
+    @pytest.mark.parametrize(("model", "prompt", "message"), [
+        ("gpt-4o-latest", "work", "unpinned"),
+        ("gpt-4o-2024-11-20", None, "system prompt"),
+        ("gpt-4o-2024-11-20", "  ", "system prompt"),
+    ])
+    def test_rejects_invalid_template(self, model: str, prompt: str | None, message: str) -> None:
+        with pytest.raises(ValueError, match=message):
+            TemplateLibrary.from_mapping({
+                "templates": {"worker": {"model": model, "temperature": 0.2, "system_prompt": prompt}},
+            })
+
     def test_unknown_template_raises_key_error(self) -> None:
         lib = load_template_library()
         with pytest.raises(KeyError):
@@ -94,6 +105,12 @@ class TestReplacementConfig:
         lib: TemplateLibrary = load_template_library()
         with pytest.raises(ValueError, match="Unknown template ID"):
             load_replacement_config(bad_cfg, library=lib)
+
+    def test_rejects_duplicate_candidates(self) -> None:
+        mapping = dict(load_replacement_config().dimension_to_templates)
+        mapping["relevance"] = ("fast_cheap", " fast_cheap ")
+        with pytest.raises(ValueError, match="Duplicate template"):
+            ReplacementConfig(dimension_to_templates=mapping)
 
     def test_rejects_missing_required_dimension(self) -> None:
         with pytest.raises(ValueError, match="Missing required dimension"):

@@ -278,6 +278,53 @@ class TestReplacementEngine:
                 role_slot="slot_b",
             )
 
+    @pytest.mark.parametrize(("dimension", "from_fast", "from_accurate"), [
+        ("relevance", "accurate_slow", "fast_cheap"),
+        ("factuality", "accurate_slow", None),
+        ("adherence", "accurate_slow", None),
+        ("completeness", "accurate_slow", None),
+        ("efficiency", None, "fast_cheap"),
+        ("composite", "accurate_slow", "fast_cheap"),
+        ("unknown", "accurate_slow", "fast_cheap"),
+    ])
+    @pytest.mark.parametrize("starting", ["fast_cheap", "accurate_slow"])
+    def test_starting_template_transitions(
+        self, starting: str, dimension: str, from_fast: str | None, from_accurate: str | None,
+    ) -> None:
+        engine, admission, adapter, events, sink, _, window = _build_engine(initial_templates={"worker": starting})
+        for _ in range(3):
+            flag = window.add("worker", 0.2, {dimension: 0.1})
+        assert flag is not None
+        event = engine.handle_flag(flag, runnable="graph", current_template_id=starting, step=3)
+        assert event is not None and events.events == [event]
+        expected = from_fast if starting == "fast_cheap" else from_accurate
+        assert event.template_id == expected
+        if expected is None:
+            assert event.outcome == "denied_exhausted" and not admission.requests and not adapter.swap_calls
+            assert sink.records[-1].inputs["excluded"] == [starting]
+            assert sink.records[-1].inputs["candidates"] == [starting]
+            return
+
+        assert event.outcome == "executed" and len(admission.requests) == len(adapter.swap_calls) == 1
+        request = next(row for row in sink.records if row.decision == "request_handoff")
+        rate = 0.001 if expected == "fast_cheap" else 0.01
+        assert request.inputs["estimated_usd_per_1000_tokens"] == pytest.approx(rate)
+        assert request.inputs["matched_key"] == ("composite" if dimension == "unknown" else dimension)
+        assert request.inputs["excluded"] == [starting]
+
+    def test_stale_agent_and_wrong_template_cannot_bypass_slot_history(self) -> None:
+        engine, admission, adapter, _, _, _, window = _build_engine(initial_templates={"worker": "fast_cheap"})
+        flag = _trigger_flag(window, "worker")
+        with pytest.raises(ValueError, match="active role slot"):
+            engine.handle_flag(flag, runnable="graph", current_template_id="accurate_slow")
+        with pytest.raises(ValueError, match="already belongs"):
+            engine.handle_flag(flag, runnable="graph", current_template_id="fast_cheap", in_agent_id="worker")
+        assert not admission.requests and not adapter.swap_calls
+        assert engine.handle_flag(flag, runnable="graph", current_template_id="fast_cheap") is not None
+        with pytest.raises(ValueError, match="retired"):
+            engine.handle_flag(flag, runnable="graph", current_template_id="fast_cheap")
+        assert len(admission.requests) == len(adapter.swap_calls) == 1
+
     def test_immediate_swap_executes_resets_window_and_logs_exact_handoff(self) -> None:
         engine, admission, adapter, events, xai_sink, log, rw = _build_engine(
             initial_templates={"researcher": "fast_cheap"}
@@ -344,24 +391,29 @@ class TestReplacementEngine:
         assert engine.swaps_done == 0
         assert rw.window_scores("researcher") == [0.2, 0.25, 0.3]
 
-        # Re-handling same flag never swaps and produces no bypass/success
-        ev_2 = engine.handle_flag(
-            flag, runnable="graph", current_template_id="fast_cheap", step=4
-        )
-        assert ev_2 is not None
-        assert ev_2.outcome == "denied_budget"
-        assert len(adapter.swap_calls) == 0
-        assert len(admission.requests) == 2
-        assert engine.swaps_done == 0
+        # Even if budget becomes available, the same episode cannot request again.
+        admission.allow = True
+        assert rw.add("researcher", 0.1) is None
+        assert engine.handle_flag(flag, runnable="graph", current_template_id="fast_cheap", step=4) is None
+        assert not adapter.swap_calls and len(admission.requests) == 1
+        assert engine.swaps_done == 0 and events.events == [ev_1]
+        assert not engine.used_templates
 
+        # Threshold equality ends the episode. Identical weak scores now form a fresh window.
+        assert rw.add("researcher", 0.5) is None
+        retry = _trigger_flag(rw, "researcher", "factuality")
+        assert retry.episode > flag.episode
+        assert engine.handle_flag(flag, runnable="graph", current_template_id="fast_cheap", step=8) is None
+        ev_2 = engine.handle_flag(retry, runnable="graph", current_template_id="fast_cheap", step=8)
+        assert ev_2 is not None and ev_2.outcome == "executed"
+        assert ev_2.template_id == ev_1.template_id
+        assert len(admission.requests) == 2 and len(adapter.swap_calls) == engine.swaps_done == 1
+        assert events.events == [ev_1, ev_2]
         re_records = [r for r in xai_sink.records if r.component == "RE"]
         assert [r.decision for r in re_records] == [
-            "request_handoff", "replacement_aborted_budget",
-            "request_handoff", "replacement_aborted_budget",
+            "request_handoff", "replacement_aborted_budget", "replacement_duplicate_flag",
+            "replacement_duplicate_flag", "request_handoff", "replace_agent",
         ]
-        # Never duplicates RBE's 'replacement_denied_budget' under component='RE'
-        assert all(r.decision != "replacement_denied_budget" for r in re_records)
-        assert len(events.events) == 2
         assert_all_justified(xai_sink.records)
 
     def test_cap_and_no_same_template_twice_on_always_failing_agent(self) -> None:
@@ -395,7 +447,7 @@ class TestReplacementEngine:
         assert ev_2.template_id == "fast_cheap"
         assert engine.swaps_done == 2
 
-        # Third flag on same slot has NO unused template left -> denied_cap (zero swap/budget call)
+        # Third flag on same slot has NO unused template left -> denied_exhausted (zero swap/budget call)
         assert ev_2.in_agent_id is not None
         flag_3 = _trigger_flag(rw, ev_2.in_agent_id, "relevance")
         ev_3 = engine.handle_flag(
@@ -404,14 +456,14 @@ class TestReplacementEngine:
             current_template_id="fast_cheap",
             step=9,
         )
-        assert ev_3 is not None and ev_3.outcome == "denied_cap"
+        assert ev_3 is not None and ev_3.outcome == "denied_exhausted"
         assert "no unused template" in ev_3.justification.lower()
         assert len(admission.requests) == 2
         assert len(adapter.swap_calls) == 2
         assert [e.outcome for e in events.events] == [
             "executed",
             "executed",
-            "denied_cap",
+            "denied_exhausted",
         ]
         assert_all_justified(xai_sink.records)
 
@@ -456,6 +508,18 @@ class TestReplacementEngine:
         re_records = [r for r in xai_sink.records if r.component == "RE"]
         assert [r.decision for r in re_records] == ["replacement_unsupported_adapter"]
         assert_all_justified(xai_sink.records)
+
+    def test_pending_swap_reserves_cap_without_counting_as_executed(self) -> None:
+        engine, admission, adapter, events, sink, _, window = _build_engine(
+            initial_templates={"a": "fast_cheap", "b": "fast_cheap"}, mid_run_swap=False, max_replacements=1,
+        )
+        for agent in ("a", "b"):
+            flag = _trigger_flag(window, agent)
+            engine.handle_flag(flag, runnable="graph", current_template_id="fast_cheap")
+        assert [event.outcome for event in events.events] == ["pending", "denied_cap"]
+        assert engine.swaps_done == 0 and engine.pending_slots == {"a"}
+        assert len(admission.requests) == len(adapter.swap_calls) == 1
+        assert sink.records[-1].inputs["pending_count"] == 1
 
     def test_boundary_path_pending_guard_and_confirm_boundary_swap(self) -> None:
         engine, admission, adapter, events, xai_sink, _, rw = _build_engine(
@@ -570,7 +634,7 @@ class TestReplacementEngine:
         assert engine.record_post_swap_score(ev.in_agent_id, 0.1) is None
         assert events.get(ev.event_id).quality_after == pytest.approx(0.8)
 
-    def test_factuality_breach_on_agent_already_on_accurate_slow_returns_denied_cap(
+    def test_factuality_breach_on_agent_already_on_accurate_slow_returns_denied_exhausted(
         self,
     ) -> None:
         engine, admission, adapter, events, xai_sink, _, rw = _build_engine(
@@ -586,7 +650,7 @@ class TestReplacementEngine:
         )
 
         assert ev is not None
-        assert ev.outcome == "denied_cap"
+        assert ev.outcome == "denied_exhausted"
         assert ev.in_agent_id is None
         assert ev.swap_mode is None
         assert "accurate_slow" in ev.justification
@@ -596,7 +660,7 @@ class TestReplacementEngine:
         assert engine.swaps_done == 0
         assert events.events == [ev]
         re_records = [r for r in xai_sink.records if r.component == "RE"]
-        assert [r.decision for r in re_records] == ["replacement_denied_cap"]
+        assert [r.decision for r in re_records] == ["replacement_denied_exhausted"]
         assert re_records[0].inputs["current_template_id"] == "accurate_slow"
         assert_all_justified(xai_sink.records)
 
@@ -619,7 +683,7 @@ class TestReplacementEngine:
         assert ev_1.in_agent_id is not None
 
         # Flag 2 on the replacement agent (now running fast_cheap, slot started on accurate_slow):
-        # must NEVER revert to accurate_slow nor reuse fast_cheap -> denied_cap
+        # must NEVER revert to accurate_slow nor reuse fast_cheap -> denied_exhausted
         flag_2 = _trigger_flag(rw, ev_1.in_agent_id, "relevance")
         ev_2 = engine.handle_flag(
             flag_2,
@@ -627,7 +691,7 @@ class TestReplacementEngine:
             current_template_id="fast_cheap",
             step=6,
         )
-        assert ev_2 is not None and ev_2.outcome == "denied_cap"
+        assert ev_2 is not None and ev_2.outcome == "denied_exhausted"
         assert "accurate_slow" in ev_2.justification
         assert "fast_cheap" in ev_2.justification
         assert engine.swaps_done == 1

@@ -68,7 +68,7 @@ from oasis.rbe.reducer import BudgetInfeasibleError, TeamReducer
 from oasis.replacement.config import load_replacement_config
 from oasis.replacement.engine import ReplacementEngine
 from oasis.replacement.events import ReplacementEvent
-from oasis.replacement.templates import load_template_library
+from oasis.replacement.templates import TemplateLibrary, load_template_library
 from oasis.rtpm.embedder import MiniLMEmbedder
 from oasis.tce import Estimate, load_complexity_config
 from oasis.tce import estimate as estimate_complexity
@@ -265,6 +265,7 @@ class BenchmarkRunner:
         *,
         decision_log: DecisionLog,
         estimate_result: Estimate | None = None,
+        library: TemplateLibrary | None = None,
     ) -> tuple[list[dict[str, Any]], str, list[dict[str, Any]]]:
         """Configure team roles and pre-execution reductions for the chosen arm."""
         decision_log.require_run(run_id)
@@ -293,7 +294,7 @@ class BenchmarkRunner:
             origin = "estimator"
             if estimate_result is None:
                 estimate_result = estimate_complexity(task.statement, domain=task.domain, decision_log=decision_log)
-            roles = roles_for_size(estimate_result.mvts)
+            roles = roles_for_size(estimate_result.mvts, library)
         else:
             # vanilla_fixed, rbe_only, monitor_only (default size 3)
             origin = "baseline"
@@ -469,12 +470,14 @@ class BenchmarkRunner:
                 status_detail = "global_spend_limit"
             else:
                 sizing = self._estimate_team(context) if arm in ("tce_only", "tce_rbe", "full") else None
+                library = load_template_library() if arm == "full" else None
                 roles, origin, _ = self.prepare_team_roles(
                     task, arm, run_budget, run_id=run_id, decision_log=decision_log, estimate_result=sizing,
+                    library=library,
                 )
                 control.check_dispatch()
                 agents = self._prepare_team(context, roles, origin, sizing)
-                final_config = await self._run_turns(context, gw, roles, agents, observed_models)
+                final_config = await self._run_turns(context, gw, roles, agents, observed_models, library)
         except (RunCancelled, asyncio.CancelledError):
             control.request_cancel()
             status = "cancelled"
@@ -693,9 +696,10 @@ class BenchmarkRunner:
 
         return agent_instances
 
-    def _replacement_engine(self, turns: TurnSession, monitor: OutputMonitor) -> ReplacementEngine:
+    def _replacement_engine(
+        self, turns: TurnSession, monitor: OutputMonitor, library: TemplateLibrary,
+    ) -> ReplacementEngine:
         ctx = turns.context
-        library = load_template_library()
 
         def apply(event: ReplacementEvent) -> None:
             if not event.template_id:
@@ -703,7 +707,7 @@ class BenchmarkRunner:
             turns.activate(event, library.get(event.template_id))
 
         return ReplacementEngine(
-            load_replacement_config(), library, ctx.gateway.admission_controller, ctx.adapter,
+            load_replacement_config(library=library), library, ctx.gateway.admission_controller, ctx.adapter,
             ReplacementEventWriter(self.db, apply=apply), ctx.decision_log, monitor.window,
             {agent.role: agent.template_id for agent in turns.active.values()},
             initial_agents={agent.role: agent.agent_id for agent in turns.active.values()},
@@ -711,7 +715,7 @@ class BenchmarkRunner:
 
     async def _run_turns(
         self, context: RunContext, gw: Gateway, roles: list[dict[str, Any]],
-        agent_instances: list[AgentInstanceRecord], observed_models: set[str],
+        agent_instances: list[AgentInstanceRecord], observed_models: set[str], library: TemplateLibrary | None,
     ) -> dict[str, Any]:
         control = context.control
         adapter = context.adapter
@@ -723,7 +727,8 @@ class BenchmarkRunner:
             verifier = self.verifiers.get(context.task.verifier_type or "")
             monitor = OutputMonitor(context, verifier)
             if context.run.arm == "full":
-                replacement = self._replacement_engine(turns, monitor)
+                assert library is not None
+                replacement = self._replacement_engine(turns, monitor, library)
 
         runnable = turns.build(turns_per_role=6 if context.run.arm == "full" else 1)
         events = adapter.run(runnable, task_prompt)

@@ -186,6 +186,8 @@ class TeamReducer:
             else:
                 merged_from.append(r.get("role", "unknown"))
 
+        # Keep the selected model and its template metadata together when merging roles.
+        source = role_a if role_a.get("model") else role_b
         return {
             "role": f"{name_a}+{name_b}",
             "est_tokens": merged_tokens,
@@ -193,8 +195,10 @@ class TeamReducer:
             "est_wall_seconds": merged_sec,
             "est_calls": max(1, merged_calls),
             "merged_from": merged_from,
-            "model": role_a.get("model") or role_b.get("model", ""),
-            "temperature": role_a.get("temperature", 0.0),
+            "template_id": source.get("template_id", "fast_cheap"),
+            "system_prompt": source.get("system_prompt"),
+            "model": source.get("model", ""),
+            "temperature": source.get("temperature", 0.0),
         }
 
     def project_cost(
