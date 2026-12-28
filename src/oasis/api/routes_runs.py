@@ -8,7 +8,7 @@ import json
 import logging
 import os
 from collections import defaultdict
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from typing import Any
 
 import ulid
@@ -366,8 +366,9 @@ def replacement_message(record: ReplacementEventRecord) -> tuple[str, dict[str, 
 class ReplacementEventWriter:
     """Persist and publish the same representation used for reconnects."""
 
-    def __init__(self, db: Database) -> None:
+    def __init__(self, db: Database, *, apply: Callable[[ReplacementEvent], None] | None = None) -> None:
         self.db = db
+        self.apply = apply
 
     def _publish(self, event_id: str) -> None:
         record = self.db.get_replacement_event(event_id)
@@ -375,7 +376,10 @@ class ReplacementEventWriter:
         broadcast_run_event(record.run_id, name, data)
 
     def write(self, event: ReplacementEvent) -> None:
-        self.db.insert_replacement_event(ReplacementEventRecord.model_validate(event))
+        if event.outcome == "executed" and self.apply is not None:
+            self.apply(event)
+        else:
+            self.db.insert_replacement_event(ReplacementEventRecord.model_validate(event))
         self._publish(event.event_id)
 
     def confirm(self, event_id: str) -> None:

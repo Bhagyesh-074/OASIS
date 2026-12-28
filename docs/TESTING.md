@@ -85,7 +85,7 @@ uv run --offline --frozen python -m pytest -q -rx tests/integration/eval/test_su
 uv run --offline --frozen python -m pytest -q --runxfail tests/integration/eval/test_supervisor_acceptance.py
 ```
 
-The fixture check should pass. The full run currently stops at the explicit refusal of the `full` arm before the first provider call. The strict expected failure covers that refusal and the second command exposes it directly. Remove the marker and refusal check when the arm opens. The test then requires six productive turns, nine charges, nine layer scores, one applied replacement and a qualifying memory after reopening SQLite.
+The public LangGraph runner now completes the six-turn replacement trace. The test checks nine charges, nine layer scores and one applied replacement after reopening SQLite. The first replacement publication follows the sixth call. The second follows the ninth call and includes the mean of three incoming observations. The strict expected failure covers the missing final quality and memory write. Step 20 removes that marker and the pending exception once finalization is connected.
 
 Definition of done
 A component is done when its FR-mapped unit tests pass, it participates in a green end-to-end integration run, its decisions appear in the decision log with justifications, its costs appear in the accounting reconciliation, and its section of the paper's method description is drafted. The last condition exists because writing the method reveals design incoherence faster than any test.

@@ -714,8 +714,17 @@ class Database:
             ),
         )
 
-    def replace_agent_instance(self, successor: AgentInstanceRecord) -> None:
-        """Close the active predecessor and insert its successor in one transaction."""
+    def replace_agent_instance(
+        self, successor: AgentInstanceRecord, *, event: ReplacementEventRecord | None = None,
+    ) -> None:
+        """Commit the agent transition and its applied event together."""
+        if event is not None and (
+            event.outcome != "executed" or event.run_id != successor.run_id
+            or event.out_agent_id != successor.replaces_agent_id or event.in_agent_id != successor.agent_id
+            or event.step + 1 != successor.active_from_step or event.template_id != successor.template_id
+            or not event.justification.strip()
+        ):
+            raise ValueError("Replacement event does not match the successor")
         if not successor.replaces_agent_id or not successor.role_slot or successor.active_from_step < 2:
             raise ValueError("Replacement requires a predecessor, slot and next step")
         with self._write_lock, self.get_connection() as conn:
@@ -731,6 +740,8 @@ class Database:
             if updated.rowcount != 1:
                 raise ValueError("No matching active predecessor for replacement")
             self._insert_agent(conn, successor)
+            if event is not None:
+                self._insert_replacement_event(conn, event)
 
     def deactivate_agent_instance(self, agent_id: str, active_to_step: int) -> None:
         """Mark an agent instance as deactivated at step."""
@@ -899,54 +910,59 @@ class Database:
         if not event.justification or not event.justification.strip():
             raise ValueError("FR-24 Invariant: justification string cannot be empty")
         with self._write_lock, self.get_connection() as conn:
-            owner = conn.execute("SELECT run_id FROM agent_instance WHERE agent_id = ?", (event.out_agent_id,)).fetchone()
-            if owner is None or owner[0] != event.run_id:
-                raise ValueError("Replacement must reference an agent in the same run")
-            if event.output_id is not None:
-                output = conn.execute(
-                    "SELECT run_id, agent_id FROM agent_output WHERE output_id = ?", (event.output_id,)
-                ).fetchone()
-                if output is None or tuple(output) != (event.run_id, event.out_agent_id):
-                    raise ValueError("Replacement must reference the outgoing agent's output")
-            if event.outcome == "executed":
-                incoming = conn.execute(
-                    "SELECT run_id FROM agent_instance WHERE agent_id = ?", (event.in_agent_id,)
-                ).fetchone()
-                if incoming is None or incoming[0] != event.run_id:
-                    raise ValueError("Applied replacement requires a successor in the same run")
-            conn.execute(
-                """
-                INSERT INTO replacement_event (
-                    event_id, run_id, step, out_agent_id, in_agent_id, outcome,
-                    trigger_dimension, trigger_value, threshold, window_size,
-                    handoff_tokens, handoff_cost_usd, quality_before, quality_after,
-                    justification, created_at,
-                    template_id, swap_mode, candidate_agent_id, output_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-                """,
-                (
-                    event.event_id,
-                    event.run_id,
-                    event.step,
-                    event.out_agent_id,
-                    event.in_agent_id,
-                    event.outcome,
-                    event.trigger_dimension,
-                    event.trigger_value,
-                    event.threshold,
-                    event.window_size,
-                    event.handoff_tokens,
-                    event.handoff_cost_usd,
-                    event.quality_before,
-                    event.quality_after,
-                    event.justification,
-                    event.created_at,
-                    event.template_id,
-                    event.swap_mode,
-                    event.candidate_agent_id,
-                    event.output_id,
-                ),
-            )
+            self._insert_replacement_event(conn, event)
+
+    @staticmethod
+    def _insert_replacement_event(conn: sqlite3.Connection, event: ReplacementEventRecord) -> None:
+        owner = conn.execute("SELECT run_id FROM agent_instance WHERE agent_id = ?", (event.out_agent_id,)).fetchone()
+        if owner is None or owner[0] != event.run_id:
+            raise ValueError("Replacement must reference an agent in the same run")
+        if event.output_id is not None:
+            output = conn.execute(
+                "SELECT run_id, agent_id FROM agent_output WHERE output_id = ?", (event.output_id,)
+            ).fetchone()
+            if output is None or tuple(output) != (event.run_id, event.out_agent_id):
+                raise ValueError("Replacement must reference the outgoing agent's output")
+        if event.outcome == "executed":
+            incoming = conn.execute(
+                "SELECT run_id FROM agent_instance WHERE agent_id = ?", (event.in_agent_id,)
+            ).fetchone()
+            if incoming is None or incoming[0] != event.run_id:
+                raise ValueError("Applied replacement requires a successor in the same run")
+        conn.execute(
+            """
+            INSERT INTO replacement_event (
+                event_id, run_id, step, out_agent_id, in_agent_id, outcome,
+                trigger_dimension, trigger_value, threshold, window_size,
+                handoff_tokens, handoff_cost_usd, quality_before, quality_after,
+                justification, created_at,
+                template_id, swap_mode, candidate_agent_id, output_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                event.event_id,
+                event.run_id,
+                event.step,
+                event.out_agent_id,
+                event.in_agent_id,
+                event.outcome,
+                event.trigger_dimension,
+                event.trigger_value,
+                event.threshold,
+                event.window_size,
+                event.handoff_tokens,
+                event.handoff_cost_usd,
+                event.quality_before,
+                event.quality_after,
+                event.justification,
+                event.created_at,
+                event.template_id,
+                event.swap_mode,
+                event.candidate_agent_id,
+                event.output_id,
+            ),
+        )
+
 
     def set_replacement_quality_after(self, event_id: str, value: float) -> None:
         with self._write_lock, self.get_connection() as conn:

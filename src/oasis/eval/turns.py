@@ -6,7 +6,11 @@ import hashlib
 import json
 from typing import TYPE_CHECKING, Any
 
-from oasis.db.models import AgentInstanceRecord, AgentOutputRecord
+from oasis.db.models import (
+    AgentInstanceRecord,
+    AgentOutputRecord,
+    ReplacementEventRecord,
+)
 from oasis.gateway.litellm_hooks import validate_model_pinning
 from oasis.replacement.events import ReplacementEvent
 from oasis.replacement.templates import AgentTemplate
@@ -60,7 +64,7 @@ class TurnSession:
             temperature=template.temperature, active_from_step=event.step + 1,
             replaces_agent_id=previous.agent_id,
         )
-        ctx.scores.db.replace_agent_instance(successor)
+        ctx.scores.db.replace_agent_instance(successor, event=ReplacementEventRecord.model_validate(event))
         del self.active[previous.agent_id]
         self.active[successor.agent_id] = successor
         self.prompts[previous.role] = template.system_prompt

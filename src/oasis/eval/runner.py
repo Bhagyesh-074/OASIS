@@ -7,6 +7,7 @@ Supports the following currently executable ablation arms:
 4. rbe_only
 5. tce_rbe
 6. monitor_only
+7. full (LangGraph)
 
 Operational constraints:
 - Bounded concurrency via asyncio.Semaphore (default 8 per DEPLOYMENT.md).
@@ -36,7 +37,7 @@ from oasis.adapters.autogen_adapter import AutoGenAdapter
 from oasis.adapters.base import AdapterBase
 from oasis.adapters.crewai_stub import CrewAIStub
 from oasis.adapters.langgraph_adapter import LangGraphAdapter
-from oasis.api.routes_runs import broadcast_run_event
+from oasis.api.routes_runs import ReplacementEventWriter, broadcast_run_event
 from oasis.cm import ConfigMemory, load_cm_config
 from oasis.db.models import (
     AgentInstanceRecord,
@@ -62,6 +63,10 @@ from oasis.gateway.jsonl_sink import JSONLSink
 from oasis.gateway.litellm_hooks import Gateway, GatewayHaltError
 from oasis.rbe.budget import Budget, BudgetState
 from oasis.rbe.reducer import BudgetInfeasibleError, TeamReducer
+from oasis.replacement.config import load_replacement_config
+from oasis.replacement.engine import ReplacementEngine
+from oasis.replacement.events import ReplacementEvent
+from oasis.replacement.templates import load_template_library
 from oasis.rtpm.embedder import MiniLMEmbedder
 from oasis.tce import Estimate, load_complexity_config
 from oasis.tce import estimate as estimate_complexity
@@ -80,10 +85,10 @@ DEFAULT_MATRIX_ARMS = (
 _EXECUTABLE_ARMS = frozenset({
     *DEFAULT_MATRIX_ARMS,
     "monitor_only",
+    "full",
 })
 _UNAVAILABLE_ARMS = {
     "captainagent": "the CaptainAgent baseline adapter is not implemented",
-    "full": "the RTPM and replacement pipelines are not implemented",
     "oracle": "the oracle team-size sweep is not implemented",
 }
 _CACHE_WRITE_LOCK = Lock()
@@ -330,6 +335,8 @@ class BenchmarkRunner:
                 f"Cannot execute arm {arm!r}: {_UNAVAILABLE_ARMS[arm]}"
             )
 
+        if arm == "full" and framework != "langgraph":
+            raise NotImplementedError("The full supervisor currently requires LangGraph")
         if use_memory and arm not in ("tce_rbe", "full"):
             raise ValueError("Memory lookup requires the tce_rbe or full arm")
         use_memory = use_memory or arm == "full"
@@ -622,6 +629,22 @@ class BenchmarkRunner:
 
         return agent_instances
 
+    def _replacement_engine(self, turns: TurnSession, monitor: OutputMonitor) -> ReplacementEngine:
+        ctx = turns.context
+        library = load_template_library()
+
+        def apply(event: ReplacementEvent) -> None:
+            if not event.template_id:
+                raise ValueError("An applied replacement needs its selected template")
+            turns.activate(event, library.get(event.template_id))
+
+        return ReplacementEngine(
+            load_replacement_config(), library, ctx.gateway.admission_controller, ctx.adapter,
+            ReplacementEventWriter(self.db, apply=apply), ctx.decision_log, monitor.window,
+            {agent.role: agent.template_id for agent in turns.active.values()},
+            initial_agents={agent.role: agent.agent_id for agent in turns.active.values()},
+        )
+
     async def _run_turns(
         self, context: RunContext, gw: Gateway, roles: list[dict[str, Any]],
         agent_instances: list[AgentInstanceRecord], observed_models: set[str],
@@ -631,9 +654,12 @@ class BenchmarkRunner:
         turns = TurnSession(context, agent_instances, roles)
         task_prompt = context.task.statement
         monitor = None
+        replacement = None
         if context.run.arm in ("monitor_only", "full"):
             verifier = self.verifiers.get(context.task.verifier_type or "")
             monitor = OutputMonitor(context, verifier)
+            if context.run.arm == "full":
+                replacement = self._replacement_engine(turns, monitor)
 
         runnable = turns.build(turns_per_role=6 if context.run.arm == "full" else 1)
         events = adapter.run(runnable, task_prompt)
@@ -645,8 +671,21 @@ class BenchmarkRunner:
                 if event["agent"] == "supervisor":
                     continue
                 output_rec = turns.persist(event)
-                if monitor is not None:
-                    await monitor.observe(output_rec, event["role_context"])
+                if monitor is None:
+                    continue
+                flag = await monitor.observe(output_rec, event["role_context"])
+                if replacement is None or control.cancelled.is_set():
+                    continue
+                replacement.record_post_swap_score(output_rec.agent_id, context.monitor_scores[output_rec.output_id])
+                if flag is not None:
+                    agent = turns.active[output_rec.agent_id]
+                    replacement.handle_flag(
+                        flag, runnable=runnable, current_template_id=agent.template_id,
+                        step=output_rec.step, output_id=output_rec.output_id, role_slot=agent.role_slot,
+                        in_agent_id=str(ulid.ULID()),
+                        summary="Review the prior outputs and correct the identified weakness.",
+                        context={"role_slot": agent.role_slot, "dimension": flag.breached_dimension},
+                    )
 
         finally:
             close = getattr(events, "close", None)

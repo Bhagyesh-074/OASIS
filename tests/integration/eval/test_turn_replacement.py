@@ -8,7 +8,13 @@ import pytest
 
 from oasis.adapters.langgraph_adapter import LangGraphAdapter
 from oasis.db.migrate import apply_migrations
-from oasis.db.models import AgentInstanceRecord, Database, RunRecord, TaskRecord
+from oasis.db.models import (
+    AgentInstanceRecord,
+    Database,
+    ReplacementEventRecord,
+    RunRecord,
+    TaskRecord,
+)
 from oasis.db.sinks import (
     SQLiteDecisionSink,
     SQLiteInjectionSink,
@@ -154,3 +160,16 @@ def test_failed_successor_insert_rolls_back_predecessor(tmp_path: Path) -> None:
     with pytest.raises(sqlite3.IntegrityError):
         db.replace_agent_instance(old.model_copy(update={"replaces_agent_id": "old", "active_from_step": 4}))
     assert Database(path).get_agent_instances("r") == [old]
+
+    successor = old.model_copy(update={
+        "agent_id": "new", "replaces_agent_id": "old", "active_from_step": 4, "template_id": "accurate_slow",
+    })
+    event = ReplacementEventRecord(
+        run_id="r", step=3, out_agent_id="old", in_agent_id="new", outcome="executed",
+        template_id="accurate_slow", trigger_dimension="relevance", justification="Confirmed replacement",
+        output_id="missing",
+    )
+    with pytest.raises(ValueError, match="outgoing agent"):
+        db.replace_agent_instance(successor, event=event)
+    assert Database(path).get_agent_instances("r") == [old]
+    assert not db.get_replacement_events("r")

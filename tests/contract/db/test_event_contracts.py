@@ -215,8 +215,11 @@ def test_budget_denial_from_engine_to_api_and_sse(db: Database) -> None:
     record = ReplacementEventRecord.model_validate(denial)
     log.seal()
     history = Database(db.db_path).get_decisions("r")
-    assert [row.component for row in history] == ["CM", "RTPM", "RBE", "RE"]
-    assert [json.loads(row.inputs_json)["event_id"] for row in history[2:]] == [denial.event_id] * 2
+    assert [row.component for row in history] == ["CM", "RTPM", "RE", "RBE", "RE"]
+    assert [row.decision for row in history[2:]] == [
+        "request_handoff", "replacement_denied_budget", "replacement_aborted_budget",
+    ]
+    assert [json.loads(row.inputs_json)["event_id"] for row in history[2:]] == [denial.event_id] * 3
     assert db.get_replacement_events("r") == [record]
     assert db.get_replacement_suppression_rate("r") == 1.0
     db.insert_score(ScoreRecord(output_id="o", layer="l3_verifier", details_json={"passed": 2}))
