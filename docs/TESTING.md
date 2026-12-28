@@ -46,5 +46,18 @@ The test session blocks network requests and fails on attempted connections, eve
 
 The only expected skip with the prepared models is `test_real_download_from_huggingface`. Run `uv run --frozen python -m pytest -m real_download tests/unit/bench/test_ingest.py` separately with network access to check the real dataset. This test uses a temporary file and disables database writes.
 
+## Supervisor acceptance test
+
+The synthetic support-triage fixture in `tests/integration/eval/test_supervisor_acceptance.py` follows the [ADR-018 trace](INTEGRATION_CONTRACT.md#example-trace). A fresh database starts with empty memory. The test scripts the external encoder and provider and lets the runner drive the framework. Seed 1 keeps the three strong turns outside the audit sample. The provisional judge responses use three numeric grades. The task has no L3 verifier.
+
+Run the test after preparing the offline environment.
+
+```sh
+uv run --offline --frozen python -m pytest -q -rx tests/integration/eval/test_supervisor_acceptance.py
+uv run --offline --frozen python -m pytest -q --runxfail tests/integration/eval/test_supervisor_acceptance.py
+```
+
+The fixture check should pass. The full run currently stops at the explicit refusal of the `full` arm before the first provider call. The strict expected failure covers that refusal and the second command exposes it directly. Remove the marker and refusal check when the arm opens. The test then requires six productive turns, nine charges, nine layer scores, one applied replacement and a qualifying memory after reopening SQLite.
+
 Definition of done
 A component is done when its FR-mapped unit tests pass, it participates in a green end-to-end integration run, its decisions appear in the decision log with justifications, its costs appear in the accounting reconciliation, and its section of the paper's method description is drafted. The last condition exists because writing the method reveals design incoherence faster than any test.
