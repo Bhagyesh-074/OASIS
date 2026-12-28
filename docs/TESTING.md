@@ -56,6 +56,12 @@ Store L1 relevance and the L2 grades and mean as separate rows. The escalation d
 
 The independent `support-triage-reference-v0` policy compares the complete final answer with the authored reference after case folding and whitespace normalization. A match scores 1.0 and a different answer scores 0.0. A missing or blank answer or reference raises `ValueError`. The final fixture answer scores 1.0. The preceding answer scores 0.0 despite its 0.90 monitor score. This exact-match policy applies to the synthetic fixture.
 
+### L2 judge and accounting
+
+The provisional judge uses the run Gateway at temperature zero. Its default model is `gpt-4o-2024-11-20`. The system message specifies the rubric and the user message contains the task and candidate answer as JSON. The output ID links the admission, raw call and judgment. The returned L2 record uses the effective model and actual charge. The caller owns score persistence.
+
+The Gateway settles supervision usage before parsing. An empty response raises `JudgeUnavailableError` and malformed text raises `JudgeResponseError`. Both retain their charges. A budget refusal raises `GatewayHaltError` before dispatch. A provider exception propagates with a linked failure decision and no fabricated usage. Run the offline checks with `uv run --offline --frozen python -m pytest -q tests/integration/rtpm/test_l2_judge.py`.
+
 ## Supervisor acceptance test
 
 The synthetic support-triage fixture in `tests/integration/eval/test_supervisor_acceptance.py` follows the [ADR-018 trace](INTEGRATION_CONTRACT.md#example-trace). A fresh database starts with empty memory. The test scripts the external encoder and provider and lets the runner drive the framework. Seed 1 keeps the three strong turns outside the audit sample. The provisional judge responses use three numeric grades. The task has no L3 verifier.
