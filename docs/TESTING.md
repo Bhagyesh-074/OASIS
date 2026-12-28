@@ -46,6 +46,16 @@ The test session blocks network requests and fails on attempted connections, eve
 
 The only expected skip with the prepared models is `test_real_download_from_huggingface`. Run `uv run --frozen python -m pytest -m real_download tests/unit/bench/test_ingest.py` separately with network access to check the real dataset. This test uses a temporary file and disables database writes.
 
+## Provisional support-triage scoring
+
+The offline fixture uses `support-triage-v0`. Factuality measures consistency with the incident facts. Adherence measures whether the response follows the requested priority and escalation. Completeness measures coverage of the incident, impact, priority, recipient and urgency. Each dimension accepts a JSON number from 0 through 1 in increments of 0.1. Zero means the dimension is unmet and one means it is fully met. Intermediate grades represent partial credit. The scripted grades exercise the contract. Step 37 covers research scoring.
+
+The judge returns exactly one JSON object with the three dimension keys. For example, `{"factuality":0.2,"adherence":0.4,"completeness":0.6}` yields an L2 mean of 0.4. Missing responses, duplicate or extra keys, nulls, strings, booleans, nonfinite values and off-scale grades raise `ValueError` before a judge record is created.
+
+Store L1 relevance and the L2 grades and mean as separate rows. The escalation decision determines whether L2 is required, including sampled audits. A skipped judge leaves L1 as the monitor score. A missing required row or grade invalidates the measurement. L3 is inapplicable to this task. With the configured mean policy the six monitor scores are 0.30, 0.40, 0.35, 0.80, 0.90 and 0.85. The two window means are 0.35 and 0.85.
+
+The independent `support-triage-reference-v0` policy compares the complete final answer with the authored reference after case folding and whitespace normalization. A match scores 1.0 and a different answer scores 0.0. A missing or blank answer or reference raises `ValueError`. The final fixture answer scores 1.0. The preceding answer scores 0.0 despite its 0.90 monitor score. This exact-match policy applies to the synthetic fixture.
+
 ## Supervisor acceptance test
 
 The synthetic support-triage fixture in `tests/integration/eval/test_supervisor_acceptance.py` follows the [ADR-018 trace](INTEGRATION_CONTRACT.md#example-trace). A fresh database starts with empty memory. The test scripts the external encoder and provider and lets the runner drive the framework. Seed 1 keeps the three strong turns outside the audit sample. The provisional judge responses use three numeric grades. The task has no L3 verifier.
