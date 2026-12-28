@@ -1,0 +1,124 @@
+"""Run-owned productive turn configuration and confirmed agent transitions."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from typing import TYPE_CHECKING, Any
+
+from oasis.db.models import AgentInstanceRecord, AgentOutputRecord
+from oasis.gateway.litellm_hooks import validate_model_pinning
+from oasis.replacement.events import ReplacementEvent
+from oasis.replacement.templates import AgentTemplate
+
+if TYPE_CHECKING:
+    from oasis.eval.runner import RunContext
+
+
+class TurnSession:
+    """Resolve framework node IDs to active instances while preserving slot history."""
+
+    def __init__(
+        self, context: RunContext, agents: list[AgentInstanceRecord], roles: list[dict[str, Any]],
+    ) -> None:
+        self.context = context
+        self.active = {agent.agent_id: agent for agent in agents}
+        self.prompts = {role["role"]: role.get("system_prompt") for role in roles}
+        self.history: list[tuple[str, str]] = []
+        self.last_output: AgentOutputRecord | None = None
+
+    def build(self, turns_per_role: int) -> Any:
+        """Give the framework a stable slot and a distinct active node for each role."""
+        roles = [
+            {"name": agent.agent_id, "role": agent.role, "model": agent.model}
+            for agent in self.active.values()
+        ]
+        return self.context.adapter.build({
+            "roles": roles, "topology": "hub_and_spoke", "complete_turn": self.complete_turn,
+            "turns_per_role": turns_per_role, "max_steps": max(20, 2 * turns_per_role * len(roles)),
+        })
+
+    def activate(self, event: ReplacementEvent, template: AgentTemplate) -> None:
+        """Apply a confirmed framework transition before the next productive turn."""
+        ctx = self.context
+        ctx.control.check_dispatch()
+        previous = self.active.get(event.out_agent_id)
+        if (
+            event.run_id != ctx.run.run_id or event.outcome != "executed"
+            or previous is None or not event.in_agent_id or event.in_agent_id in self.active
+            or event.template_id != template.template_id or event.step != len(self.history)
+            or self.last_output is None or self.last_output.output_id != event.output_id
+            or self.last_output.agent_id != event.out_agent_id
+        ):
+            raise ValueError("Replacement does not match the active turn")
+        validate_model_pinning(template.model)
+        if not template.system_prompt or not template.system_prompt.strip():
+            raise ValueError("Replacement requires a system prompt")
+        successor = AgentInstanceRecord(
+            agent_id=event.in_agent_id, run_id=ctx.run.run_id, role=previous.role,
+            role_slot=previous.role_slot, template_id=template.template_id, model=template.model,
+            temperature=template.temperature, active_from_step=event.step + 1,
+            replaces_agent_id=previous.agent_id,
+        )
+        ctx.scores.db.replace_agent_instance(successor)
+        del self.active[previous.agent_id]
+        self.active[successor.agent_id] = successor
+        self.prompts[previous.role] = template.system_prompt
+
+    def complete_turn(
+        self, agent_id: str, subtask: str | None = None, *, handoff: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        ctx = self.context
+        ctx.control.check_dispatch()
+        agent = self.active.get(agent_id)
+        if agent is None:
+            raise RuntimeError("Framework requested an inactive agent")
+        role = agent.role
+        prompt = self.prompts[role] or (
+            f"You are the {role} agent. Work on the task and use prior agent output where helpful."
+        )
+        if agent.replaces_agent_id:
+            prompt = f"You are the {role} agent. {prompt}"
+        user_content = f"Task:\n{ctx.task.statement}"
+        if subtask:
+            user_content += f"\n\nCurrent subtask:\n{subtask}"
+        if self.history:
+            history = "\n".join(f"{name}: {content}" for name, content in self.history)
+            user_content += f"\n\nPrior agent outputs:\n{history}"
+        if handoff:
+            summary = handoff.get("summary")
+            if summary:
+                user_content += f"\n\nHandoff:\n{summary}"
+            if handoff.get("context") is not None:
+                user_content += "\n" + json.dumps(handoff["context"], sort_keys=True, ensure_ascii=False)
+        response = ctx.gateway.call(
+            model=agent.model, temperature=agent.temperature, agent_id=agent_id,
+            messages=[{"role": "system", "content": prompt}, {"role": "user", "content": user_content}],
+        )
+        return {
+            "agent_id": agent_id, "role_slot": agent.role_slot, "role_context": prompt,
+            "call_id": response["_accounting"]["call_id"], "content": response.get("content", ""),
+            "accounting": response["_accounting"], "prompt_sha": response["_prompt_sha"],
+        }
+
+    def persist(self, event: dict[str, Any]) -> AgentOutputRecord:
+        """Save the yielded productive message once before the next framework turn."""
+        agent_id = event["agent_id"]
+        active = self.active.get(agent_id)
+        if active is None or agent_id != event["agent"] or event["role_slot"] != active.role_slot:
+            raise RuntimeError("Unexpected agent or role slot for the yielded output")
+        accounting = event["accounting"]
+        if accounting["purpose"] != "productive" or accounting["call_id"] != event["call_id"]:
+            raise RuntimeError("Expected a productive call for the yielded output")
+        content = event["content"]
+        output = AgentOutputRecord(
+            run_id=self.context.run.run_id, agent_id=agent_id, step=len(self.history) + 1,
+            content=content, content_sha=hashlib.sha256(content.encode("utf-8")).hexdigest(),
+            prompt_sha=event["prompt_sha"], call_id=event["call_id"],
+            tokens_in=accounting["tokens_in"], tokens_out=accounting["tokens_out"],
+            cost_usd=accounting["cost_usd"], latency_ms=round(accounting["latency_ms"]),
+        )
+        self.context.scores.db.insert_agent_output(output)
+        self.history.append((active.role, content))
+        self.last_output = output
+        return output

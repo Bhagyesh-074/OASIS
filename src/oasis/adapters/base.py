@@ -73,7 +73,8 @@ class AdapterBase(abc.ABC):
         config:
             Team configuration dict (roles, topology, model assignments).
             For runner jobs, call config["complete_turn"](agent, subtask)
-            inside each productive turn. Include its content, agent ID,
+            inside each productive turn. Pass the active agent ID and the
+            optional handoff keyword for a replacement. Include its content, agent ID,
             prompt hash and accounting in the yielded event.
 
         Returns

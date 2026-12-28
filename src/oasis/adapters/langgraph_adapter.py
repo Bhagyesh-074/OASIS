@@ -97,8 +97,6 @@ class SupervisorNode:
             if current_agent == out_agent:
                 self.route_table[role] = in_agent
 
-        self.route_table[out_agent] = in_agent
-        self.route_table[in_agent] = in_agent
         return True
 
     def next_node(self, state: dict[str, Any]) -> str:
@@ -187,22 +185,12 @@ class CompiledStateGraph:
         Pre-swap accumulated state is 100% preserved. Future graph turns route
         to the replacement agent via updated edge routing.
         """
-        if self.is_torn_down:
+        if self.is_torn_down or out_agent not in self.supervisor.route_table.values():
             return False
-
-        # Register replacement node if not already present
-        if in_agent not in self.nodes:
-            old_node = self.nodes.get(out_agent)
-            role = old_node.role if old_node else in_agent
-            sys_prompt = old_node.system_prompt if old_node else f"Role: {role}"
-            model = old_node.model if old_node else None
-
-            self.nodes[in_agent] = LangGraphAgentNode(
-                name=in_agent,
-                role=role,
-                system_prompt=sys_prompt,
-                model=model,
-            )
+        if not in_agent.strip() or in_agent in self.nodes or in_agent == "supervisor":
+            return False
+        old_node = self.nodes[out_agent]
+        self.nodes[in_agent] = LangGraphAgentNode(name=in_agent, role=old_node.role)
 
         # In-place edge rewriting in the supervisor routing table
         self.supervisor.rewrite_route(out_agent=out_agent, in_agent=in_agent)
@@ -274,11 +262,13 @@ class CompiledStateGraph:
             if complete_turn is None:
                 agent_event = target_node.execute(self.state)
             else:
+                handoff = self.state["handoffs"].get(target_node.name)
+                turn = complete_turn(target_node.name, handoff=handoff) if handoff else complete_turn(target_node.name)
                 agent_event = {
                     "agent": target_node.name,
                     "role": target_node.role,
                     "step": self.step_count,
-                    **complete_turn(target_node.name),
+                    **turn,
                 }
             self.state["messages"].append(agent_event)
             self.state["accumulated_data"].append(f"data_from_{target_node.name}_at_step_{self.step_count}")
@@ -326,17 +316,19 @@ class LangGraphAdapter(AdapterBase):
 
         for r in raw_roles:
             if isinstance(r, dict):
-                role_name = r.get("name") or r.get("role", "unknown_role")
+                role_name = r.get("role") or r.get("name", "unknown_role")
+                node_name = r.get("name") or role_name
                 sys_msg = r.get("system_message", f"Role: {role_name}")
                 model = r.get("model")
             else:
                 role_name = str(r)
+                node_name = role_name
                 sys_msg = f"Role: {role_name}"
                 model = config.get("model")
 
             roles.append(role_name)
-            nodes[role_name] = LangGraphAgentNode(
-                name=role_name,
+            nodes[node_name] = LangGraphAgentNode(
+                name=node_name,
                 role=role_name,
                 system_prompt=sys_msg,
                 model=model,
@@ -344,6 +336,7 @@ class LangGraphAdapter(AdapterBase):
 
         turns_per_role = int(config.get("turns_per_role", 1))
         supervisor = SupervisorNode(agent_roles=roles, turns_per_role=turns_per_role)
+        supervisor.route_table = {node.role: node.name for node in nodes.values()}
         state_graph = StateGraph(supervisor=supervisor, nodes=nodes)
         runnable = state_graph.compile(config=config)
 
