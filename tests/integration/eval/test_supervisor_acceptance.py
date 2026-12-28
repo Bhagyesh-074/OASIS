@@ -146,7 +146,7 @@ async def triage_run(
     db = Database(path)
     task = TaskRecord(
         task_id="support-triage", domain="support_triage", source="authored", split="eval",
-        statement=TASK, verifier_type=None, verifier_spec=None,
+        statement=TASK, reference_answer=REFERENCE, verifier_type=None, verifier_spec=None,
     )
     db.insert_task(task)
     assert db.list_config_memory() == []
@@ -164,6 +164,14 @@ async def triage_run(
             published.append((event.event_id, provider.call_count, event.quality_after))
 
     monkeypatch.setattr("oasis.api.routes_runs.broadcast_run_event", publish)
+    finalize = db.finalize_run
+    attempts = []
+
+    def finish(**kwargs: Any) -> bool:
+        attempts.append(kwargs)
+        return finalize(**kwargs)
+
+    monkeypatch.setattr(db, "finalize_run", finish)
     runner = BenchmarkRunner(db=db, fake_llm=provider, cache_dir=tmp_path / "calls")
     result = await runner.run_task(
         task, arm="full", framework="langgraph", seed=1,
@@ -174,6 +182,8 @@ async def triage_run(
     assert run is not None and run.status == "completed", result.status_detail
     (swap,) = saved.get_replacement_events(run.run_id)
     assert published == [(swap.event_id, 6, None), (swap.event_id, 9, pytest.approx(0.85))]
+    (attempt,) = attempts
+    assert not saved.finalize_run(**attempt)
     return saved, run, provider
 
 
@@ -268,18 +278,11 @@ def test_full_supervisor_support_triage(
     assert run.supervision_cost_usd == pytest.approx(sum(call["cost_usd"] for call in judges))
 
 
-class FinalizationPending(Exception):
-    """The supervisor completed the turns and awaits the Step 20 quality policy."""
-
-
-@pytest.mark.xfail(strict=True, raises=FinalizationPending, reason="Step 20 adds final quality and memory.")
 def test_full_supervisor_finalization(triage_run: tuple[Database, RunRecord, TriageLLM]) -> None:
     saved, run, _ = triage_run
     assert run.status == "completed"
     outputs = saved.get_agent_outputs(run.run_id)
     _, incoming = saved.get_agent_instances(run.run_id)
-    if run.quality_composite is None and not saved.list_config_memory():
-        raise FinalizationPending()
     (memory,) = saved.list_config_memory()
     assert saved.get_decisions(run.run_id)[-1].decision == "store_config"
     assert memory.source_run_id == run.run_id and memory.task_id == run.task_id
@@ -287,7 +290,20 @@ def test_full_supervisor_finalization(triage_run: tuple[Database, RunRecord, Tri
     assert memory.quality == run.quality_composite
     assert memory.cost_usd == pytest.approx(run.total_cost_usd)
     config = json.loads(memory.config_json) if isinstance(memory.config_json, str) else memory.config_json
+    manifest = json.loads(str(run.manifest_json))
+    assert manifest["final_config"] == config
+    assert manifest["quality_policy"] == "support-triage-reference-v0"
+    team = saved.get_team_config(run.run_id)
+    assert team is not None and json.loads(str(team.roles_json))[0]["template_id"] == "fast_cheap"
+    assert json.loads(str(memory.complexity_json)) == json.loads(str(team.subscores_json))
+    assert json.loads(str(memory.budget_json)) == json.loads(str(run.budget_json))
+    assert memory.statement == TASK and memory.domain == "support_triage"
+    assert len(memory.embedding) == 384 * 4
+    assert json.loads(saved.get_decisions(run.run_id)[-1].inputs_json)["mem_id"] == memory.mem_id
     (role,) = config["roles"]
+    assert role["agent_id"] == incoming.agent_id and role["temperature"] == incoming.temperature
+    assert role["role_slot"] == incoming.role_slot and "verify the answer" in role["system_prompt"]
+    assert saved.list_config_memory() == [memory] and saved.get_run(run.run_id) == run
     assert role["template_id"] == incoming.template_id and role["model"] == incoming.model
 
 
@@ -307,6 +323,7 @@ async def test_full_supervisor_budget_denial_keeps_original_agent(tmp_path: Path
         budget=Budget(max_tokens=80000, max_cost_usd=0.30, max_wall_seconds=150, max_calls=6),
     )
     assert run.status == "halted_budget" and run.total_calls == provider.call_count == 6
+    assert run.quality_composite is None and not db.list_config_memory()
     saved = Database(path)
     (agent,) = saved.get_agent_instances(run.run_id)
     assert agent.active_to_step is None
@@ -322,3 +339,49 @@ async def test_full_supervisor_budget_denial_keeps_original_agent(tmp_path: Path
         "flag_agent", "request_handoff", "replacement_denied_budget", "replacement_aborted_budget",
         "admit_halt", "run_halt",
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("reference", "quality"), [(None, None), ("Different answer", 0.0)])
+async def test_unqualified_run_skips_memory(
+    tmp_path: Path, embeddings: None, reference: str | None, quality: float | None,
+) -> None:
+    path = tmp_path / "skip.db"
+    apply_migrations(path)
+    db = Database(path)
+    task = TaskRecord(
+        task_id="triage", domain="support_triage", source="authored", split="eval",
+        statement=TASK, reference_answer=reference,
+    )
+    db.insert_task(task)
+    runner = BenchmarkRunner(db=db, fake_llm=TriageLLM(), cache_dir=tmp_path / "calls")
+    run = await runner.run_task(task, arm="full", seed=1)
+    assert run.status == "completed" and run.quality_composite == quality
+    assert not db.list_config_memory()
+    decision = db.get_decisions(run.run_id)[-1]
+    assert decision.decision == "skip_store" and json.loads(decision.inputs_json)["quality"] == quality
+    assert json.loads(str(run.manifest_json))["final_config"]["roles"][0]["template_id"] == "accurate_slow"
+
+
+@pytest.mark.asyncio
+async def test_failed_terminal_write_rolls_back_memory_and_preserves_usage(tmp_path: Path, embeddings: None) -> None:
+    path = tmp_path / "rollback.db"
+    apply_migrations(path)
+    db = Database(path)
+    task = TaskRecord(
+        task_id="triage", domain="support_triage", source="authored", split="eval",
+        statement=TASK, reference_answer=REFERENCE,
+    )
+    db.insert_task(task)
+    with db.get_connection() as conn:
+        conn.execute("""CREATE TRIGGER reject_store BEFORE INSERT ON decision_log
+                        WHEN NEW.decision = 'store_config'
+                        BEGIN SELECT RAISE(ABORT, 'test failure'); END""")
+    runner = BenchmarkRunner(db=db, fake_llm=TriageLLM(), cache_dir=tmp_path / "calls")
+    run = await runner.run_task(task, arm="full", seed=1)
+    saved = Database(path)
+    assert run.status == "failed" and run.status_detail == "finalization_error: IntegrityError"
+    assert run.total_calls == 9 and run.supervision_tokens > 0 and run.total_cost_usd > 0
+    assert run.quality_composite is None and not saved.list_config_memory()
+    assert "final_config" not in json.loads(str(run.manifest_json))
+    assert saved.get_decisions(run.run_id)[-1].decision == "post_swap_scored"
