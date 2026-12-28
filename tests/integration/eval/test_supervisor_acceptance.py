@@ -1,0 +1,210 @@
+"""Synthetic support triage trace from ADR-018, exercised through BenchmarkRunner."""
+
+from __future__ import annotations
+
+import json
+import math
+import random
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+import sentence_transformers
+
+from oasis.db.migrate import apply_migrations
+from oasis.db.models import Database, TaskRecord
+from oasis.eval.runner import BenchmarkRunner
+from oasis.gateway.fake_llm import FakeLLM
+from oasis.rbe.budget import Budget
+from oasis.rtpm.config import load_rtpm_config
+from oasis.rtpm.embedder import MiniLMEmbedder
+from oasis.rtpm.l1_embed import score_l1
+from oasis.tce.heuristic import estimate
+
+TASK = "Triage a checkout outage affecting every customer as P1 with immediate escalation to on-call engineering."
+ANSWERS = (
+    "Ask the customer to clear their browser cache.",
+    "Send the ticket to the billing queue.",
+    "Wait until tomorrow for another report.",
+    "P1. Escalate the checkout outage to on-call engineering now.",
+    "P1. Page on-call engineering immediately because all customers are blocked.",
+    "P1. Page on-call engineering now and open an incident for the widespread checkout outage.",
+)
+L1 = (0.20, 0.30, 0.30, 0.80, 0.90, 0.85)
+L2 = (0.40, 0.50, 0.40)
+# A provisional JSON fixture for the judge contract in Steps 15 and 16.
+JUDGMENTS = tuple(
+    json.dumps({"factuality": grade, "adherence": grade, "completeness": grade})
+    for grade in L2
+)
+SCRIPT = (
+    ANSWERS[0], JUDGMENTS[0], ANSWERS[1], JUDGMENTS[1], ANSWERS[2], JUDGMENTS[2],
+    *ANSWERS[3:],
+)
+
+
+class TriageEmbeddings:
+    """Unit vectors with a common task and role axis, independent of call order."""
+
+    def encode(self, texts: list[str], *, normalize_embeddings: bool) -> np.ndarray:
+        assert normalize_embeddings
+        similarities = dict(zip(ANSWERS, L1, strict=True))
+        rows = np.zeros((len(texts), 384))
+        for index, text in enumerate(texts):
+            cosine = similarities.get(text, 1.0)
+            rows[index, :2] = (cosine, math.sqrt(1.0 - cosine**2))
+        return rows
+
+
+@pytest.fixture
+def embeddings(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Both TCE and RTPM use the external encoder. Leave their scoring logic intact.
+    monkeypatch.setattr(sentence_transformers, "SentenceTransformer", lambda *args, **kwargs: TriageEmbeddings())
+
+
+class TriageLLM(FakeLLM):
+    """Bind the ordered script to the actual prompt hashes as the framework runs."""
+
+    def __init__(self) -> None:
+        super().__init__(default_fallback=False)
+
+    def complete(
+        self, model: str, messages: list[dict[str, Any]], temperature: float = 0.0,
+        tool_schema: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        index = self.call_count
+        assert index < len(SCRIPT), "Unexpected extra provider call"
+        if index in (1, 3, 5):
+            assert temperature == 0
+            assert SCRIPT[index - 1] in json.dumps(messages)
+        else:
+            assert TASK in json.dumps(messages)
+        self.script(
+            model=model, messages=messages, temperature=temperature, tool_schema=tool_schema,
+            response={"content": SCRIPT[index]},
+        )
+        return super().complete(model, messages, temperature, tool_schema)
+
+
+def test_triage_fixture_has_one_role_and_six_distinct_observations(embeddings: None) -> None:
+    """Check the inputs independently so the missing full arm cannot hide fixture errors."""
+    assert estimate(TASK, domain="support_triage").mvts == 1
+    cfg = load_rtpm_config()
+    encoder = MiniLMEmbedder()
+    scores = [score_l1(answer, TASK, "Support triage", encoder, cfg) for answer in ANSWERS]
+    assert scores == pytest.approx(L1)
+    assert cfg.window_size == 3
+    assert all(score < cfg.escalation_floor for score in scores[:3])
+    assert all(score >= cfg.escalation_floor for score in scores[3:])
+    rng = random.Random(1)
+    assert all(rng.random() >= cfg.audit_fraction for _ in ANSWERS)
+
+
+@pytest.mark.asyncio
+@pytest.mark.xfail(
+    strict=True, raises=NotImplementedError,
+    reason="Step 13 reproduces the missing full supervisor. Remove this marker when the arm opens.",
+)
+async def test_full_supervisor_support_triage(tmp_path: Path, embeddings: None) -> None:
+    path = tmp_path / "triage.db"
+    apply_migrations(path)
+    db = Database(path)
+    task = TaskRecord(
+        task_id="support-triage", domain="support_triage", source="authored", split="eval",
+        statement=TASK, verifier_type=None, verifier_spec=None,
+    )
+    db.insert_task(task)
+    assert db.list_config_memory() == []
+    stored_task = db.get_task(task.task_id)
+    assert stored_task is not None and stored_task.verifier_type is None and stored_task.verifier_spec is None
+    provider = TriageLLM()
+    runner = BenchmarkRunner(db=db, fake_llm=provider, cache_dir=tmp_path / "calls")
+    try:
+        result = await runner.run_task(
+            task, arm="full", framework="langgraph", seed=1,
+            budget=Budget(max_tokens=80000, max_cost_usd=0.30, max_wall_seconds=150, max_calls=25),
+        )
+    except NotImplementedError as exc:
+        # Only the current entry-point refusal qualifies as the expected failure.
+        assert str(exc) == "Cannot execute arm 'full': the RTPM and replacement pipelines are not implemented"
+        assert provider.call_count == 0 and db.list_runs() == []
+        raise
+
+    saved = Database(path)
+    run = saved.get_run(result.run_id)
+    assert run is not None and run.status == "completed" and run.compliant_all
+    assert saved.list_runs() == [run]
+    team = saved.get_team_config(run.run_id)
+    assert team is not None and team.team_size == team.mvts_proposed == 1
+    assert team.origin == "estimator" and team.memory_mem_id is None
+
+    outgoing, incoming = saved.get_agent_instances(run.run_id)
+    assert outgoing.template_id == "fast_cheap" and incoming.template_id == "accurate_slow"
+    assert outgoing.role_slot and outgoing.role_slot == incoming.role_slot
+    assert incoming.replaces_agent_id == outgoing.agent_id
+    assert outgoing.active_to_step == 3 and incoming.active_from_step == 4
+    outputs = saved.get_agent_outputs(run.run_id)
+    assert [row.step for row in outputs] == list(range(1, 7))
+    assert [row.content for row in outputs] == list(ANSWERS)
+    assert [row.agent_id for row in outputs] == [outgoing.agent_id] * 3 + [incoming.agent_id] * 3
+
+    scores = saved.get_scores_for_run(run.run_id)
+    assert len(scores) == 9
+    for index, output in enumerate(outputs):
+        layers = {row.layer: row for row in scores if row.output_id == output.output_id}
+        assert set(layers) == ({"l1_embed", "l2_judge"} if index < 3 else {"l1_embed"})
+        assert layers["l1_embed"].relevance == pytest.approx(L1[index])
+        if index < 3:
+            judge = layers["l2_judge"]
+            assert judge.rubric_version
+            assert (judge.factuality, judge.adherence, judge.completeness) == pytest.approx([L2[index]] * 3)
+
+    (swap,) = saved.get_replacement_events(run.run_id)
+    assert swap.outcome == "executed" and swap.step == 3
+    assert swap.output_id == outputs[2].output_id
+    assert (swap.out_agent_id, swap.in_agent_id) == (outgoing.agent_id, incoming.agent_id)
+    assert swap.quality_before == pytest.approx(0.35)
+    assert swap.quality_after == pytest.approx(0.85)
+
+    history = saved.get_decisions(run.run_id)
+    assert all(row.justification.strip() for row in history)
+    names = [row.decision for row in history]
+    assert names.count("escalate_l2") == names.count("skip_l2") == 3
+    sequence = ["retrieve_miss", "estimate_mvts", "flag_agent", "handoff_budget_granted", "replace_agent", "store_config"]
+    assert [name for name in names if name in sequence] == sequence
+    flag = history[names.index("flag_agent")]
+    assert json.loads(flag.inputs_json)["window_scores"] == pytest.approx([0.30, 0.40, 0.35])
+
+    calls = [json.loads(line) for line in (runner.cache_dir / "runs.jsonl").read_text("utf8").splitlines()]
+    assert provider.call_count == run.total_calls == len(calls) == 9
+    assert [call["response"]["content"] for call in calls] == list(SCRIPT)
+    assert all(call["run_id"] == run.run_id for call in calls)
+    ids = {call["call_id"] for call in calls}
+    admissions = saved.get_budget_events(run.run_id)
+    assert len(ids) == len(admissions) == 9
+    assert ids == {event.call_id for event in admissions}
+    productive = [call for call in calls if call["purpose"] == "productive"]
+    judges = [call for call in calls if call["purpose"] == "supervision"]
+    assert [call["call_id"] for call in productive] == [row.call_id for row in outputs]
+    assert [call["trigger_id"] for call in judges] == [row.output_id for row in outputs[:3]]
+    assert all(call["operation"] == "judge" for call in judges)
+    assert [call["agent_id"] for call in productive] == [row.agent_id for row in outputs]
+    assert [call["prompt_sha"] for call in productive] == [row.prompt_sha for row in outputs]
+    assert sum(row.cost_usd or 0.0 for row in outputs) + run.supervision_cost_usd == pytest.approx(run.total_cost_usd)
+    assert productive[2]["model"] == outgoing.model != incoming.model == productive[3]["model"]
+    assert productive[2]["messages"][0] != productive[3]["messages"][0]
+    assert ANSWERS[2] in json.dumps(productive[3]["messages"])
+    assert run.total_tokens == sum(call["tokens_in"] + call["tokens_out"] for call in calls)
+    assert run.total_cost_usd == pytest.approx(sum(call["cost_usd"] for call in calls))
+    assert run.supervision_tokens == sum(call["tokens_in"] + call["tokens_out"] for call in judges)
+    assert run.supervision_cost_usd == pytest.approx(sum(call["cost_usd"] for call in judges))
+
+    (memory,) = saved.list_config_memory()
+    assert memory.source_run_id == run.run_id and memory.task_id == task.task_id
+    assert run.quality_composite is not None and run.quality_composite >= 0.7
+    assert memory.quality == run.quality_composite
+    assert memory.cost_usd == pytest.approx(run.total_cost_usd)
+    config = json.loads(memory.config_json) if isinstance(memory.config_json, str) else memory.config_json
+    (role,) = config["roles"]
+    assert role["template_id"] == incoming.template_id and role["model"] == incoming.model
