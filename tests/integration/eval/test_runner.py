@@ -12,7 +12,8 @@ from typing import Any
 import litellm
 import pytest
 
-from oasis.api.routes_runs import cancel_run
+from oasis.api.routes_runs import _execute_single_run, cancel_run
+from oasis.api.schemas import RunCreateRequest
 from oasis.db.migrate import apply_migrations
 from oasis.db.models import Database, RunRecord, TaskRecord
 from oasis.eval.runner import (
@@ -156,8 +157,11 @@ async def test_cancelled_runner_task_drains_the_in_flight_call(
     worker = asyncio.create_task(runner.run_task(task, arm="vanilla_fixed", run_id="drain"))
     try:
         assert await asyncio.to_thread(entered.wait, 10)
-        worker.cancel()
-        await asyncio.sleep(0)
+        for _ in range(2):
+            worker.cancel()
+            await asyncio.sleep(0)
+        assert not worker.done()
+        assert db.get_run("drain").status == "running"
     finally:
         release.set()
     with pytest.raises(asyncio.CancelledError):
@@ -701,6 +705,7 @@ async def test_queued_identity_checked_before_claim(runner_env: tuple[Database, 
     result = await runner.run_task(task, arm="single_agent", run_id=queued.run_id)
     assert result.status == "completed" and result.attempt_id == queued.attempt_id
     assert result.total_calls == 1 and result.task_id == "A"
+    assert result.started_at and result.ended_at
 
 
 @pytest.mark.asyncio
@@ -745,7 +750,7 @@ async def test_concurrent_contexts_finalize_once(
     assert sorted(finalized) == sorted(published) == ids
     assert len({r.attempt_id for r in results}) == 2
     first, second = contexts
-    for key in ("adapter", "budget_state", "decision_log", "scores", "injections", "memory", "control"):
+    for key in ("adapter", "budget_state", "decision_log", "scores", "injections", "memory", "control", "call_sink"):
         assert getattr(first, key) is not getattr(second, key)
     for ctx in contexts:
         run_id = ctx.run.run_id
@@ -788,3 +793,78 @@ async def test_cleanup_on_error(
     assert result.status_detail == (
         "adapter_teardown_error: RuntimeError" if failure == "teardown" else "execution_error: RuntimeError"
     )
+
+
+@pytest.mark.asyncio
+async def test_retry_must_reference_same_finished_condition(
+    runner_env: tuple[Database, BenchmarkRunner],
+) -> None:
+    db, runner = runner_env
+    first = TaskRecord(task_id="A", domain="code_generation", source="mbpp", statement="A", split="eval")
+    other = first.model_copy(update={"task_id": "B", "statement": "B"})
+    db.insert_task(first)
+    db.insert_task(other)
+    prior = await runner.run_task(first, arm="single_agent")
+    with pytest.raises(ValueError, match="task_id"):
+        await runner.run_task(other, arm="single_agent", retry_of_run_id=prior.run_id)
+    with pytest.raises(ValueError, match="seed"):
+        await runner.run_task(first, arm="single_agent", seed=2, retry_of_run_id=prior.run_id)
+    assert runner.fake_llm.call_count == 1
+    assert db.list_runs() == [prior]
+    retry = await runner.run_task(first, arm="single_agent", retry_of_run_id=prior.run_id)
+    assert retry.retry_of_run_id == prior.run_id
+    assert retry.status == "completed" and retry.attempt_id != prior.attempt_id
+    assert db.get_run(prior.run_id) == prior
+
+
+@pytest.mark.asyncio
+async def test_stale_api_worker_cannot_fail_claimed_attempt(
+    runner_env: tuple[Database, BenchmarkRunner], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db, _ = runner_env
+    monkeypatch.setenv("OASIS_DB_PATH", str(db.db_path))
+    task = TaskRecord(task_id="A", domain="code_generation", source="mbpp", statement="A", split="eval")
+    db.insert_task(task)
+    request = RunCreateRequest(
+        task_id="A", arm="single_agent",
+        budget={"max_tokens": 10000, "max_cost_usd": 1, "max_wall_seconds": 120, "max_calls": 5},
+    )
+    db.create_run(RunRecord(
+        run_id="claimed", task_id="A", arm=request.arm, seed=request.seed, framework=request.framework,
+        mode=request.mode, budget_json=request.budget.model_dump(),
+    ))
+
+    async def lose_claim(*args: Any, **kwargs: Any) -> None:
+        assert db.update_run_status("claimed", "running")
+        raise ValueError("Another worker won the claim")
+
+    monkeypatch.setattr(BenchmarkRunner, "run_task", lose_claim)
+    await _execute_single_run("claimed", request)
+    active = db.get_run("claimed")
+    assert active.status == "running" and active.ended_at is None
+    assert db.finalize_run("claimed", totals={"calls": 1}, compliant_all=True)
+    assert db.get_run("claimed").total_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_backend_is_bound_before_planning(
+    runner_env: tuple[Database, BenchmarkRunner], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db, runner = runner_env
+    task = TaskRecord(task_id="A", domain="code_generation", source="mbpp", statement="A", split="eval")
+    db.insert_task(task)
+    runner.mode = "replay"
+    runner.fake_llm = None
+    prepare = runner.prepare_team_roles
+    replacement = FakeLLM()
+
+    def change_runner(*args: Any, **kwargs: Any) -> Any:
+        runner.mode = "live"
+        runner.fake_llm = replacement
+        return prepare(*args, **kwargs)
+
+    monkeypatch.setattr(runner, "prepare_team_roles", change_runner)
+    result = await runner.run_task(task, arm="single_agent")
+    assert result.mode == "replay"
+    assert result.status == "failed" and result.status_detail.startswith("cache_miss_in_replay")
+    assert replacement.call_count == 0

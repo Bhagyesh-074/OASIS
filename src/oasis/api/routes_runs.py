@@ -30,6 +30,7 @@ from oasis.api.schemas import (
     TeamConfigModel,
 )
 from oasis.db.models import Database, ReplacementEventRecord, RunRecord, TaskRecord
+from oasis.eval.lifecycle import RunConflict
 from oasis.eval.manifest import run_manifest
 from oasis.replacement.events import ReplacementEvent
 
@@ -57,48 +58,40 @@ async def _execute_single_run(run_id: str, request: RunCreateRequest) -> None:
 
     task = db.get_task(run.task_id)
     if task is None:
-        if db.update_run_status(
-            run_id,
-            status="failed",
-            status_detail=f"Task {run.task_id!r} no longer exists",
-            ended_at=datetime.datetime.now(datetime.UTC).isoformat(),
+        detail = f"Task {run.task_id!r} no longer exists"
+    else:
+        if (
+            (request.task_id is not None and request.task_id != run.task_id)
+            or (request.statement is not None and request.statement != task.statement)
+            or (request.domain is not None and request.domain != task.domain)
         ):
-            broadcast_run_event(run_id, "run_completed", {"run_id": run_id, "status": "failed"})
-        return
+            logger.error("Ignoring conflicting task for reserved run %s", run_id)
+            return
+        try:
+            from oasis.eval.runner import BenchmarkRunner
+            from oasis.rbe.budget import Budget
 
-    try:
-        from oasis.eval.runner import BenchmarkRunner
-        from oasis.rbe.budget import Budget
+            runner = BenchmarkRunner(db=db, mode=request.mode)
+            await runner.run_task(
+                task,
+                arm=request.arm,
+                seed=request.seed,
+                budget=Budget(**request.budget.model_dump()),
+                framework=request.framework,
+                run_id=run_id,
+            )
+            return
+        except RunConflict:
+            return
+        except NotImplementedError as exc:
+            logger.info("Run %s rejected by runner: %s", run_id, exc)
+            detail = str(exc)
+        except Exception as exc:  # noqa: BLE001 — report failures before the runner takes ownership.
+            logger.error("Run %s failed in background (%s)", run_id, type(exc).__name__)
+            detail = f"execution_error: {type(exc).__name__}"
 
-        runner = BenchmarkRunner(db=db, mode=request.mode)
-        if request.task_id is not None and request.task_id != run.task_id:
-            raise ValueError("Queued task ID does not match the request")
-        await runner.run_task(
-            task,
-            arm=request.arm,
-            seed=request.seed,
-            budget=Budget(**request.budget.model_dump()),
-            framework=request.framework,
-            run_id=run_id,
-        )
-    except NotImplementedError as exc:
-        logger.info("Run %s rejected by runner: %s", run_id, exc)
-        if db.update_run_status(
-            run_id,
-            status="failed",
-            status_detail=str(exc),
-            ended_at=datetime.datetime.now(datetime.UTC).isoformat(),
-        ):
-            broadcast_run_event(run_id, "run_completed", {"run_id": run_id, "status": "failed"})
-    except Exception as exc:  # noqa: BLE001 — background tasks must leave queued runs terminal.
-        logger.error("Run %s failed in background (%s)", run_id, type(exc).__name__)
-        if db.update_run_status(
-            run_id,
-            status="failed",
-            status_detail=f"execution_error: {type(exc).__name__}",
-            ended_at=datetime.datetime.now(datetime.UTC).isoformat(),
-        ):
-            broadcast_run_event(run_id, "run_completed", {"run_id": run_id, "status": "failed"})
+    if db.update_run_status(run_id, "failed", status_detail=detail, queued_only=True):
+        broadcast_run_event(run_id, "run_completed", {"run_id": run_id, "status": "failed"})
 
 
 @router.post("/v1/runs", status_code=202, response_model=RunCreateResponse)

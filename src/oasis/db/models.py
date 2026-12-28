@@ -516,11 +516,16 @@ class Database:
         status_detail: str | None = None,
         ended_at: str | None = None,
         manifest: dict[str, Any] | None = None,
+        *,
+        queued_only: bool = False,
+        started_at: str | None = None,
     ) -> bool:
-        """Advance an open run once. Terminal results are immutable."""
+        """Advance an open run. A stale queue worker must never finish a running attempt."""
         if status not in ("running", "completed", "cancelled", "halted_budget", "failed"):
             raise ValueError(f"Invalid run transition to {status!r}")
-        if status in ("completed", "cancelled", "halted_budget", "failed") and ended_at is None:
+        if status == "running":
+            started_at = started_at or datetime.datetime.now(datetime.UTC).isoformat()
+        elif ended_at is None:
             ended_at = datetime.datetime.now(datetime.UTC).isoformat()
         with self._write_lock, self.get_connection() as conn:
             cursor = conn.execute(
@@ -528,12 +533,17 @@ class Database:
                 UPDATE run
                 SET status = ?,
                     status_detail = COALESCE(?, status_detail),
+                    started_at = COALESCE(started_at, ?),
                     ended_at = COALESCE(?, ended_at),
                     manifest_json = COALESCE(?, manifest_json)
                 WHERE run_id = ? AND status IN ('queued', 'running')
-                    AND (status = 'queued' OR ? != 'running');
+                    AND (status = 'queued' OR NOT ?);
                 """,
-                (status, status_detail, ended_at, json.dumps(manifest) if manifest is not None else None, run_id, status),
+                (
+                    status, status_detail, started_at, ended_at,
+                    json.dumps(manifest) if manifest is not None else None,
+                    run_id, queued_only or status == "running",
+                ),
             )
             return cursor.rowcount == 1
 
