@@ -14,12 +14,14 @@ from __future__ import annotations
 
 import json
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from types import SimpleNamespace
 
 import pytest
 
-from oasis.gateway.fake_llm import FakeLLM
+from oasis.gateway.fake_llm import FakeLLM, FakeLLMCallError, FakeLLMError
 from oasis.gateway.jsonl_sink import JSONLSink
 from oasis.gateway.litellm_hooks import (
     Gateway,
@@ -33,7 +35,7 @@ from oasis.rbe.decision_log_client import clear_decision_log, get_decision_log
 from oasis.xai.decision_log import DecisionLog, InMemorySink, assert_all_justified
 
 MODEL = "gpt-4o-2024-08-06"
-DOWNGRADED_MODEL = "gpt-4o-mini"
+DOWNGRADED_MODEL = "gpt-4o-mini-2024-07-18"
 
 
 class TestGatewayDecisionLog:
@@ -247,7 +249,7 @@ class TestGatewayDecisionLog:
         fake = FakeLLM()
         with pytest.raises(ValueError, match="same decision log"):
             Gateway(sink=sink, llm=fake, decision_log=log, admission_controller=controller)
-        gw = Gateway(sink=sink, llm=fake, decision_log=log)
+        gw = Gateway(sink=sink, llm=fake, decision_log=log, budget_state=BudgetState(budget))
         with pytest.raises(ValueError, match="Run ID"):
             gw.call(model=MODEL, messages=[], run_id="run-b")
         assert fake.call_count == 0 and gw.call_count == 0
@@ -282,12 +284,12 @@ def test_nested_admission_controller_cannot_split_history() -> None:
     log_a, log_b = DecisionLog("A", sink_a), DecisionLog("B", sink_b)
     budget = Budget(max_tokens=10000, max_cost_usd=1, max_wall_seconds=60, max_calls=5)
     controller = AdmissionController(BudgetState(budget), decision_log=log_b)
-    state = SimpleNamespace(admission_controller=controller)
+    state = controller.budget_state
     request = {"model": MODEL, "messages": [], "call_id": "call"}
     with pytest.raises(ValueError, match="same decision log"):
-        pre_call_hook(request, state, decision_log=log_a)
+        pre_call_hook(request, state, admission_controller=controller, decision_log=log_a)
     assert not controller.events and not sink_a.records and not sink_b.records
-    pre_call_hook(request, state, decision_log=log_b)
+    pre_call_hook(request, state, admission_controller=controller, decision_log=log_b)
     assert [r.inputs["call_id"] for r in sink_b.records] == ["call"]
 
 
@@ -303,23 +305,28 @@ def test_unlogged_controller_rejected_before_dispatch(tmp_path: Path) -> None:
     assert fake.call_count == 0
 
 
-def test_standalone_callback_records_exactly_one_verdict() -> None:
+def test_standalone_callback_cannot_replace_budget() -> None:
     sink = InMemorySink()
     state = SimpleNamespace(check_admission=lambda request: "halt")
-    pre_call_hook({"model": MODEL}, state, decision_log=DecisionLog("A", sink))
-    assert [row.decision for row in sink.records] == ["admit_halt"]
+    with pytest.raises(ValueError, match="BudgetState"):
+        pre_call_hook({"model": MODEL}, state, decision_log=DecisionLog("A", sink))
+    assert not sink.records
 
 
 def test_post_call_rejects_missing_or_conflicting_run_id(tmp_path: Path) -> None:
     path = tmp_path / "calls.jsonl"
     sink = JSONLSink(path)
-    gateway = Gateway(sink=sink, decision_log=DecisionLog("A", InMemorySink()))
+    gateway = Gateway(
+        sink=sink, decision_log=DecisionLog("A", InMemorySink()),
+        budget_state=BudgetState(Budget(max_tokens=10000, max_cost_usd=1, max_wall_seconds=60, max_calls=5)),
+    )
     with pytest.raises(ValueError, match="run ID"):
         post_call_hook({"model": MODEL}, {}, sink=sink)
     with pytest.raises(ValueError, match="Run ID"):
         gateway.post_call_hook({"model": MODEL, "run_id": "B"}, {})
-    gateway.post_call_hook({"model": MODEL}, {})
-    assert json.loads(path.read_text(encoding="utf-8"))["run_id"] == "A"
+    with pytest.raises(ValueError, match="awaiting settlement"):
+        gateway.post_call_hook({"model": MODEL}, {})
+    assert not path.exists()
 
 
 def test_reject_conflicting_budget_states(tmp_path: Path) -> None:
@@ -335,3 +342,77 @@ def test_reject_conflicting_budget_states(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="budget state"):
         pre_call_hook({"model": MODEL}, other, decision_log=log, admission_controller=controller)
     assert not controller.events and other.calls == 0
+
+
+def test_no_budget_or_callback_bypass(tmp_path: Path) -> None:
+    fake = FakeLLM()
+    sink = JSONLSink(tmp_path / "calls.jsonl")
+    log = DecisionLog("run", InMemorySink())
+    with pytest.raises(ValueError, match="BudgetState"):
+        Gateway(sink, fake, decision_log=log)
+    with pytest.raises(ValueError, match="Custom admission"):
+        Gateway(sink, fake, decision_log=log, admission_fn=lambda _: "allow")
+    with pytest.raises(ValueError, match="BudgetState"):
+        pre_call_hook({"model": MODEL})
+    assert fake.call_count == 0
+
+
+def test_retry_gets_new_admission_and_only_returned_usage_is_charged(tmp_path: Path) -> None:
+    fake = FakeLLM()
+    messages = [{"role": "user", "content": "Try again"}]
+    fake.script(model=MODEL, messages=messages, response=FakeLLMError(error_type="timeout"))
+    history = InMemorySink()
+    state = BudgetState(Budget(max_tokens=10000, max_cost_usd=1, max_wall_seconds=60, max_calls=5))
+    path = tmp_path / "retry.jsonl"
+    gateway = Gateway(JSONLSink(path), fake, decision_log=DecisionLog("run", history), budget_state=state)
+    with pytest.raises(FakeLLMCallError):
+        gateway.call(model=MODEL, messages=messages)
+    assert state.calls == state.tokens == state.cost_usd == 0
+    failed = gateway.admission_controller.events[0]["call_id"]
+    fake.script(model=MODEL, messages=messages, response={"content": "OK", "cost_usd": 0.001})
+    response = gateway.call(model=MODEL, messages=messages, retry_of_call_id=failed)
+    assert [row.decision for row in history.records] == ["admit_allow", "call_failed", "admit_allow"]
+    assert history.records[-1].inputs["retry_of_call_id"] == failed
+    assert response["_accounting"]["call_id"] != failed
+    assert gateway.call_count == len(gateway.admission_controller.events) == 2
+    assert state.calls == 1 and state.cost_usd == 0.001
+    assert json.loads(path.read_text("utf8"))["retry_of_call_id"] == failed
+    with pytest.raises(ValueError, match="awaiting settlement"):
+        gateway.post_call_hook({"model": MODEL, "call_id": response["_accounting"]["call_id"]}, response)
+    assert state.calls == 1
+
+
+def test_unpinned_downgrade_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from oasis.rbe.admission import DOWNGRADE_MODEL_MAP
+
+    monkeypatch.setitem(DOWNGRADE_MODEL_MAP, MODEL, "gpt-4o-mini")
+    fake = FakeLLM()
+    state = BudgetState(Budget(max_tokens=10000, max_cost_usd=0.0013, max_wall_seconds=60, max_calls=5))
+    gateway = Gateway(
+        JSONLSink(tmp_path / "calls.jsonl"), fake, decision_log=DecisionLog("run", InMemorySink()),
+        budget_state=state, return_on_halt=True,
+    )
+    result = gateway.call(model=MODEL, messages=[])
+    assert result["status"] == "halted_budget"
+    assert "No pinned downgrade" in result["halt_reason"]
+    assert fake.call_count == state.calls == state.tokens == state.cost_usd == 0
+
+
+def test_concurrent_calls_share_last_budget_slot(tmp_path: Path) -> None:
+    fake = FakeLLM()
+    state = BudgetState(Budget(max_tokens=10000, max_cost_usd=1, max_wall_seconds=60, max_calls=1))
+    gateway = Gateway(
+        JSONLSink(tmp_path / "calls.jsonl"), fake, decision_log=DecisionLog("run", InMemorySink()),
+        budget_state=state, return_on_halt=True,
+    )
+    start = Barrier(2)
+
+    def call() -> dict:
+        start.wait(timeout=10)
+        return gateway.call(model=MODEL, messages=[])
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = [future.result() for future in (pool.submit(call), pool.submit(call))]
+    assert sum(r.get("status") == "halted_budget" for r in results) == 1
+    assert state.calls == fake.call_count == len(gateway.accounting_log) == 1
+    assert [event["action"] for event in gateway.admission_controller.events] == ["allow", "halt"]

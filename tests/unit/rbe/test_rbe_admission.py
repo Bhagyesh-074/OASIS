@@ -32,7 +32,7 @@ class TestAdmissionController:
         controller = AdmissionController(state, decision_log=DecisionLog("run-1", InMemorySink()))
 
         call_data = {
-            "model": "gpt-4o",
+            "model": "gpt-4o-2024-08-06",
             "messages": [{"role": "user", "content": "Hello, world!"}],
         }
         verdict = controller.check(call_data)
@@ -54,7 +54,7 @@ class TestAdmissionController:
         controller = AdmissionController(state, decision_log=DecisionLog("run-1", InMemorySink()))
 
         call_data = {
-            "model": "gpt-4o",
+            "model": "gpt-4o-2024-08-06",
             "messages": [{"role": "user", "content": "Another call"}],
         }
         verdict = controller.check(call_data)
@@ -76,7 +76,7 @@ class TestAdmissionController:
         # Remaining cost = 0.01. Projected cost = 0.008 (> 70% of 0.01)
         controller = AdmissionController(state, decision_log=DecisionLog("run-1", InMemorySink()))
         call_data = {
-            "model": "gpt-4o",
+            "model": "gpt-4o-2024-08-06",
             "messages": [{"role": "user", "content": "Task"}],
             "projected_cost_usd": 0.008,
             "projected_tokens": 100,
@@ -86,7 +86,7 @@ class TestAdmissionController:
         assert verdict == "downgrade"
         assert len(controller.events) == 1
         assert controller.events[0]["action"] == "downgrade"
-        assert controller.events[0]["model_after"] == "gpt-4o-mini"
+        assert controller.events[0]["model_after"] == "gpt-4o-mini-2024-07-18"
 
     def test_truncate_near_token_limit(self) -> None:
         """Close to limit on tokens (> 80%) → truncate context."""
@@ -101,7 +101,7 @@ class TestAdmissionController:
         # Projected cost = 0.001 (<< 70% of 1.0)
         controller = AdmissionController(state, decision_log=DecisionLog("run-1", InMemorySink()))
         call_data = {
-            "model": "gpt-4o",
+            "model": "gpt-4o-2024-08-06",
             "messages": [{"role": "user", "content": "Long context"}],
             "projected_tokens": 850,
             "projected_cost_usd": 0.001,

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -19,6 +20,7 @@ from oasis.gateway._hash import hash_request
 from oasis.gateway.fake_llm import FakeLLM, FakeLLMCallError, FakeLLMError
 from oasis.gateway.jsonl_sink import JSONLSink
 from oasis.gateway.litellm_hooks import Gateway, GatewayHaltError
+from oasis.rbe.budget import Budget, BudgetState
 from oasis.xai.decision_log import DecisionLog, InMemorySink
 
 # ------------------------------------------------------------------
@@ -63,6 +65,7 @@ def gateway(sink: JSONLSink, fake_llm: FakeLLM) -> Gateway:
         llm=fake_llm,
         run_id="test-run-1",
         agent_id="agent-a",
+        budget_state=BudgetState(Budget(max_tokens=10000, max_cost_usd=1, max_wall_seconds=60, max_calls=20)),
         decision_log=DecisionLog(run_id="test-run-1", sink=InMemorySink()),
     )
 
@@ -122,9 +125,10 @@ class TestFullCallFlow:
         gw = Gateway(
             sink=sink,
             llm=fake,
+            budget_state=BudgetState(Budget(max_tokens=10000, max_cost_usd=1, max_wall_seconds=60, max_calls=20)),
             decision_log=DecisionLog(run_id="test-run", sink=InMemorySink()),
         )
-        gw.call(model="some-model", messages=[{"role": "user", "content": "hi"}])
+        gw.call(model=MODEL, messages=[{"role": "user", "content": "hi"}])
 
         lines = log_path.read_text(encoding="utf-8").strip().splitlines()
         assert len(lines) == 1
@@ -182,6 +186,7 @@ class TestCallCounter:
         gw = Gateway(
             sink=sink,
             llm=fake,
+            budget_state=BudgetState(Budget(max_tokens=10000, max_cost_usd=1, max_wall_seconds=60, max_calls=20)),
             decision_log=DecisionLog(run_id="test-run", sink=InMemorySink()),
         )
 
@@ -199,7 +204,7 @@ class TestCallCounter:
         gw = Gateway(
             sink=sink,
             llm=fake,
-            admission_fn=lambda _: {"verdict": "halt"},
+            budget_state=BudgetState(Budget(max_tokens=10000, max_cost_usd=1, max_wall_seconds=60, max_calls=0)),
             decision_log=DecisionLog(run_id="test-run", sink=InMemorySink()),
         )
 
@@ -283,6 +288,7 @@ class TestAccountingAccuracy:
             sink=sink,
             llm=fake,
             purpose="supervision",
+            budget_state=BudgetState(Budget(max_tokens=10000, max_cost_usd=1, max_wall_seconds=60, max_calls=20)),
             decision_log=DecisionLog(run_id="test-run", sink=InMemorySink()),
         )
         gw.call(model=MODEL, messages=MSGS)
@@ -336,7 +342,7 @@ class TestHaltVerdict:
         gw = Gateway(
             sink=sink,
             llm=fake,
-            admission_fn=lambda _: {"verdict": "halt"},
+            budget_state=BudgetState(Budget(max_tokens=10000, max_cost_usd=1, max_wall_seconds=60, max_calls=0)),
             decision_log=DecisionLog(run_id="test-run", sink=InMemorySink()),
         )
         with pytest.raises(GatewayHaltError, match="halt"):
@@ -350,7 +356,7 @@ class TestHaltVerdict:
         gw = Gateway(
             sink=sink,
             llm=fake,
-            admission_fn=lambda _: {"verdict": "halt"},
+            budget_state=BudgetState(Budget(max_tokens=10000, max_cost_usd=1, max_wall_seconds=60, max_calls=0)),
             decision_log=DecisionLog(run_id="test-run", sink=InMemorySink()),
         )
         with pytest.raises(GatewayHaltError):
@@ -363,7 +369,7 @@ class TestHaltVerdict:
         gw = Gateway(
             sink=sink,
             llm=fake,
-            admission_fn=lambda _: {"verdict": "halt"},
+            budget_state=BudgetState(Budget(max_tokens=10000, max_cost_usd=1, max_wall_seconds=60, max_calls=0)),
             decision_log=DecisionLog(run_id="test-run", sink=InMemorySink()),
         )
         with pytest.raises(GatewayHaltError) as exc_info:
@@ -377,12 +383,19 @@ class TestHaltVerdict:
 # ==================================================================
 
 
+def admission() -> dict[str, Any]:
+    return {
+        "run_budget_state": BudgetState(Budget(max_tokens=10000, max_cost_usd=1, max_wall_seconds=60, max_calls=5)),
+        "decision_log": DecisionLog("run", InMemorySink()),
+    }
+
+
 class TestModuleLevelFunctions:
     """pre_call_hook and post_call_hook are still importable and callable."""
 
     def test_pre_call_hook_returns_allow(self) -> None:
         from oasis.gateway.litellm_hooks import pre_call_hook
-        result = pre_call_hook({"model": MODEL, "messages": MSGS})
+        result = pre_call_hook({"model": MODEL, "messages": MSGS}, **admission())
         assert result["verdict"] == "allow"
 
     def test_post_call_hook_extracts_accounting(self) -> None:
@@ -398,7 +411,7 @@ class TestModuleLevelFunctions:
 
     def test_pre_call_hook_verdict_string_and_dict_compatibility(self) -> None:
         from oasis.gateway.litellm_hooks import pre_call_hook
-        result = pre_call_hook({"model": MODEL, "messages": MSGS})
+        result = pre_call_hook({"model": MODEL, "messages": MSGS}, **admission())
         assert result == "allow"
         assert result["verdict"] == "allow"
         assert result.verdict == "allow"
@@ -412,7 +425,7 @@ class TestModuleLevelFunctions:
         )
         reset_call_counter()
         assert get_call_count() == 0
-        pre_call_hook({"model": MODEL, "messages": MSGS})
+        pre_call_hook({"model": MODEL, "messages": MSGS}, **admission())
         assert get_call_count() == 1
         # Calling post_call_hook must NOT increment call counter
         post_call_hook({"model": MODEL, "messages": MSGS}, SCRIPTED_RESPONSE)

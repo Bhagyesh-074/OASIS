@@ -37,7 +37,7 @@ class TestCallCountReconciliationInvariant:
         )
         state = BudgetState(budget)
         fake = FakeLLM()
-        model = "gpt-4o"
+        model = "gpt-4o-2024-08-06"
         fake.script(
             model=model,
             messages=[{"role": "user", "content": "1"}],
@@ -80,7 +80,7 @@ class TestCallCountReconciliationInvariant:
         )
         state = BudgetState(budget)
         fake = FakeLLM()
-        model = "gpt-4o"
+        model = "gpt-4o-2024-08-06"
         fake.script(
             model=model,
             messages=[{"role": "user", "content": "1"}],
@@ -125,7 +125,7 @@ class TestCallCountReconciliationInvariant:
         )
         state = BudgetState(budget)
         fake = FakeLLM()
-        model = "gpt-4o"
+        model = "gpt-4o-2024-08-06"
         fake.script(
             model=model,
             messages=[{"role": "user", "content": "test"}],

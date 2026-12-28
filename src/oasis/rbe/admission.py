@@ -47,20 +47,15 @@ DEFAULT_TOKEN_RATES: dict[str, float] = {
 }
 
 DOWNGRADE_MODEL_MAP: dict[str, str] = {
-    "gpt-4o": "gpt-4o-mini",
-    "gpt-4o-2024-08-06": "gpt-4o-mini",
-    "claude-3-5-sonnet": "claude-3-haiku",
+    "gpt-4o-2024-08-06": "gpt-4o-mini-2024-07-18",
+    "gpt-4o-2024-11-20": "gpt-4o-mini-2024-07-18",
+    "claude-3-5-sonnet-20241022": "claude-3-haiku-20240307",
 }
 
 
-def get_downgrade_model(model: str) -> str:
-    """Return a cheaper model alternative for downgrades."""
-    if model in DOWNGRADE_MODEL_MAP:
-        return DOWNGRADE_MODEL_MAP[model]
-    for prefix, cheaper in DOWNGRADE_MODEL_MAP.items():
-        if prefix in model:
-            return cheaper
-    return f"{model}-mini"
+def get_downgrade_model(model: str) -> str | None:
+    """Return the configured versioned alternative, if one exists."""
+    return DOWNGRADE_MODEL_MAP.get(model)
 
 
 class AdmissionVerdict(str, enum.Enum):
@@ -112,9 +107,9 @@ def project_call_cost(call_data: dict[str, Any]) -> dict[str, float]:
     else:
         model = call_data.get("model", "")
         rate = 0.00001
-        for m_key, m_rate in DEFAULT_TOKEN_RATES.items():
-            if m_key in model:
-                rate = m_rate
+        for m_key in sorted(DEFAULT_TOKEN_RATES, key=len, reverse=True):
+            if model == m_key or model.startswith(m_key + "-"):
+                rate = DEFAULT_TOKEN_RATES[m_key]
                 break
         projected_cost = float(projected_tokens * rate)
 
@@ -492,10 +487,16 @@ class AdmissionController:
         )
 
         model_before = str(call_data.get("model", ""))
+        model_after = model_before
         if verdict == AdmissionVerdict.DOWNGRADE:
-            model_after = get_downgrade_model(model_before)
-        else:
-            model_after = model_before
+            from oasis.gateway.litellm_hooks import is_pinned_model
+
+            target = get_downgrade_model(model_before)
+            if target is None or not is_pinned_model(target) or target == model_before:
+                verdict = AdmissionVerdict.HALT
+                justification = f"No pinned downgrade is available for {model_before} within the cost limit."
+            else:
+                model_after = target
 
         run_id = self._decision_log.require_run(call_data.get("run_id"))
         step = call_data.get("step", self._step)
@@ -516,7 +517,7 @@ class AdmissionController:
 
         event: dict[str, Any] = {
             "event_id": str(uuid.uuid4()),
-            "call_id": call_data.get("call_id"),
+            "call_id": call_data.get("call_id") or str(uuid.uuid4()),
             "run_id": str(run_id),
             "step": int(step),
             "dimension": dim,
@@ -535,6 +536,10 @@ class AdmissionController:
             decision=f"admit_{verdict.value}",
             inputs={
                 "model": model_before,
+                "model_after": model_after,
+                "operation": call_data.get("operation"),
+                "trigger_id": call_data.get("trigger_id"),
+                "retry_of_call_id": call_data.get("retry_of_call_id"),
                 "call_id": event["call_id"],
                 "event_id": event["event_id"],
                 "dimension": dim,

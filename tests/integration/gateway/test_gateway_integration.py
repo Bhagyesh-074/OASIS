@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
 
 from oasis.gateway.fake_llm import FakeLLM
 from oasis.gateway.jsonl_sink import JSONLSink
 from oasis.gateway.litellm_hooks import Gateway
+from oasis.rbe.budget import Budget, BudgetState
 from oasis.xai.decision_log import DecisionLog, InMemorySink
 
 
@@ -17,25 +17,6 @@ class TestGatewayIntegration:
         self, fake_llm: FakeLLM, tmp_path: Path
     ) -> None:
         """pre-hook → FakeLLM.complete → post-hook → budget updated."""
-        class MockBudgetState:
-            def __init__(self) -> None:
-                self.records: list[dict[str, Any]] = []
-
-            def record(
-                self,
-                *,
-                tokens: int = 0,
-                cost_usd: float = 0.0,
-                wall_seconds: float = 0.0,
-                calls: int = 0,
-            ) -> None:
-                self.records.append({
-                    "tokens": tokens,
-                    "cost_usd": cost_usd,
-                    "wall_seconds": wall_seconds,
-                    "calls": calls,
-                })
-
         model = "gpt-4o-2024-08-06"
         messages = [{"role": "user", "content": "Integration test prompt"}]
         fake_llm.script(
@@ -50,7 +31,7 @@ class TestGatewayIntegration:
         )
 
         sink = JSONLSink(tmp_path / "integration_calls.jsonl")
-        budget_state = MockBudgetState()
+        budget_state = BudgetState(Budget(max_tokens=10000, max_cost_usd=1, max_wall_seconds=60, max_calls=5))
 
         gw = Gateway(
             sink=sink,
@@ -94,7 +75,6 @@ class TestGatewayIntegration:
         assert record["agent_id"] == "agent-int-1"
 
         # 5. Budget state updated verified
-        assert len(budget_state.records) == 1
-        assert budget_state.records[0]["tokens"] == 13
-        assert budget_state.records[0]["cost_usd"] == 0.00013
-        assert budget_state.records[0]["calls"] == 1
+        assert budget_state.tokens == 13
+        assert budget_state.cost_usd == 0.00013
+        assert budget_state.calls == 1

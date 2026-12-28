@@ -483,7 +483,11 @@ def test_litellm_backend_normalizes_provider_response(monkeypatch: pytest.Monkey
         usage=SimpleNamespace(prompt_tokens=5, completion_tokens=2, total_tokens=7),
         model="gpt-4o-mini-2024-07-18",
     )
-    monkeypatch.setattr(litellm, "completion", lambda **kwargs: response)
+    def completion(**kwargs: Any) -> Any:
+        assert kwargs["num_retries"] == 0
+        return response
+
+    monkeypatch.setattr(litellm, "completion", completion)
     monkeypatch.setattr(
         litellm,
         "completion_cost",
@@ -750,7 +754,7 @@ async def test_concurrent_contexts_finalize_once(
     assert sorted(finalized) == sorted(published) == ids
     assert len({r.attempt_id for r in results}) == 2
     first, second = contexts
-    for key in ("adapter", "budget_state", "decision_log", "scores", "injections", "memory", "control", "call_sink"):
+    for key in ("adapter", "budget_state", "decision_log", "scores", "injections", "memory", "control", "gateway"):
         assert getattr(first, key) is not getattr(second, key)
     for ctx in contexts:
         run_id = ctx.run.run_id
@@ -868,3 +872,48 @@ async def test_backend_is_bound_before_planning(
     assert result.mode == "replay"
     assert result.status == "failed" and result.status_detail.startswith("cache_miss_in_replay")
     assert replacement.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_supervision_and_productive_calls_reconcile(
+    runner_env: tuple[Database, BenchmarkRunner], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db, runner = runner_env
+    task = TaskRecord(task_id="mixed", domain="code_generation", source="mbpp", statement="Task", split="eval")
+    db.insert_task(task)
+    budget = Budget(max_tokens=40000, max_cost_usd=1, max_wall_seconds=120, max_calls=4)
+    model = "gpt-4o-mini-2024-07-18"
+    original = runner._run_turns
+
+    async def supervise(context: RunContext, gw: Gateway, *args: Any) -> None:
+        assert gw is context.gateway
+        await original(context, gw, *args)
+        output = db.get_agent_outputs(context.run.run_id)[0]
+        for operation in ("planning", "judge", "handoff", "judge"):
+            gw.call_supervision(
+                operation, model=model, messages=[{"role": "user", "content": operation}],
+                trigger_id=output.output_id, agent_id=output.agent_id,
+            )
+
+    monkeypatch.setattr(runner, "_run_turns", supervise)
+    result = await runner.run_task(task, arm="single_agent", budget=budget)
+    assert result.status == "halted_budget"
+    events = db.get_budget_events(result.run_id)
+    decisions = [json.loads(row.inputs_json) for row in db.get_decisions(result.run_id)
+                 if row.decision.startswith("admit_")]
+    raw = [json.loads(line) for line in (runner.cache_dir / "runs.jsonl").read_text("utf8").splitlines()]
+    assert [event.action for event in events] == ["allow", "allow", "allow", "allow", "halt"]
+    assert [row["event_id"] for row in decisions] == [e.event_id for e in events]
+    assert [row["call_id"] for row in decisions] == [e.call_id for e in events]
+    assert [row["call_id"] for row in raw] == [e.call_id for e in events[:-1]]
+    assert len({e.call_id for e in events}) == 5
+    assert result.total_calls == runner.fake_llm.call_count == len(raw) == 4
+    (output,) = db.get_agent_outputs(result.run_id)
+    assert raw[0]["call_id"] == output.call_id and raw[0]["purpose"] == "productive"
+    assert output.cost_usd == raw[0]["cost_usd"]
+    assert [row["operation"] for row in raw[1:]] == ["planning", "judge", "handoff"]
+    assert all(row["purpose"] == "supervision" and row["trigger_id"] == output.output_id for row in raw[1:])
+    assert result.supervision_tokens == sum(row["tokens_in"] + row["tokens_out"] for row in raw[1:])
+    assert result.supervision_cost_usd == pytest.approx(sum(row["cost_usd"] for row in raw[1:]))
+    assert result.total_tokens == result.supervision_tokens + output.tokens_in + output.tokens_out
+    assert result.total_cost_usd == pytest.approx(result.supervision_cost_usd + output.cost_usd)

@@ -26,6 +26,7 @@ import pytest
 from oasis.gateway.fake_llm import FakeLLM
 from oasis.gateway.jsonl_sink import JSONLSink, scrub
 from oasis.gateway.litellm_hooks import Gateway
+from oasis.rbe.budget import Budget, BudgetState
 from oasis.xai.decision_log import DecisionLog, InMemorySink
 
 MODEL = "gpt-4o-2024-08-06"
@@ -121,6 +122,7 @@ class TestScrubFullPipeline:
             llm=fake_llm,
             run_id="run-nfr6-verify",
             agent_id="agent-oasis",
+            budget_state=BudgetState(Budget(max_tokens=10000, max_cost_usd=1, max_wall_seconds=60, max_calls=20)),
             decision_log=DecisionLog(run_id="run-nfr6-verify", sink=InMemorySink()),
         )
 

@@ -110,7 +110,7 @@ class TestHaltBehaviorWithTinyBudget:
 
         prior_outputs = [{"id": "fallback-output", "score": 0.5}]
         res = gw.call(
-            model="gpt-4o",
+            model="gpt-4o-2024-08-06",
             messages=[{"role": "user", "content": "hi"}],
             outputs_so_far=prior_outputs,
         )
@@ -131,7 +131,7 @@ class TestHaltBehaviorWithTinyBudget:
             max_calls=1,
         )
         budget_state = BudgetState(budget)
-        model = "gpt-4o"
+        model = "gpt-4o-2024-08-06"
         fake = FakeLLM()
         fake.script(
             model=model,
