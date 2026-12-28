@@ -20,7 +20,7 @@ dependencies = [
 ]
 
 [build-system]
-requires = ["uv_build>=0.11.7,<0.12.0"]
+requires = ["uv_build==0.11.33"]
 build-backend = "uv_build"
 
 [dependency-groups]
@@ -38,6 +38,9 @@ dev = [
 python_version = "3.11"
 ignore_missing_imports = true
 strict = true
+
+[tool.uv]
+required-version = "==0.11.33"
 
 [tool.uv.sources]
 en-core-web-sm = { url = "https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl" }

@@ -30,7 +30,7 @@ GitHub Actions on push and PR: lint (ruff), type-check (mypy on component module
 
 ## Offline development checks
 
-Prepare a fresh environment with `uv sync --frozen` and `uv run --frozen python tests/prepare_models.py`. Setup can fetch dependencies and model files. The lockfile pins the spaCy English pipeline at 3.8.0 with a wheel hash. The preparation script fetches the MiniLM configuration, tokenizer and weights at the revision shared by TCE and RTPM. Copy the prepared Hugging Face cache to the offline machine or point `HF_HOME` at it.
+Use uv 0.11.33 as described in the [setup guide](../README.md#setup-uv). Prepare a fresh environment with `uv sync --frozen` and `uv run --frozen python tests/prepare_models.py`. Setup can fetch dependencies and model files. The lockfile pins the spaCy English pipeline at 3.8.0 with a wheel hash. The preparation script fetches the MiniLM configuration, tokenizer and weights at the revision shared by TCE and RTPM. Copy the prepared Hugging Face cache to the offline machine or point `HF_HOME` at it.
 
 Run these commands from the repository root after preparation.
 
