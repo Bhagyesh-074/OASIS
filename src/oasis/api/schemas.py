@@ -166,6 +166,7 @@ class PlanResponse(BaseModel):
     memory_hit: MemoryHitModel | None = None
     enforcement: EnforcementResultModel
     budget_frontier: list[dict[str, Any]] | None = None
+    decisions: list[DecisionRecordResponse] = Field(default_factory=list)
 
 
 # =====================================================================

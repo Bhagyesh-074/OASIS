@@ -122,7 +122,7 @@ class TestFullCallFlow:
         gw = Gateway(
             sink=sink,
             llm=fake,
-            decision_log=DecisionLog(run_id="", sink=InMemorySink()),
+            decision_log=DecisionLog(run_id="test-run", sink=InMemorySink()),
         )
         gw.call(model="some-model", messages=[{"role": "user", "content": "hi"}])
 
@@ -182,7 +182,7 @@ class TestCallCounter:
         gw = Gateway(
             sink=sink,
             llm=fake,
-            decision_log=DecisionLog(run_id="", sink=InMemorySink()),
+            decision_log=DecisionLog(run_id="test-run", sink=InMemorySink()),
         )
 
         with pytest.raises(FakeLLMCallError):
@@ -200,7 +200,7 @@ class TestCallCounter:
             sink=sink,
             llm=fake,
             admission_fn=lambda _: {"verdict": "halt"},
-            decision_log=DecisionLog(run_id="", sink=InMemorySink()),
+            decision_log=DecisionLog(run_id="test-run", sink=InMemorySink()),
         )
 
         with pytest.raises(GatewayHaltError):
@@ -283,7 +283,7 @@ class TestAccountingAccuracy:
             sink=sink,
             llm=fake,
             purpose="supervision",
-            decision_log=DecisionLog(run_id="", sink=InMemorySink()),
+            decision_log=DecisionLog(run_id="test-run", sink=InMemorySink()),
         )
         gw.call(model=MODEL, messages=MSGS)
 
@@ -337,7 +337,7 @@ class TestHaltVerdict:
             sink=sink,
             llm=fake,
             admission_fn=lambda _: {"verdict": "halt"},
-            decision_log=DecisionLog(run_id="", sink=InMemorySink()),
+            decision_log=DecisionLog(run_id="test-run", sink=InMemorySink()),
         )
         with pytest.raises(GatewayHaltError, match="halt"):
             gw.call(model=MODEL, messages=MSGS)
@@ -351,7 +351,7 @@ class TestHaltVerdict:
             sink=sink,
             llm=fake,
             admission_fn=lambda _: {"verdict": "halt"},
-            decision_log=DecisionLog(run_id="", sink=InMemorySink()),
+            decision_log=DecisionLog(run_id="test-run", sink=InMemorySink()),
         )
         with pytest.raises(GatewayHaltError):
             gw.call(model=MODEL, messages=MSGS)
@@ -364,7 +364,7 @@ class TestHaltVerdict:
             sink=sink,
             llm=fake,
             admission_fn=lambda _: {"verdict": "halt"},
-            decision_log=DecisionLog(run_id="", sink=InMemorySink()),
+            decision_log=DecisionLog(run_id="test-run", sink=InMemorySink()),
         )
         with pytest.raises(GatewayHaltError) as exc_info:
             gw.call(model=MODEL, messages=MSGS)

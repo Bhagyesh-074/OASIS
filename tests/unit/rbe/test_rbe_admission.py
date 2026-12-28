@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from oasis.rbe.admission import AdmissionController, AdmissionVerdict
 from oasis.rbe.budget import Budget, BudgetState
+from oasis.xai.decision_log import DecisionLog, InMemorySink
 
 
 class TestAdmissionVerdict:
@@ -28,7 +29,7 @@ class TestAdmissionController:
             max_calls=100,
         )
         state = BudgetState(budget)
-        controller = AdmissionController(state, run_id="run-1")
+        controller = AdmissionController(state, decision_log=DecisionLog("run-1", InMemorySink()))
 
         call_data = {
             "model": "gpt-4o",
@@ -50,7 +51,7 @@ class TestAdmissionController:
         )
         state = BudgetState(budget)
         state.record(tokens=100, cost_usd=0.01, wall_seconds=10.0, calls=1)
-        controller = AdmissionController(state, run_id="run-1")
+        controller = AdmissionController(state, decision_log=DecisionLog("run-1", InMemorySink()))
 
         call_data = {
             "model": "gpt-4o",
@@ -73,7 +74,7 @@ class TestAdmissionController:
         )
         state = BudgetState(budget)
         # Remaining cost = 0.01. Projected cost = 0.008 (> 70% of 0.01)
-        controller = AdmissionController(state, run_id="run-1")
+        controller = AdmissionController(state, decision_log=DecisionLog("run-1", InMemorySink()))
         call_data = {
             "model": "gpt-4o",
             "messages": [{"role": "user", "content": "Task"}],
@@ -98,7 +99,7 @@ class TestAdmissionController:
         state = BudgetState(budget)
         # Remaining tokens = 1000. Projected tokens = 850 (> 80% of 1000)
         # Projected cost = 0.001 (<< 70% of 1.0)
-        controller = AdmissionController(state, run_id="run-1")
+        controller = AdmissionController(state, decision_log=DecisionLog("run-1", InMemorySink()))
         call_data = {
             "model": "gpt-4o",
             "messages": [{"role": "user", "content": "Long context"}],
@@ -124,7 +125,7 @@ class TestHandoffBudget:
             max_calls=10,
         )
         state = BudgetState(budget)
-        controller = AdmissionController(state)
+        controller = AdmissionController(state, decision_log=DecisionLog("test-run", InMemorySink()))
 
         granted = controller.request_handoff_budget(
             estimated_tokens=500,
@@ -143,7 +144,7 @@ class TestHandoffBudget:
             max_calls=10,
         )
         state = BudgetState(budget)
-        controller = AdmissionController(state)
+        controller = AdmissionController(state, decision_log=DecisionLog("test-run", InMemorySink()))
 
         # Request exceeds budget
         granted = controller.request_handoff_budget(

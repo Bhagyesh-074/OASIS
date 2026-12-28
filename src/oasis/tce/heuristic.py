@@ -22,6 +22,7 @@ from sklearn.cluster import AgglomerativeClustering  # type: ignore[import-untyp
 from oasis.tce._log import log_tce_decision
 from oasis.tce.config import ComplexityConfig, load_complexity_config
 from oasis.tce.types import Estimate, SubScores, WeightedContribution
+from oasis.xai.decision_log import DecisionLog
 
 # ---------------------------------------------------------------------------
 # Module-level model caches for zero-overhead repeated calls (NFR-1)
@@ -503,6 +504,8 @@ def estimate(
     statement: str,
     domain: str | None = None,
     config: ComplexityConfig | None = None,
+    *,
+    decision_log: DecisionLog | None = None,
 ) -> Estimate:
     """Produce an integer MVTS estimate and sub-score breakdown (FR-1, FR-2, FR-3, FR-24, NFR-1).
 
@@ -525,11 +528,16 @@ def estimate(
     config:
         Optional pre-loaded ComplexityConfig. Defaults to repository complexity.yaml.
 
+    decision_log:
+        The shared history for an executing run. Standalone calculations may omit it.
+
     Returns
     -------
     Estimate
         Validated Estimate response matching POST /v1/estimate in docs/API_SPEC.md.
     """
+    if decision_log is not None:
+        decision_log.require_open()
     start_time = time.perf_counter()
     cfg = config or load_complexity_config()
     pipeline = get_spacy_nlp()
@@ -615,11 +623,13 @@ def estimate(
     if domain is not None:
         log_inputs["domain"] = domain
 
-    log_tce_decision(
-        decision="estimate_mvts",
-        inputs=log_inputs,
-        justification=justification,
-    )
+    if decision_log is not None:
+        log_tce_decision(
+            decision="estimate_mvts",
+            inputs=log_inputs,
+            justification=justification,
+            decision_log=decision_log,
+        )
 
     # 7. Supervisory latency in ms (NFR-1)
     latency_ms = (time.perf_counter() - start_time) * 1000.0

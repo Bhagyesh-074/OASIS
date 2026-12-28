@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from oasis.rbe.budget import Budget
 from oasis.rbe.reducer import TeamReducer
+from oasis.xai.decision_log import DecisionLog, InMemorySink
 
 
 class TestTeamReducer:
     """TeamReducer — cost projection and iterative merge/prune."""
 
     def test_null_and_zero_cost_and_time_estimates(self) -> None:
-        reducer = TeamReducer()
+        reducer = TeamReducer(decision_log=DecisionLog("test-run", InMemorySink()))
         role = {"est_tokens": 1000, "est_cost_usd": None, "est_wall_seconds": None}
         fallback = reducer.project_cost([{**role, "cost_usd": None, "wall_seconds": None}])
         assert fallback["max_cost_usd"] == 0.01
@@ -31,7 +32,7 @@ class TestTeamReducer:
             {"role": "coder", "est_tokens": 1000, "est_cost_usd": 0.01},
         ]
         budget = Budget(max_tokens=10_000, max_cost_usd=1.0, max_wall_seconds=60.0, max_calls=20)
-        reducer = TeamReducer()
+        reducer = TeamReducer(decision_log=DecisionLog("test-run", InMemorySink()))
         reduced_team, reduction_log = reducer.reduce(team, budget)
         assert len(reduced_team) == 2
         assert len(reduction_log) == 0
@@ -45,7 +46,7 @@ class TestTeamReducer:
         ]
         # 30k total tokens. 1 merge reduces to ~25k tokens. Budget 26k.
         budget = Budget(max_tokens=26_000, max_cost_usd=1.0, max_wall_seconds=60.0, max_calls=20)
-        reducer = TeamReducer()
+        reducer = TeamReducer(decision_log=DecisionLog("test-run", InMemorySink()))
         reduced_team, reduction_log = reducer.reduce(team, budget)
         assert len(reduced_team) == 2
         assert len(reduction_log) == 1
@@ -63,7 +64,7 @@ class TestTeamReducer:
         ]
         # 40k -> 35k -> 30k -> 22.5k. Budget 25k forces 3 reductions to size 1.
         budget = Budget(max_tokens=25_000, max_cost_usd=1.0, max_wall_seconds=60.0, max_calls=20)
-        reducer = TeamReducer()
+        reducer = TeamReducer(decision_log=DecisionLog("test-run", InMemorySink()))
         reduced_team, reduction_log = reducer.reduce(team, budget)
         assert len(reduced_team) == 1
         assert len(reduction_log) == 3

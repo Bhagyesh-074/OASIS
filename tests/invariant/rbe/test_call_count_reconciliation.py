@@ -58,7 +58,7 @@ class TestCallCountReconciliationInvariant:
             sink=sink,
             llm=fake,
             budget_state=state,
-            decision_log=DecisionLog(run_id="", sink=InMemorySink()),
+            decision_log=DecisionLog(run_id="test-run", sink=InMemorySink()),
         )
 
         for i in range(1, 4):
@@ -97,7 +97,7 @@ class TestCallCountReconciliationInvariant:
             llm=fake,
             budget_state=state,
             return_on_halt=True,
-            decision_log=DecisionLog(run_id="", sink=InMemorySink()),
+            decision_log=DecisionLog(run_id="test-run", sink=InMemorySink()),
         )
 
         # Call 1 (allow)
@@ -136,7 +136,7 @@ class TestCallCountReconciliationInvariant:
             sink=sink,
             llm=fake,
             budget_state=state,
-            decision_log=DecisionLog(run_id="", sink=InMemorySink()),
+            decision_log=DecisionLog(run_id="test-run", sink=InMemorySink()),
         )
         gw.call(model=model, messages=[{"role": "user", "content": "test"}])
 

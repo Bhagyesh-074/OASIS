@@ -7,7 +7,7 @@
 
 This module delegates all writes to :class:`oasis.xai.decision_log.DecisionLog`
 and :class:`oasis.xai.decision_log.InMemorySink` so that outside callers
-(such as ``gateway/litellm_hooks.py`` and ``tce/_log.py``) continue to work
+using the legacy module continue to work
 while emitting a :class:`DeprecationWarning`.
 """
 
@@ -42,7 +42,7 @@ def log_decision(
     decision: str,
     inputs: dict[str, Any],
     justification: str,
-    run_id: str = "",
+    run_id: str,
 ) -> DecisionRecord:
     """Log an automated decision via :class:`oasis.xai.decision_log.DecisionLog` (FR-24).
 
@@ -60,7 +60,7 @@ def log_decision(
     justification:
         Human-readable explanation (non-empty string).
     run_id:
-        Optional run identifier.
+        Non-blank run identifier.
 
     Returns
     -------
@@ -130,7 +130,7 @@ class DecisionLogClient:
         decision: str,
         inputs: dict[str, Any],
         justification: str,
-        run_id: str = "",
+        run_id: str,
     ) -> DecisionRecord:
         """Log a decision via :class:`oasis.xai.decision_log.DecisionLog`."""
         _warn_deprecated()

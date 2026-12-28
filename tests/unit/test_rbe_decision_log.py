@@ -40,7 +40,7 @@ from oasis.xai.decision_log import (
 )
 
 
-def _make_xai_log(run_id: str = "run-rbe-test") -> tuple[DecisionLog, InMemorySink]:
+def _make_xai_log(run_id: str = "r1") -> tuple[DecisionLog, InMemorySink]:
     """Build a deterministic DecisionLog backed by InMemorySink."""
     sink = InMemorySink()
     counter = 0
@@ -174,8 +174,8 @@ class TestRBEDecisionPathsThroughXAI:
         assert all(r.component == "RBE" for r in sink.records)
         assert_all_justified(sink.records)
 
-    def test_reducer_accepts_per_call_decision_log_override(self) -> None:
-        """reduce(..., decision_log=override) routes to the per-call log."""
+    def test_reducer_rejects_per_call_decision_log_override(self) -> None:
+        """A reduction cannot switch to a different decision history."""
         ctor_log, ctor_sink = _make_xai_log("ctor")
         call_log, call_sink = _make_xai_log("call")
         reducer = TeamReducer(decision_log=ctor_log)
@@ -187,13 +187,11 @@ class TestRBEDecisionPathsThroughXAI:
         budget = Budget(
             max_tokens=16_000, max_cost_usd=1.0, max_wall_seconds=500.0, max_calls=20
         )
-        reducer.reduce(team, budget, decision_log=call_log)
-
-        assert len(ctor_sink.records) == 0
-        assert len(call_sink.records) == 1
-        assert call_sink.records[0].decision == "reduce_merge"
-        assert call_sink.records[0].component == "RBE"
-        assert_all_justified(call_sink.records)
+        with pytest.raises(ValueError, match="same decision log"):
+            reducer.reduce(team, budget, decision_log=call_log)
+        assert not call_sink.records and not ctor_sink.records
+        reducer.reduce(team, budget, decision_log=ctor_log)
+        assert ctor_sink.records[0].decision == "reduce_merge"
 
     def test_halt_and_ceiling_helpers_logged_to_xai(self) -> None:
         """handle_halt, check_kill_switch, and check_spend_ceiling log via xai."""
@@ -201,7 +199,7 @@ class TestRBEDecisionPathsThroughXAI:
 
         res = handle_halt(
             outputs=[{"content": "partial", "score": 0.7}],
-            run_id="r-halt",
+            run_id="r1",
             decision_log=log,
         )
         assert res["status"] == "halted_budget"
@@ -247,12 +245,12 @@ class TestRBEDecisionPathsThroughXAI:
             admission_controller=controller,
             return_on_halt=True,
             run_id="run-gw-1",
-            decision_log=DecisionLog(run_id="run-gw-1", sink=InMemorySink()),
+            decision_log=log,
         )
         gw.call(model=model, messages=msgs)
         gw.call(model=model, messages=[{"role": "user", "content": "step 2"}])
 
-        assert [r.decision for r in sink.records] == ["admit_allow", "admit_halt"]
+        assert [r.decision for r in sink.records] == ["admit_allow", "admit_halt", "run_halt"]
         assert all(r.component == "RBE" for r in sink.records)
         assert_all_justified(sink.records)
 
@@ -308,7 +306,7 @@ class TestDeprecatedShim:
             with pytest.warns(DeprecationWarning, match=r"oasis\.xai\.decision_log"):
                 records = get_decision_log()
             assert len(records) == 1
-            assert records[0] is rec
+            assert records[0] == rec
             assert_all_justified(records)
         finally:
             with pytest.warns(DeprecationWarning, match=r"oasis\.xai\.decision_log"):
@@ -351,6 +349,7 @@ class TestDeprecatedShim:
             with pytest.raises(ValueError, match="justification"):
                 log_decision(
                     component="RBE",
+                    run_id="run-legacy",
                     decision="bad",
                     inputs={},
                     justification="",

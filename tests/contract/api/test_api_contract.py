@@ -110,6 +110,9 @@ class TestBudgetAndPlanningContract:
         assert "config" in data
         assert "enforcement" in data
         assert data["enforcement"]["feasible"] is True
+        assert any(row["decision"] == "estimate_mvts" for row in data["decisions"])
+        assert all(row["justification"].strip() for row in data["decisions"])
+        assert Database().list_runs() == []
 
 
 class TestRunLifecycleContract:

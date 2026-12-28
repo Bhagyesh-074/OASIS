@@ -179,6 +179,11 @@ def pre_call_hook(
     global _CALL_COUNTER
     _CALL_COUNTER += 1
 
+    if decision_log is not None:
+        decision_log.require_open()
+        decision_log.require_run(req.get("run_id"))
+        if getattr(admission_controller, "decision_log", decision_log) is not decision_log:
+            raise ValueError("Budget admission must share the same decision log")
     # Check if admission_controller or admission_fn is provided
     if admission_controller is not None:
         result = admission_controller.check(req)
@@ -191,10 +196,14 @@ def pre_call_hook(
     elif run_budget_state is not None and hasattr(run_budget_state, "remaining"):
         from oasis.rbe.admission import AdmissionController
 
+        if decision_log is None:
+            raise ValueError("Budget admission requires a decision log")
         if not hasattr(run_budget_state, "_admission_controller"):
             run_budget_state._admission_controller = AdmissionController(
                 run_budget_state, decision_log=decision_log
             )
+        if run_budget_state._admission_controller.decision_log is not decision_log:
+            raise ValueError("Budget admission must share the same decision log")
         result = run_budget_state._admission_controller.check(req)
     else:
         result = {"verdict": VERDICT_ALLOW}
@@ -216,6 +225,14 @@ def pre_call_hook(
         raise ValueError(
             f"Invalid admission verdict {verdict_val!r}; "
             f"must be one of {sorted(_VALID_VERDICTS)}"
+        )
+    if decision_log is not None and admission_controller is None and (
+        admission_fn is not None or run_budget_state is None
+    ):
+        decision_log.record(
+            "RBE", f"admit_{verdict_val}",
+            {"call_id": req.get("call_id"), "model": model},
+            f"Gateway admission returned {verdict_val} for the requested model call.",
         )
     return verdict_obj
 
@@ -387,7 +404,7 @@ class Gateway:
         decision_log: DecisionLog,
         admission_fn: Callable[[dict[str, Any]], Any] | None = None,
         admission_controller: Any = None,
-        run_id: str = "",
+        run_id: str | None = None,
         agent_id: str = "",
         purpose: str = "productive",
         budget_state: Any = None,
@@ -398,7 +415,7 @@ class Gateway:
         self._llm = llm
         self._decision_log = decision_log
         self._admission_fn = admission_fn
-        self._run_id = run_id
+        self._run_id = decision_log.require_run(run_id)
         self._agent_id = agent_id
         self._purpose = purpose
         self._budget_state = budget_state
@@ -420,6 +437,9 @@ class Gateway:
                 self._admission_controller = None
         else:
             self._admission_controller = None
+
+        if getattr(self._admission_controller, "decision_log", decision_log) is not decision_log:
+            raise ValueError("Gateway and admission must share the same decision log")
 
         # Call counter: incremented exactly once per pre_call_hook
         # invocation. Prompt 7's invariant test will compare this
@@ -466,6 +486,8 @@ class Gateway:
 
         Enforces NFR-5 model pinning before incrementing call counter.
         """
+        self._decision_log.require_open()
+        self._decision_log.require_run(request.get("run_id"))
         validate_model_pinning(request.get("model", ""))
         self._call_count += 1
         return self._admission_check(request)
@@ -516,6 +538,12 @@ class Gateway:
             raise ValueError(
                 f"Invalid admission verdict {verdict_val!r}; "
                 f"must be one of {sorted(_VALID_VERDICTS)}"
+            )
+        if self._admission_fn is not None or self._admission_controller is None:
+            self._decision_log.record(
+                "RBE", f"admit_{verdict_val}",
+                {"call_id": call_data.get("call_id"), "model": call_data.get("model")},
+                f"Gateway admission returned {verdict_val} for the requested model call.",
             )
         return verdict_obj
 
@@ -620,7 +648,7 @@ class Gateway:
         purpose:
             ``"productive"`` (default) or ``"supervision"`` (FR-9).
         run_id:
-            Override the gateway's default run_id for this call.
+            Optional identity check against the gateway’s run log.
         agent_id:
             Override the gateway's default agent_id for this call.
         return_on_halt:
@@ -640,6 +668,7 @@ class Gateway:
         GatewayHaltError
             If the admission verdict is ``halt`` and return_on_halt is False.
         """
+        self._decision_log.require_run(run_id)
         if self._decision_log.sealed:
             raise RuntimeError(
                 f"Cannot execute Gateway.call: DecisionLog for run "

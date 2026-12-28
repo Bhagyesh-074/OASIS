@@ -14,6 +14,8 @@ from fastapi.testclient import TestClient
 
 from oasis.api.app import create_app
 from oasis.api.routes_runs import ReplacementEventWriter
+from oasis.cm.config import load_cm_config
+from oasis.cm.retrieval import ConfigMemory
 from oasis.cm.store import MemoryEntry
 from oasis.db.migrate import SCHEMA_DIR, apply_migrations
 from oasis.db.models import (
@@ -21,7 +23,6 @@ from oasis.db.models import (
     AgentOutputRecord,
     ConfigMemoryRecord,
     Database,
-    DecisionLogRecord,
     DetectionRecord,
     InjectedFailureRecord,
     JudgeValidationRecord,
@@ -48,7 +49,7 @@ from oasis.rtpm.config import load_rtpm_config
 from oasis.rtpm.rolling_window import RollingWindow
 from oasis.rtpm.scores import DuplicateLayerScoreError
 from oasis.rtpm.scores import ScoreRecord as LayerScore
-from oasis.xai.decision_log import DecisionLog, DecisionRecord, InMemorySink
+from oasis.xai.decision_log import DecisionLog, DecisionRecord
 
 
 @pytest.fixture
@@ -182,8 +183,15 @@ def test_budget_denial_from_engine_to_api_and_sse(db: Database) -> None:
     from oasis.adapters.langgraph_adapter import LangGraphAdapter
 
     seed_output(db)
-    sink = InMemorySink()
-    log = DecisionLog("r", sink)
+    log = DecisionLog("r", SQLiteDecisionSink(db, "r"))
+    class Embedder:
+        model_name = "embed-v1"
+
+        def embed(self, texts: list[str]) -> list[list[float]]:
+            return [[1.0, 0.0] for _ in texts]
+
+    memory = ConfigMemory(load_cm_config(), SQLiteMemoryStore(db, "r"), Embedder(), log)
+    memory.retrieve("Add numbers", exclude_run_ids={"r"}, exclude_task_ids={"t"})
     window = RollingWindow(load_rtpm_config(), log)
     adapter = LangGraphAdapter()
     engine = ReplacementEngine(
@@ -202,11 +210,10 @@ def test_budget_denial_from_engine_to_api_and_sse(db: Database) -> None:
     )
     assert denial is not None and denial.outcome == "denied_budget"
     record = ReplacementEventRecord.model_validate(denial)
-    for decision in sink.records:
-        db.insert_decision(DecisionLogRecord(
-            decision_id=decision.decision_id, component=decision.component, decision=decision.decision,
-            run_id="r", inputs_json=decision.inputs, justification=decision.justification,
-        ))
+    log.seal()
+    history = Database(db.db_path).get_decisions("r")
+    assert [row.component for row in history] == ["CM", "RTPM", "RBE", "RE"]
+    assert [json.loads(row.inputs_json)["event_id"] for row in history[2:]] == [denial.event_id] * 2
     assert db.get_replacement_events("r") == [record]
     assert db.get_replacement_suppression_rate("r") == 1.0
     db.insert_score(ScoreRecord(output_id="o", layer="l3_verifier", details_json={"passed": 2}))
@@ -214,6 +221,7 @@ def test_budget_denial_from_engine_to_api_and_sse(db: Database) -> None:
         detail = client.get("/v1/runs/r").json()
         assert detail["replacements_denied"] == 1 and detail["replacements"] == 0
         decisions = client.get("/v1/runs/r/decisions").json()["decisions"]
+        assert [d["decision_id"] for d in decisions] == [row.decision_id for row in history]
         assert [d["inputs"]["event_id"] for d in decisions if d["decision"] == "replacement_denied_budget"] == [
             denial.event_id
         ]

@@ -270,6 +270,7 @@ class ConfigMemory:
         Writes exactly one :class:`~oasis.xai.decision_log.DecisionRecord` with
         ``component='CM'`` and decision ``'store_config'`` or ``'skip_store'``.
         """
+        self._decision_log.require_open()
         fields = _extract_run_fields(run_result)
         raw_quality = fields["quality"]
         if isinstance(raw_quality, bool) or not isinstance(raw_quality, (int, float)):
@@ -407,6 +408,7 @@ class ConfigMemory:
         arguments so cold-start ablation and H5 leave-one-task-out callers cannot
         omit leakage exclusions silently. Pass ``frozenset()`` to exclude nothing.
         """
+        self._decision_log.require_open()
         if not isinstance(exclude_run_ids, AbstractSet):
             raise TypeError(
                 "exclude_run_ids must be a set/frozenset, "

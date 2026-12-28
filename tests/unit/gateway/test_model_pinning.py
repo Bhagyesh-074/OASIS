@@ -85,7 +85,7 @@ class TestGatewayModelPinningEnforcement:
         gw = Gateway(
             sink=sink,
             llm=fake,
-            decision_log=DecisionLog(run_id="", sink=InMemorySink()),
+            decision_log=DecisionLog(run_id="test-run", sink=InMemorySink()),
         )
 
         with pytest.raises(UnpinnedModelError, match="NFR-5"):
@@ -113,7 +113,7 @@ class TestGatewayModelPinningEnforcement:
         gw = Gateway(
             sink=sink,
             llm=fake,
-            decision_log=DecisionLog(run_id="", sink=InMemorySink()),
+            decision_log=DecisionLog(run_id="test-run", sink=InMemorySink()),
         )
         resp = gw.call(model=model, messages=[{"role": "user", "content": "hello"}])
         assert resp["content"] == "hello from pinned model"

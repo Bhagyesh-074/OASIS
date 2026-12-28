@@ -144,7 +144,7 @@ class TestHaltBehaviorWithTinyBudget:
             llm=fake,
             budget_state=budget_state,
             return_on_halt=True,
-            decision_log=DecisionLog(run_id="", sink=InMemorySink()),
+            decision_log=DecisionLog(run_id="test-run", sink=InMemorySink()),
         )
 
         gw.call(model=model, messages=[{"role": "user", "content": "first"}])

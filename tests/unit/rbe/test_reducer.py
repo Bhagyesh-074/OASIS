@@ -8,6 +8,7 @@ import pytest
 
 from oasis.rbe.budget import Budget, BudgetDimension
 from oasis.rbe.reducer import BudgetInfeasibleError, TeamReducer
+from oasis.xai.decision_log import DecisionLog, InMemorySink
 
 
 @pytest.fixture
@@ -65,7 +66,7 @@ class TestTeamReducer:
             max_wall_seconds=50.0,
             max_calls=25,
         )
-        reducer = TeamReducer()
+        reducer = TeamReducer(decision_log=DecisionLog("test-run", InMemorySink()))
         reduced_team, reduction_log = reducer.reduce(proposed_four_agent_team, budget)
 
         assert len(reduced_team) == 4
@@ -83,7 +84,7 @@ class TestTeamReducer:
             max_wall_seconds=100.0,
             max_calls=50,
         )
-        reducer = TeamReducer()
+        reducer = TeamReducer(decision_log=DecisionLog("test-run", InMemorySink()))
         reduced_team, reduction_log = reducer.reduce(proposed_four_agent_team, budget)
 
         assert len(reduced_team) == 3
@@ -107,7 +108,7 @@ class TestTeamReducer:
             max_wall_seconds=100.0,
             max_calls=50,
         )
-        reducer = TeamReducer()
+        reducer = TeamReducer(decision_log=DecisionLog("test-run", InMemorySink()))
         reduced_team, reduction_log = reducer.reduce(proposed_four_agent_team, budget)
 
         assert len(reduced_team) == 2
@@ -132,7 +133,7 @@ class TestTeamReducer:
             max_wall_seconds=100.0,
             max_calls=50,
         )
-        reducer = TeamReducer()
+        reducer = TeamReducer(decision_log=DecisionLog("test-run", InMemorySink()))
         reduced_team, reduction_log = reducer.reduce(proposed_four_agent_team, budget)
 
 
@@ -157,7 +158,7 @@ class TestTeamReducer:
             max_wall_seconds=100.0,
             max_calls=100,
         )
-        reducer = TeamReducer()
+        reducer = TeamReducer(decision_log=DecisionLog("test-run", InMemorySink()))
         _, log_cost = reducer.reduce(proposed_four_agent_team, cost_budget)
         assert len(log_cost) == 1
         assert log_cost[0]["binding_constraint"] == "max_cost_usd"
@@ -197,7 +198,7 @@ class TestTeamReducer:
             max_wall_seconds=100.0,
             max_calls=100,
         )
-        reducer = TeamReducer()
+        reducer = TeamReducer(decision_log=DecisionLog("test-run", InMemorySink()))
         with pytest.raises(BudgetInfeasibleError) as exc_info:
             reducer.reduce(proposed_four_agent_team, impossible_budget)
 
@@ -222,7 +223,7 @@ class TestTeamReducer:
             max_wall_seconds=100.0,
             max_calls=50,
         )
-        reducer = TeamReducer(similarity_fn=custom_sim)
+        reducer = TeamReducer(similarity_fn=custom_sim, decision_log=DecisionLog("test-run", InMemorySink()))
         _, log = reducer.reduce(proposed_four_agent_team, budget)
 
         assert len(log) == 1

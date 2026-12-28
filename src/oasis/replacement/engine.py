@@ -132,7 +132,7 @@ class ReplacementEngine:
         initial_templates: Mapping[str, str],
         *,
         handoff_builder: HandoffBuilder | None = None,
-        run_id: str = "",
+        run_id: str | None = None,
         id_factory: Callable[[], str] | None = None,
     ) -> None:
         validate_templates_exist(cfg, library)
@@ -146,6 +146,8 @@ class ReplacementEngine:
         self._admission = admission
         self._adapter = adapter
         self._event_sink = event_sink
+        if rolling_window.decision_log is not decision_log:
+            raise ValueError("Replacement and monitoring must share the same decision log")
         self._decision_log = decision_log
         self._rolling_window = rolling_window
         self._handoff_builder = (
@@ -153,7 +155,9 @@ class ReplacementEngine:
             if handoff_builder is not None
             else HandoffBuilder(default_handoff_estimator)
         )
-        self._run_id = run_id
+        self._run_id = decision_log.require_run(run_id)
+        if getattr(admission, "decision_log", decision_log) is not decision_log:
+            raise ValueError("Replacement and admission must share the same decision log")
         self._id_factory: Callable[[], str] = id_factory or (lambda: str(uuid.uuid4()))
 
         self._swaps_done: int = 0
@@ -327,6 +331,7 @@ class ReplacementEngine:
                 )
             effective_slot = self._slot_by_agent[out_agent_id]
 
+        self._decision_log.require_open()
         # 0. Slot already awaiting deferred boundary swap: log once and return None.
         pending = self._pending_by_slot.get(effective_slot)
         if pending is not None:
@@ -703,6 +708,7 @@ class ReplacementEngine:
         KeyError
             If no ``PENDING`` boundary swap matches ``(out_agent_id, in_agent_id)``.
         """
+        self._decision_log.require_open()
         matched_slot: str | None = None
         matched_pending: _PendingBoundarySwap | None = None
         for slot, pending in self._pending_by_slot.items():
