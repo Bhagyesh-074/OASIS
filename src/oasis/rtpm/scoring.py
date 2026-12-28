@@ -1,4 +1,4 @@
-"""Per-output monitoring for the provisional support-triage fixture."""
+"""Per-output monitoring with the provisional judge rubric."""
 
 from __future__ import annotations
 
@@ -17,10 +17,13 @@ if TYPE_CHECKING:
 
 def monitor_composite(
     rows: Sequence[ScoreRecord | StoredScore], *, escalation: EscalationDecision, policy: str,
+    verifier_required: bool = False,
 ) -> float:
-    """Combine the required layers of one output after storage. This fixture has no verifier."""
+    """Combine only the required layers of one output after storage."""
     layers = {row.layer: row for row in rows}
     expected = {"l1_embed", "l2_judge"} if escalation.escalate else {"l1_embed"}
+    if verifier_required:
+        expected.add("l3_verifier")
     if layers.keys() != expected or len(layers) != len(rows):
         raise ValueError("Missing, duplicate or unexpected score layer")
     l1 = layers["l1_embed"]
@@ -38,4 +41,9 @@ def monitor_composite(
         if judge.composite is None or not isclose(judge.composite, grades.composite):
             raise ValueError("Missing or inconsistent L2 composite")
         scores.append(grades.composite)
+    if verifier_required:
+        verifier = layers["l3_verifier"]
+        if verifier.output_id != l1.output_id or verifier.composite is None or not 0 <= verifier.composite <= 1:
+            raise ValueError("Missing or invalid L3 result")
+        scores.append(verifier.composite)
     return composite(scores, policy)

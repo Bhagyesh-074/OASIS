@@ -78,6 +78,8 @@ class RollingWindow:
         agent_id: str,
         composite: float,
         dimensions: Mapping[str, float | None] | None = None,
+        *,
+        output_id: str | None = None,
     ) -> FlagEvent | None:
         """Append one output's composite and dimension scores for *agent_id*.
 
@@ -187,6 +189,8 @@ class RollingWindow:
             "breached_dimension": breached_dimension,
             "window_scores": window_scores,
         }
+        if output_id is not None:
+            inputs["output_id"] = output_id
         justification = (
             f"Flagged agent {agent_id!r} for sustained underperformance: "
             f"all {self._cfg.window_size} outputs in window scored below threshold "

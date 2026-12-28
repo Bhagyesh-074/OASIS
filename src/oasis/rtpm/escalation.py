@@ -47,6 +47,8 @@ def should_escalate(
     cfg: RTPMConfig,
     rng: random.Random,
     decision_log: DecisionLog,
+    *,
+    output_id: str | None = None,
 ) -> EscalationDecision:
     """Decide whether to escalate an output to the L2 judge and log the decision (FR-12, FR-24).
 
@@ -132,6 +134,8 @@ def should_escalate(
         "escalate": escalate,
         "reason": reason,
     }
+    if output_id is not None:
+        inputs["output_id"] = output_id
     if audit_draw is not None:
         inputs["audit_draw"] = audit_draw
 

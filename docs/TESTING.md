@@ -62,6 +62,12 @@ The provisional judge uses the run Gateway at temperature zero. Its default mode
 
 The Gateway settles supervision usage before parsing. An empty response raises `JudgeUnavailableError` and malformed text raises `JudgeResponseError`. Both retain their charges. A budget refusal raises `GatewayHaltError` before dispatch. A provider exception propagates with a linked failure decision and no fabricated usage. Run the offline checks with `uv run --offline --frozen python -m pytest -q tests/integration/rtpm/test_l2_judge.py`.
 
+### Framework output monitoring
+
+Run `uv run --offline --frozen python -m pytest -q tests/integration/eval/test_output_monitoring.py` to exercise the public runner with the LangGraph adapter. The sustained breach test configures three turns per role using the adapter's existing schedule option. The fixed baseline normally schedules one turn per role in LangGraph. The test checks three weak turns, a single dip on another agent and a third agent with strong scores. It verifies persisted scores before publication and links each flag to its triggering output.
+
+The runner accepts a verifier mapping keyed by the stored task's verifier type. Each callable receives the task and output and returns an L3 record. The test registers a synthetic verifier. The built-in domain verifiers are scheduled for Steps 32–35. Missing or invalid required evidence stops the run before a composite can enter the window.
+
 ## Supervisor acceptance test
 
 The synthetic support-triage fixture in `tests/integration/eval/test_supervisor_acceptance.py` follows the [ADR-018 trace](INTEGRATION_CONTRACT.md#example-trace). A fresh database starts with empty memory. The test scripts the external encoder and provider and lets the runner drive the framework. Seed 1 keeps the three strong turns outside the audit sample. The provisional judge responses use three numeric grades. The task has no L3 verifier.

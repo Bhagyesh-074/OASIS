@@ -84,6 +84,8 @@ POST /v1/runs — start a run. Returns immediately with 202.
 
 For a single `tce_rbe` run, set `use_memory` to true to request a lookup before sizing. The default keeps the comparison independent of stored configurations. The runner excludes the current task and run. A miss records the proposed size and all three weighted contributions before budget reduction. A matching stored team requires the execution path planned for Step 27. The `full` arm requires memory lookup when enabled.
 
+Select `monitor_only` explicitly to score productive outputs on the fixed team. The run stores each layer independently and records the combined observation in `monitor_scored`. A sustained breach records `flag_agent`. The arm keeps the original agents and schedule. A declared L3 verifier requires a registered implementation. Missing required evidence stops monitoring before the window advances.
+
 Valid arm values are the eight ablation configurations: vanilla_fixed, single_agent, captainagent, tce_only, rbe_only, monitor_only, tce_rbe, full.
 
 GET /v1/runs/{run_id}
@@ -106,7 +108,7 @@ GET /v1/runs/{run_id}
   "final_output_ref": "artifacts/01J….md" }
 ```
 
-For a budget halt, `best_output` contains the selected `output_id` and `content` from the stored turn. The runner uses the highest available composite score, with the latest turn breaking ties. When no scores exist it returns the latest turn. A halt before any output returns null. The halt decision records the selected ID and the final artifact reference is null.
+For a budget halt, `best_output` contains the selected `output_id` and `content` from the stored turn. The runner uses the highest available composite score, with the latest turn breaking ties. For monitored runs, only completed observations qualify. When no scores exist it returns the latest turn. A halt before any output returns null. The halt decision records the selected ID and the final artifact reference is null.
 
 Run detail includes `attempt_id`, `job_id`, `retry_of_run_id`, `oracle_k` and `replay_session_id`. The last four can be null. The replacement count includes confirmed swaps only.
 
