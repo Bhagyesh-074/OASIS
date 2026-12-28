@@ -12,9 +12,11 @@ roles until the cost projection fits within all four budget dimensions.
 from __future__ import annotations
 
 import difflib
+import math
 from collections.abc import Callable
 from typing import Any
 
+from oasis.rbe.admission import project_call_cost
 from oasis.rbe.budget import Budget, BudgetDimension
 from oasis.xai.decision_log import DecisionLog
 
@@ -135,7 +137,11 @@ class TeamReducer:
         raw_cost = role.get("est_cost_usd")
         if raw_cost is None:
             raw_cost = role.get("cost_usd")
-        cost_usd = float(raw_cost if raw_cost is not None else tokens * 0.00001)
+        if raw_cost is None:
+            raw_cost = project_call_cost({
+                "model": role.get("model", ""), "estimated_tokens": tokens,
+            })["cost"]
+        cost_usd = float(raw_cost)
 
         raw_wall = role.get("est_wall_seconds")
         if raw_wall is None:
@@ -148,6 +154,8 @@ class TeamReducer:
             or role.get("calls")
             or 1
         )
+        if tokens < 0 or calls < 0 or any(not math.isfinite(v) or v < 0 for v in (cost_usd, wall_seconds)):
+            raise ValueError("Role projections must be finite and nonnegative")
         return tokens, cost_usd, wall_seconds, calls
 
     def _default_merge(
@@ -181,8 +189,8 @@ class TeamReducer:
         return {
             "role": f"{name_a}+{name_b}",
             "est_tokens": merged_tokens,
-            "est_cost_usd": round(merged_cost, 6),
-            "est_wall_seconds": round(merged_sec, 2),
+            "est_cost_usd": merged_cost,
+            "est_wall_seconds": merged_sec,
             "est_calls": max(1, merged_calls),
             "merged_from": merged_from,
             "model": role_a.get("model") or role_b.get("model", ""),
@@ -214,8 +222,8 @@ class TeamReducer:
 
         return {
             BudgetDimension.MAX_TOKENS.value: float(tot_tokens),
-            BudgetDimension.MAX_COST_USD.value: round(tot_cost, 6),
-            BudgetDimension.MAX_WALL_SECONDS.value: round(tot_sec, 2),
+            BudgetDimension.MAX_COST_USD.value: tot_cost,
+            BudgetDimension.MAX_WALL_SECONDS.value: tot_sec,
             BudgetDimension.MAX_CALLS.value: float(tot_calls),
         }
 
@@ -305,7 +313,12 @@ class TeamReducer:
         active_log.require_open()
         b = self._ensure_budget(budget)
         current_team = [dict(r) for r in team]
+        if not current_team:
+            raise ValueError("Cannot reduce an empty team")
         reduction_log: list[dict[str, Any]] = []
+
+        for role in current_team:
+            role["est_cost_usd"] = self._extract_role_metrics(role)[1]
 
         while True:
             projected = self.project_cost(current_team, b)

@@ -15,7 +15,7 @@ import pytest
 from oasis.api.routes_runs import _execute_single_run, cancel_run
 from oasis.api.schemas import RunCreateRequest
 from oasis.db.migrate import apply_migrations
-from oasis.db.models import Database, RunRecord, TaskRecord
+from oasis.db.models import Database, RunRecord, ScoreRecord, TaskRecord
 from oasis.eval.runner import (
     BenchmarkRunner,
     ReplayCacheMissError,
@@ -649,7 +649,14 @@ async def test_tiny_budget_halt_behavior(runner_env: tuple[Database, BenchmarkRu
     result = await runner.run_task(task, arm="rbe_only", seed=1, budget=tiny_budget)
     assert result.status == "halted_budget"
     assert result.status_detail is not None
-    assert "halt" in result.status_detail.lower() or "budget" in result.status_detail.lower()
+    assert "infeasible" in result.status_detail
+    assert result.best_output is None
+    assert db.get_team_config(result.run_id) is None
+    assert not db.get_agent_instances(result.run_id)
+    assert not db.get_budget_events(result.run_id)
+    assert [row.decision for row in db.get_decisions(result.run_id)] == [
+        "reduce_merge", "reduce_merge", "reduce_infeasible",
+    ]
 
 
 @pytest.mark.asyncio
@@ -665,6 +672,8 @@ async def test_budget_halt_links_to_refused_call_once(runner_env: tuple[Database
     allowed, refused = db.get_budget_events(result.run_id)
     (output,) = db.get_agent_outputs(result.run_id)
     assert output.call_id == allowed.call_id != refused.call_id
+    assert result.best_output == {"output_id": output.output_id, "content": output.content}
+    assert Database(db.db_path).get_run(result.run_id).best_output == result.best_output
     for row in history[-2:]:
         inputs = json.loads(row.inputs_json)
         assert inputs["call_id"] == refused.call_id
@@ -917,3 +926,32 @@ async def test_supervision_and_productive_calls_reconcile(
     assert result.supervision_cost_usd == pytest.approx(sum(row["cost_usd"] for row in raw[1:]))
     assert result.total_tokens == result.supervision_tokens + output.tokens_in + output.tokens_out
     assert result.total_cost_usd == pytest.approx(result.supervision_cost_usd + output.cost_usd)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scored", [True, False])
+async def test_halt_selects_scored_answer_or_latest_turn(
+    runner_env: tuple[Database, BenchmarkRunner], monkeypatch: pytest.MonkeyPatch, scored: bool,
+) -> None:
+    from oasis.api.routes_runs import get_run
+
+    db, runner = runner_env
+    task = TaskRecord(task_id="best", domain="quant_analysis", source="gsm8k", statement="Add 1 and 2", split="eval")
+    db.insert_task(task)
+    insert = db.insert_agent_output
+
+    def save(output: Any) -> None:
+        insert(output)
+        if scored:
+            db.insert_score(ScoreRecord(output_id=output.output_id, layer="l1_embed", composite=1 / output.step))
+
+    monkeypatch.setattr(db, "insert_agent_output", save)
+    budget = Budget(max_tokens=10000, max_cost_usd=1, max_wall_seconds=120, max_calls=2)
+    result = await runner.run_task(task, arm="vanilla_fixed", budget=budget)
+    assert result.status == "halted_budget"
+    first, second = db.get_agent_outputs(result.run_id)
+    selected = first if scored else second
+    assert result.best_output == {"output_id": selected.output_id, "content": selected.content}
+    assert json.loads(db.get_decisions(result.run_id)[-1].inputs_json)["best_output_id"] == selected.output_id
+    monkeypatch.setattr("oasis.api.routes_runs.Database", lambda: Database(db.db_path))
+    assert get_run(result.run_id).best_output == result.best_output

@@ -13,6 +13,7 @@ Budget state tracks consumption against each dimension and exposes
 from __future__ import annotations
 
 import enum
+import time
 from threading import Lock
 from typing import Any
 
@@ -52,6 +53,7 @@ class Budget(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
         frozen=True,
+        allow_inf_nan=False,
     )
 
     max_tokens: int = Field(ge=0, description="Maximum total tokens allowed")
@@ -122,6 +124,9 @@ class BudgetState:
         self._tokens: int = 0
         self._cost_usd: float = 0.0
         self._wall_seconds: float = 0.0
+        self._started: float | None = None
+        self._replay = False
+        self._handoffs: dict[str | None, dict[BudgetDimension, float]] = {}
         self._calls: int = 0
         self._supervision_tokens: int = 0
         self._supervision_cost_usd: float = 0.0
@@ -143,7 +148,30 @@ class BudgetState:
 
     @property
     def wall_seconds(self) -> float:
-        return self._wall_seconds
+        if self._started is None:
+            return self._wall_seconds
+        elapsed = time.perf_counter() - self._started
+        return elapsed + self._wall_seconds if self._replay else elapsed
+
+    def start_clock(self, *, replay: bool = False) -> None:
+        """Include planning and adapter work. Replay also advances by recorded latency."""
+        if self._started is not None:
+            raise ValueError("Run clock already started")
+        self._started = time.perf_counter()
+        self._replay = replay
+
+    def reserve_handoff(self, event_id: str | None, tokens: int, cost: float) -> None:
+        if event_id in self._handoffs:
+            raise ValueError("Handoff already reserved")
+        self._handoffs[event_id] = {
+            BudgetDimension.MAX_TOKENS: tokens,
+            BudgetDimension.MAX_COST_USD: cost,
+            BudgetDimension.MAX_WALL_SECONDS: 1.0,
+            BudgetDimension.MAX_CALLS: 1,
+        }
+
+    def release_handoff(self, event_id: str | None) -> bool:
+        return self._handoffs.pop(event_id, None) is not None
 
     @property
     def calls(self) -> int:
@@ -216,7 +244,7 @@ class BudgetState:
         elif dim_key == BudgetDimension.MAX_COST_USD.value:
             return self._cost_usd
         elif dim_key == BudgetDimension.MAX_WALL_SECONDS.value:
-            return self._wall_seconds
+            return self.wall_seconds
         elif dim_key == BudgetDimension.MAX_CALLS.value:
             return self._calls
         raise ValueError(f"Unknown budget dimension: {dim!r}")
@@ -225,7 +253,10 @@ class BudgetState:
         """Return remaining capacity for *dim*."""
         limit_val = self._budget.limit(dim)
         consumed_val = self.consumed(dim)
-        return limit_val - consumed_val
+        return limit_val - consumed_val - self.reserved(dim)
+
+    def reserved(self, dim: BudgetDimension | str) -> float:
+        return sum(hold[BudgetDimension(dim)] for hold in self._handoffs.values())
 
     def is_exhausted(self) -> bool:
         """Return ``True`` if any dimension has zero or negative remaining."""

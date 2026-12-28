@@ -15,6 +15,8 @@ the same budget as productive calls (FR-9, ADR-006).
 from __future__ import annotations
 
 import enum
+import math
+import os
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -230,7 +232,7 @@ def admission_check(
             "calls": float(remaining_budget.remaining(BudgetDimension.MAX_CALLS)),
         }
         if current_cost_usd is None:
-            current_cost_usd = float(remaining_budget.cost_usd)
+            current_cost_usd = remaining_budget.cost_usd + remaining_budget.reserved("max_cost_usd")
     else:
         rem = {}
         for k, v in remaining_budget.items():
@@ -372,6 +374,7 @@ def handle_halt(
             "call_id": budget_event.get("call_id") if budget_event else None,
             "outputs_count": len(outputs_list),
             "has_best_output": best is not None,
+            "best_output_id": best.get("output_id") if isinstance(best, dict) else None,
         },
         justification=f"Run terminated with status halted_budget: {reason}.",
     )
@@ -439,6 +442,14 @@ class AdmissionController:
         """List of all budget events emitted by this admission controller."""
         return list(self._events)
 
+    def _cost_limit(self) -> float | None:
+        if self._per_run_max_cost_usd is not None:
+            return self._per_run_max_cost_usd
+        try:
+            return float(os.environ["OASIS_PER_RUN_MAX_COST_USD"])
+        except (KeyError, ValueError):
+            return None
+
     def check(
         self,
         call_data: dict[str, Any],
@@ -460,8 +471,6 @@ class AdmissionController:
         -------
         AdmissionVerdict
         """
-        import os
-
         # FR-9: Validate purpose field ('productive' | 'supervision').
         # Supervision calls are counted against the exact same budget and never exempted.
         purpose = call_data.get("purpose", "productive")
@@ -470,20 +479,11 @@ class AdmissionController:
                 f"Invalid purpose {purpose!r}; must be 'productive' or 'supervision'"
             )
 
-        per_run_limit = self._per_run_max_cost_usd
-        if per_run_limit is None:
-            env_val = os.environ.get("OASIS_PER_RUN_MAX_COST_USD")
-            if env_val is not None and env_val != "":
-                try:
-                    per_run_limit = float(env_val)
-                except ValueError:
-                    per_run_limit = None
-
         projected = project_call_cost(call_data)
         verdict, dim, justification = admission_check(
             self._budget_state,
             projected,
-            per_run_max_cost_usd=per_run_limit,
+            per_run_max_cost_usd=self._cost_limit(),
         )
 
         model_before = str(call_data.get("model", ""))
@@ -562,65 +562,39 @@ class AdmissionController:
         *,
         event_id: str | None = None,
     ) -> bool:
-        """Reserve budget for a replacement handoff (ADR-007).
-
-        Called by the Replacement Engine before executing a swap.
-        Returns ``True`` if sufficient budget remains and the
-        reservation is recorded, ``False`` (logged as
-        ``replacement_denied_budget``) otherwise.
-
-        Parameters
-        ----------
-        estimated_tokens:
-            Estimated token cost of the context handoff.
-        estimated_cost_usd:
-            Estimated dollar cost of the context handoff.
-
-        Returns
-        -------
-        bool
-        """
+        """Hold capacity until a matching gateway call or local swap releases it."""
         self._decision_log.require_open()
-        if hasattr(self._budget_state, "remaining"):
-            rem_tokens = self._budget_state.remaining(BudgetDimension.MAX_TOKENS)
-            rem_cost = self._budget_state.remaining(BudgetDimension.MAX_COST_USD)
-        elif isinstance(self._budget_state, dict):
-            rem_tokens = self._budget_state.get("tokens", self._budget_state.get("max_tokens", 0))
-            rem_cost = self._budget_state.get("cost", self._budget_state.get("max_cost_usd", 0.0))
-        else:
-            return False
-
-        if rem_tokens >= estimated_tokens and rem_cost >= estimated_cost_usd:
+        if estimated_tokens < 0 or not math.isfinite(estimated_cost_usd) or estimated_cost_usd < 0:
+            raise ValueError("Handoff estimates must be finite and nonnegative")
+        state = self._budget_state
+        if not isinstance(state, BudgetState):
+            raise TypeError("Handoff reservations require a live BudgetState")
+        projected = project_call_cost({
+            "estimated_tokens": estimated_tokens, "estimated_cost_usd": estimated_cost_usd,
+        })
+        with state.dispatch_lock:
+            verdict, dimension, reason = admission_check(
+                state, projected, per_run_max_cost_usd=self._cost_limit(),
+            )
+            granted = verdict != AdmissionVerdict.HALT
+            if granted:
+                state.reserve_handoff(event_id, estimated_tokens, estimated_cost_usd)
             self._decision_log.record(
                 component="RBE",
-                decision="handoff_budget_granted",
+                decision="handoff_budget_granted" if granted else "replacement_denied_budget",
                 inputs={
-                    "event_id": event_id,
-                    "estimated_tokens": estimated_tokens,
-                    "estimated_cost_usd": estimated_cost_usd,
+                    "event_id": event_id, "estimated_tokens": estimated_tokens,
+                    "estimated_cost_usd": estimated_cost_usd, "projected": projected,
+                    "dimension": None if granted else dimension,
                 },
                 justification=(
-                    f"Handoff budget reservation approved: "
-                    f"{estimated_tokens} tokens and ${estimated_cost_usd:.4f} allocated for replacement."
+                    f"Reserved {estimated_tokens} tokens, ${estimated_cost_usd:.4f}, one call and one second."
+                    if granted else f"Handoff budget denied. {reason}"
                 ),
             )
-            if hasattr(self._budget_state, "record"):
-                self._budget_state.record(tokens=estimated_tokens, cost_usd=estimated_cost_usd)
-            return True
+            return granted
 
-        self._decision_log.record(
-            component="RBE",
-            decision="replacement_denied_budget",
-            inputs={
-                "event_id": event_id,
-                "estimated_tokens": estimated_tokens,
-                "estimated_cost_usd": estimated_cost_usd,
-                "remaining_tokens": rem_tokens,
-                "remaining_cost": rem_cost,
-            },
-            justification=(
-                f"Handoff budget reservation denied: requested {estimated_tokens} tokens and "
-                f"${estimated_cost_usd:.4f} exceeds remaining budget."
-            ),
-        )
-        return False
+    def release_handoff(self, event_id: str | None) -> None:
+        """Release unused capacity after a local swap or an aborted handoff."""
+        with self._budget_state.dispatch_lock:
+            self._budget_state.release_handoff(event_id)

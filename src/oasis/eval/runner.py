@@ -276,7 +276,6 @@ class BenchmarkRunner:
             origin = "baseline"
             roles = [
                 {"role": "lead", "template_id": "accurate_slow", "model": "gpt-4o-2024-11-20", "temperature": 0.2, "est_tokens": 15000, "est_cost_usd": 0.04, "est_wall_seconds": 20.0, "est_calls": 5},
-                {"role": "specialist", "template_id": "fast_cheap", "model": "gpt-4o-mini-2024-07-18", "temperature": 0.2, "est_tokens": 12000, "est_cost_usd": 0.03, "est_wall_seconds": 15.0, "est_calls": 4},
             ]
         elif arm in ("tce_only", "tce_rbe", "full"):
             origin = "estimator"
@@ -289,7 +288,6 @@ class BenchmarkRunner:
                     "model": "gpt-4o-mini-2024-07-18",
                     "temperature": 0.2,
                     "est_tokens": 15000,
-                    "est_cost_usd": 0.03,
                     "est_wall_seconds": 20.0,
                     "est_calls": 4,
                 })
@@ -303,7 +301,6 @@ class BenchmarkRunner:
                     "model": "gpt-4o-mini-2024-07-18",
                     "temperature": 0.2,
                     "est_tokens": 15000,
-                    "est_cost_usd": 0.03,
                     "est_wall_seconds": 20.0,
                     "est_calls": 4,
                 })
@@ -311,14 +308,7 @@ class BenchmarkRunner:
         # Apply pre-execution reduction if arm includes RBE pre-execution
         if arm in ("rbe_only", "tce_rbe", "full"):
             reducer = TeamReducer(decision_log=decision_log)
-            try:
-                roles, reductions = reducer.reduce(roles, budget)
-            except BudgetInfeasibleError:
-                decision_log.record(
-                    "RBE", "fallback_single_role", {"role": roles[0]["role"]},
-                    "The projected team exceeds the budget. Keep one role for runtime admission.",
-                )
-                roles = roles[:1]
+            roles, reductions = reducer.reduce(roles, budget)
 
         return roles, origin, reductions
 
@@ -444,6 +434,7 @@ class BenchmarkRunner:
         arm = context.run.arm
         adapter = context.adapter
         t0_orch = time.perf_counter()
+        budget_state.start_clock(replay=context.backend_type is _ReplayLLMBackend)
         from oasis.rbe.admission import check_spend_ceiling, handle_halt
 
         status = "completed"
@@ -467,19 +458,30 @@ class BenchmarkRunner:
         except (RunCancelled, asyncio.CancelledError):
             control.request_cancel()
             status = "cancelled"
+        except BudgetInfeasibleError as exc:
+            status = "halted_budget"
+            status_detail = f"Team budget infeasible. {exc}"
         except GatewayHaltError as exc:
             refused = next(
                 (event for event in reversed(gw.admission_controller.events)
                  if event["action"] == "halt" and event["call_id"] == exc.call_data.get("call_id")),
                 None,
             )
+            # Prefer scored answers. Within each output use its last available
+            # composite in layer order, breaking ties by the latest turn.
+            scores = {
+                row.output_id: row.composite for row in self.db.get_scores_for_run(run_id)
+                if row.composite is not None
+            }
+            outputs = self.db.get_agent_outputs(run_id)
             halt = handle_halt(
-                outputs=[{"content": row.content} for row in self.db.get_agent_outputs(run_id)],
+                outputs=[{"output_id": row.output_id, "content": row.content} for row in reversed(outputs)],
+                quality_fn=lambda row: scores.get(row["output_id"], float("-inf")),
                 budget_event=refused,
                 decision_log=decision_log,
             )
             status = halt["status"]
-            status_detail = "Halted by RBE admission control"
+            status_detail = halt["halt_reason"]
         except ReplayCacheMissError as exc:
             status = "failed"
             status_detail = f"cache_miss_in_replay: {exc}"
@@ -502,15 +504,10 @@ class BenchmarkRunner:
         provider_latency_ms = sum(
             float(record.get("latency_ms", 0.0)) for record in gw.accounting_log
         )
-        if context.backend_type is _ReplayLLMBackend:
-            orch_ms = elapsed_ms
-            wall_ms = elapsed_ms + int(provider_latency_ms)
-        elif context.backend_type is _LiteLLMBackend:
-            wall_ms = elapsed_ms
+        wall_ms = int(budget_state.wall_seconds * 1000)
+        orch_ms = elapsed_ms
+        if context.backend_type is _LiteLLMBackend:
             orch_ms = max(0, int(elapsed_ms - provider_latency_ms))
-        else:
-            wall_ms = elapsed_ms
-            orch_ms = elapsed_ms
 
         observed_models.update(record["model"] for record in gw.accounting_log)
         tot_tokens = budget_state.consumed("max_tokens")

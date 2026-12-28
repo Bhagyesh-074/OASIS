@@ -99,6 +99,10 @@ class FakeAdmission:
         return False
 
 
+    def release_handoff(self, event_id: str | None) -> None:
+        self.released = event_id
+
+
 def _trigger_flag(
     rw: RollingWindow, agent_id: str = "agent-a", dim: str = "relevance"
 ) -> FlagEvent:
@@ -511,7 +515,7 @@ class TestReplacementEngine:
         assert events.get(ev_1.event_id).quality_after == pytest.approx(0.8)
         assert_all_justified(xai_sink.records)
 
-    def test_post_grant_swap_failure_logs_consumed_budget_without_retry(self) -> None:
+    def test_post_grant_swap_failure_releases_budget_without_retry(self) -> None:
         engine, admission, adapter, events, xai_sink, _, rw = _build_engine(
             initial_templates={"agent-z": "fast_cheap"},
             mid_run_swap=True,
@@ -532,7 +536,8 @@ class TestReplacementEngine:
         assert ev.in_agent_id is None
         assert ev.handoff_tokens == 150
         assert ev.handoff_cost_usd == pytest.approx(0.0015)
-        assert "already granted and consumed" in ev.justification
+        assert "granted and released" in ev.justification
+        assert admission.released == ev.event_id
         assert events.events == [ev]
         assert engine.swaps_done == 0
         assert engine.used_templates == {}

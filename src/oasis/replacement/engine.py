@@ -61,6 +61,10 @@ class HandoffBudgetNegotiator(Protocol):
         """Reserve tokens and cost for a context handoff before executing a swap."""
         ...  # pragma: no cover
 
+    def release_handoff(self, event_id: str | None) -> None:
+        """Return any unused reservation after the swap attempt."""
+        ...  # pragma: no cover
+
 
 @dataclass(frozen=True)
 class _PendingBoundarySwap:
@@ -268,7 +272,7 @@ class ReplacementEngine:
              nor ``boundary_swap`` -> ``unsupported_adapter``.
           d. Handoff build + RBE budget negotiation: refusal -> ``denied_budget``, stop.
           e. ``adapter.swap(...)``: ``False`` after grant -> ``unsupported_adapter``
-             (noting handoff budget was already consumed; never retries).
+             (releasing the reservation without retry).
           f. ``True`` -> mark template used, increment ``swaps_done``, write executed
              event, and either reset ``RollingWindow`` immediately (``swap_mode='immediate'``)
              or mark slot ``PENDING`` until :meth:`confirm_boundary_swap` (``swap_mode='boundary'``).
@@ -564,18 +568,21 @@ class ReplacementEngine:
             return event
 
         # e. Invoke framework adapter swap.
-        swapped = self._adapter.swap(
-            runnable,
-            out_agent_id,
-            candidate_in_agent,
-            handoff.payload,
-        )
+        try:
+            swapped = self._adapter.swap(
+                runnable,
+                out_agent_id,
+                candidate_in_agent,
+                handoff.payload,
+            )
+        finally:
+            self._admission.release_handoff(event_id)
         if not swapped:
             justification = (
                 f"Adapter swap returned not-supported for agent {out_agent_id!r} -> {candidate_in_agent!r} "
                 f"(template={choice.template_id!r}, swap_mode={swap_mode!r}); "
                 f"handoff budget of {handoff.estimated_tokens} tokens (${handoff.estimated_cost_usd:.4f}) "
-                "was already granted and consumed; swap not counted toward cap and not retried."
+                "was granted and released. The swap does not count toward the cap."
             )
             event = self._write_event(
                 step=step,
@@ -604,6 +611,7 @@ class ReplacementEngine:
                     "handoff_tokens": handoff.estimated_tokens,
                     "handoff_cost_usd": handoff.estimated_cost_usd,
                     "budget_already_granted": True,
+                    "reservation_released": True,
                     "trigger_dimension": flag_event.breached_dimension,
                     "trigger_value": flag_event.window_mean,
                     "threshold": flag_event.threshold,

@@ -99,8 +99,11 @@ GET /v1/runs/{run_id}
   "quality": { "composite": 0.86, "l3_verifier": 0.90, "l2_judge": 0.84,
                "judge_model": "gpt-4o-mini-2024-07-18", "rubric_version": "r3" },
   "replacements": 1, "replacements_denied": 2, "replacements_pending": 0,
+  "best_output": null,
   "final_output_ref": "artifacts/01J….md" }
 ```
+
+For a budget halt, `best_output` contains the selected `output_id` and `content` from the stored turn. The runner uses the highest available composite score, with the latest turn breaking ties. When no scores exist it returns the latest turn. A halt before any output returns null. The halt decision records the selected ID and the final artifact reference is null.
 
 Run detail includes `attempt_id`, `job_id`, `retry_of_run_id`, `oracle_k` and `replay_session_id`. The last four can be null. The replacement count includes confirmed swaps only.
 
