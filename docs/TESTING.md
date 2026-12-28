@@ -74,17 +74,48 @@ Run `uv run --offline --frozen python -m pytest -q tests/integration/eval/test_t
 
 The full supervisor acceptance test covers automatic flag routing and finalization. The adapter test uses the repository's LangGraph implementation. Native framework verification follows in Step 24.
 
-## Supervisor acceptance test
+## Offline supervisor demo
 
-The synthetic support-triage fixture in `tests/integration/eval/test_supervisor_acceptance.py` follows the [ADR-018 trace](INTEGRATION_CONTRACT.md#example-trace). A fresh database starts with empty memory. The test scripts the external encoder and provider and lets the runner drive the framework. Seed 1 keeps the three strong turns outside the audit sample. The provisional judge responses use three numeric grades. The task has no L3 verifier.
+This synthetic run exercises the public `BenchmarkRunner.run_task` entry point with the `full` arm, the repository's LangGraph adapter and seed 1. The fixture scripts the provider and embedding vectors. The runner performs sizing, admission, scoring, replacement and finalization. The scores and costs below describe the fixture.
 
-Run the test after preparing the offline environment.
+After [offline preparation](#offline-development-checks), run this command from the repository root. The test creates a fresh SQLite database and call log in a temporary directory. It prints the trace after the checks pass. The offline guard fails the session on any attempted network access.
 
 ```sh
-uv run --offline --frozen python -m pytest -q tests/integration/eval/test_supervisor_acceptance.py
+uv run --offline --frozen python -m pytest -q -s --require-models tests/integration/eval/test_supervisor_acceptance.py::test_full_supervisor_support_triage
 ```
 
-The public LangGraph runner now completes the six-turn replacement trace. The test checks nine charges, nine layer scores and one applied replacement after reopening SQLite. The first replacement publication follows the sixth call. The second follows the ninth call and includes the mean of three incoming observations. The final answer matches the stored reference and earns 1.0 independently of the incoming window mean of 0.85. The test reopens SQLite to verify the final configuration, memory, totals and CM decision. Retrying the same terminal write leaves exactly one memory. Other cases exercise a missing reference, a nonmatching answer, a budget halt and a failed decision insert after the memory insert.
+### Synthetic fixture and trace
+
+The task asks for P1 triage of a checkout outage affecting every customer and immediate escalation to on-call engineering. The budget allows 80,000 tokens, $0.30, 150 seconds and 25 calls. Empty memory triggers a sizing estimate of one researcher. The first three answers suggest clearing a cache, contacting billing and waiting until tomorrow. The next three escalate to on-call engineering. The final answer also opens an incident and matches the stored reference. The task has no L3 verifier.
+
+| Turn | Active template | L1 | L2 | Monitor | Productive call | Judge call |
+| --- | --- | ---: | ---: | ---: | --- | --- |
+| 1 | fast_cheap | 0.20 | 0.40 | 0.30 | C1 | C2 |
+| 2 | fast_cheap | 0.30 | 0.50 | 0.40 | C3 | C4 |
+| 3 | fast_cheap | 0.30 | 0.40 | 0.35 | C5 | C6 |
+| 4 | accurate_slow | 0.80 | skipped | 0.80 | C7 | — |
+| 5 | accurate_slow | 0.90 | skipped | 0.90 | C8 | — |
+| 6 | accurate_slow | 0.85 | skipped | 0.85 | C9 | — |
+
+The call labels follow [ADR-018](INTEGRATION_CONTRACT.md#example-trace). After turn three the monitor flags a mean of 0.35. The engine requests a handoff, RBE grants it and the adapter confirms the swap. The fourth request includes the new prompt, earlier outputs and handoff. The incoming window averages 0.85. The independent reference check earns 1.0.
+
+| Synthetic usage | Calls | Tokens | USD |
+| --- | ---: | ---: | ---: |
+| Productive | 6 | 762 | 0.00762 |
+| Judge | 3 | 581 | 0.00581 |
+| Total | 9 | 1,343 | 0.01343 |
+
+FakeLLM charges $0.00001 per token. The local handoff reserves 128 tokens and $0.00128, then releases that capacity without an extra call. The test reconciles the JSONL charges with SQLite outputs, judge scores and run totals.
+
+### SQLite checks
+
+The test reopens the database and verifies one completed, compliant run. Six outputs and nine separate score rows link to the correct agent and call IDs. The nine admissions match the nine calls. The 32 decisions include the flag, request, grant, application and follow-up. One replacement links the outgoing agent to the successor in the same slot. The final decision links one memory entry to the source task, active configuration, final quality and cost. Retrying finalization leaves the same entry.
+
+Run the entire acceptance file to include missing references, low quality, a budget halt and a failed decision insert.
+
+```sh
+uv run --offline --frozen python -m pytest -q --require-models tests/integration/eval/test_supervisor_acceptance.py
+```
 
 Definition of done
 A component is done when its FR-mapped unit tests pass, it participates in a green end-to-end integration run, its decisions appear in the decision log with justifications, its costs appear in the accounting reconciliation, and its section of the paper's method description is drafted. The last condition exists because writing the method reveals design incoherence faster than any test.

@@ -259,12 +259,28 @@ def test_full_supervisor_support_triage(
     ids = {call["call_id"] for call in calls}
     admissions = saved.get_budget_events(run.run_id)
     assert len(ids) == len(admissions) == 9
-    assert ids == {event.call_id for event in admissions}
+    assert [event.call_id for event in admissions] == [call["call_id"] for call in calls]
+    assert all(event.action == "allow" for event in admissions)
+    assert [row.run_id for row in history] == [run.run_id] * len(history)
+    assert len({row.decision_id for row in history}) == len(history)
+    assert len({row.score_id for row in scores}) == len(scores)
+    assert len({row.output_id for row in outputs}) == len(outputs)
+    assert {row.output_id for row in scores} == {row.output_id for row in outputs}
+    assert len(history) == 32
     productive = [call for call in calls if call["purpose"] == "productive"]
     judges = [call for call in calls if call["purpose"] == "supervision"]
     assert [call["call_id"] for call in productive] == [row.call_id for row in outputs]
     assert [call["trigger_id"] for call in judges] == [row.output_id for row in outputs[:3]]
     assert all(call["operation"] == "judge" for call in judges)
+    assert [call["agent_id"] for call in judges] == [outgoing.agent_id] * 3
+    judge_rows = [row for row in scores if row.layer == "l2_judge"]
+    for row, call in zip(judge_rows, judges, strict=True):
+        assert row.output_id == call["trigger_id"]
+        assert row.scorer_model == call["model"] and row.cost_usd == call["cost_usd"]
+    assert sum(row.cost_usd for row in judge_rows) == pytest.approx(run.supervision_cost_usd)
+    assert sum((row.tokens_in or 0) + (row.tokens_out or 0) for row in outputs) == (
+        run.total_tokens - run.supervision_tokens
+    )
     assert [call["agent_id"] for call in productive] == [row.agent_id for row in outputs]
     assert [call["prompt_sha"] for call in productive] == [row.prompt_sha for row in outputs]
     assert sum(row.cost_usd or 0.0 for row in outputs) + run.supervision_cost_usd == pytest.approx(run.total_cost_usd)
@@ -278,8 +294,24 @@ def test_full_supervisor_support_triage(
     assert run.supervision_cost_usd == pytest.approx(sum(call["cost_usd"] for call in judges))
 
 
-def test_full_supervisor_finalization(triage_run: tuple[Database, RunRecord, TriageLLM]) -> None:
-    saved, run, _ = triage_run
+    _assert_finalization(saved, run)
+    print("Synthetic support triage | turn | template | L1 | L2 | monitor")
+    for index, output in enumerate(outputs):
+        layers = {row.layer: row for row in scores if row.output_id == output.output_id}
+        judge = layers.get("l2_judge")
+        l2 = f"{judge.composite:.2f}" if judge else "skipped"
+        agent = outgoing if output.agent_id == outgoing.agent_id else incoming
+        print(f"{output.step} | {agent.template_id} | {layers['l1_embed'].relevance:.2f} | "
+              f"{l2} | {observations[index]['composite']:.2f}")
+    print(f"Swap after turn {swap.step} | window {swap.quality_before:.2f} to {swap.quality_after:.2f}")
+    print(f"Productive | {len(productive)} calls | {run.total_tokens - run.supervision_tokens} tokens | "
+          f"${run.total_cost_usd - run.supervision_cost_usd:.5f}")
+    print(f"Judging | {len(judges)} calls | {run.supervision_tokens} tokens | ${run.supervision_cost_usd:.5f}")
+    print(f"Total | {run.total_calls} calls | {run.total_tokens} tokens | ${run.total_cost_usd:.5f}")
+    print(f"SQLite | {len(scores)} scores | {len(history)} decisions | 1 memory | final quality {run.quality_composite:.2f}")
+
+
+def _assert_finalization(saved: Database, run: RunRecord) -> None:
     assert run.status == "completed"
     outputs = saved.get_agent_outputs(run.run_id)
     _, incoming = saved.get_agent_instances(run.run_id)
