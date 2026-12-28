@@ -13,7 +13,7 @@ import datetime
 from typing import Any, Literal
 
 import ulid
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 
 # =====================================================================
 # Error Envelope
@@ -102,6 +102,7 @@ class EstimateResponse(BaseModel):
     mvts: int
     subscores: dict[str, float]
     weights: dict[str, float]
+    contributions: dict[str, float]
     subtasks: list[str] = Field(default_factory=list)
     justification: str
     latency_ms: float = 0.0
@@ -211,10 +212,18 @@ class RunCreateRequest(BaseModel):
         | None
     ) = None
     arm: str = "full"
+    use_memory: bool = False
     framework: Literal["langgraph", "autogen", "crewai"] = "langgraph"
     seed: int = 1
     mode: Literal["live", "replay"] = "live"
     injection: InjectionConfigModel = Field(default_factory=InjectionConfigModel)
+
+    @field_validator("use_memory")
+    @classmethod
+    def check_memory_arm(cls, value: bool, info: ValidationInfo) -> bool:
+        if value and info.data.get("arm") not in ("tce_rbe", "full"):
+            raise ValueError("Memory lookup requires the tce_rbe or full arm")
+        return value
 
     @field_validator("arm")
     @classmethod

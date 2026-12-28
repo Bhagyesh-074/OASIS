@@ -402,7 +402,8 @@ async def test_tce_arm_uses_configured_estimator_and_persists_run_decision(
 
     team = db.get_team_config(result.run_id)
     assert team is not None
-    assert team.team_size == 8
+    assert team.team_size == team.mvts_proposed == 8
+    assert json.loads(str(team.subscores_json))["contributions"]["subtask_count"] == 0.2
     roles = (
         json.loads(team.roles_json)
         if isinstance(team.roles_json, str)
@@ -951,3 +952,45 @@ async def test_halt_selects_scored_answer_or_latest_turn(
     assert json.loads(db.get_decisions(result.run_id)[-1].inputs_json)["best_output_id"] == selected.output_id
     monkeypatch.setattr("oasis.api.routes_runs.Database", lambda: Database(db.db_path))
     assert get_run(result.run_id).best_output == result.best_output
+
+
+@pytest.mark.asyncio
+async def test_memory_miss_persists_real_sizing_before_reduction(
+    runner_env: tuple[Database, BenchmarkRunner],
+) -> None:
+    db, runner = runner_env
+    task = TaskRecord(
+        task_id="cold-sizing", domain="support_triage", source="authored", split="eval",
+        statement="1. Classify the outage.\n2. Check the SLA deadline.\n3. Notify on-call engineering.\n4. Publish a customer update.",
+    )
+    db.insert_task(task)
+    assert db.list_config_memory() == []
+    budget = Budget(max_tokens=40000, max_cost_usd=1, max_wall_seconds=120, max_calls=20)
+    result = await runner.run_task(task, arm="tce_rbe", use_memory=True, budget=budget)
+    assert result.status == "completed"
+    saved = Database(db.db_path)
+    history = saved.get_decisions(result.run_id)
+    assert [(row.component, row.decision) for row in history[:2]] == [
+        ("CM", "retrieve_miss"), ("TCE", "estimate_mvts"),
+    ]
+    assert all(row.run_id == result.run_id for row in history)
+    miss, sizing = (json.loads(str(row.inputs_json)) for row in history[:2])
+    assert miss["store_size"] == miss["candidate_count"] == 0
+    assert miss["embed_model"] == sizing["embed_model"]
+    assert sum(row.decision == "estimate_mvts" for row in history) == 1
+    team = saved.get_team_config(result.run_id)
+    assert team is not None and team.origin == "estimator" and team.memory_mem_id is None
+    assert team.mvts_proposed == sizing["mvts"] > team.team_size
+    assert len(saved.get_agent_instances(result.run_id)) == team.team_size
+    assert history[2].decision == "reduce_merge"
+    stored = Estimate.model_validate_json(str(team.subscores_json))
+    assert stored.mvts == team.mvts_proposed
+    assert stored.subscores.model_dump() == sizing["subscores"]
+    assert stored.contributions.model_dump() == sizing["contributions"]
+    assert stored.weights == sizing["weights"]
+    assert all(value > 0 for value in sizing["contributions"].values())
+    assert sum(sizing["contributions"].values()) == pytest.approx(sizing["composite_score"])
+    assert json.loads(str(result.manifest_json))["use_memory"] is True
+    with pytest.raises(ValueError, match="use_memory"):
+        await runner.run_task(task, arm="tce_rbe", retry_of_run_id=result.run_id, budget=budget)
+    assert saved.list_runs() == [result]

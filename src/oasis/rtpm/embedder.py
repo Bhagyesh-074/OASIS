@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import Any, Protocol, runtime_checkable
-
-# Parallel to tce/heuristic.get_sbert_model; consolidate into a shared module once the owners agree.
 
 DEFAULT_EMBED_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 MINILM_REVISION = "1110a243fdf4706b3f48f1d95db1a4f5529b4d41"
@@ -43,6 +42,32 @@ class Embedder(Protocol):
         ...  # pragma: no cover
 
 
+@lru_cache(maxsize=2)
+def load_encoder(model_name: str, revision: str | None) -> Any:
+    """Share offline weights only when both the model identifier and revision match."""
+    try:
+        from sentence_transformers import SentenceTransformer
+    except ImportError as exc:
+        raise ImportError(
+            "sentence-transformers is required for MiniLMEmbedder. "
+            "Install it with `uv add sentence-transformers` or ensure it is "
+            "installed in the active environment."
+        ) from exc
+
+    try:
+        model = SentenceTransformer(
+            model_name, local_files_only=True, revision=revision,
+        )
+    except Exception as exc:
+        raise RuntimeError(
+            f"MiniLM model {model_name!r} is not cached locally and runtime "
+            "network downloads are disabled (local_files_only=True). Pre-cache it "
+            "offline before running. See docs/TESTING.md for model preparation."
+        ) from exc
+
+    return model
+
+
 class MiniLMEmbedder:
     """Lazy-loading offline wrapper for ``sentence-transformers/all-MiniLM-L6-v2``.
 
@@ -60,7 +85,6 @@ class MiniLMEmbedder:
 
     def __init__(self, model_name: str = DEFAULT_EMBED_MODEL) -> None:
         self._model_name = _validate_pinned_model(model_name)
-        self._model: Any | None = None
 
     @property
     def model_name(self) -> str:
@@ -69,33 +93,8 @@ class MiniLMEmbedder:
 
     def _load_model(self) -> Any:
         """Lazy-import SentenceTransformer and load cached local weights only."""
-        if self._model is not None:
-            return self._model
-
-        try:
-            from sentence_transformers import SentenceTransformer
-        except ImportError as exc:
-            raise ImportError(
-                "sentence-transformers is required for MiniLMEmbedder. "
-                "Install it with `uv add sentence-transformers` or ensure it is "
-                "installed in the active environment."
-            ) from exc
-
-        try:
-            self._model = SentenceTransformer(
-                self._model_name, local_files_only=True,
-                revision=MINILM_REVISION if self._model_name == DEFAULT_EMBED_MODEL else None,
-            )
-        except Exception as exc:
-            raise RuntimeError(
-                f"MiniLM model {self._model_name!r} is not cached locally and runtime "
-                "network downloads are disabled (local_files_only=True). Pre-cache it "
-                "offline before running, e.g. with: "
-                f"`python -c \"from sentence_transformers import SentenceTransformer; "
-                f"SentenceTransformer({self._model_name!r})\"`."
-            ) from exc
-
-        return self._model
+        revision = MINILM_REVISION if self._model_name == DEFAULT_EMBED_MODEL else None
+        return load_encoder(self._model_name, revision)
 
     def embed(self, texts: list[str]) -> list[list[float]]:
         """Encode *texts* into normalized 384-dimensional float vectors.

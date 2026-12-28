@@ -11,25 +11,20 @@ from __future__ import annotations
 
 import re
 import time
+from functools import lru_cache
 from typing import Any
 
 import networkx as nx
 import numpy as np
 import spacy
-from sentence_transformers import SentenceTransformer
 from sklearn.cluster import AgglomerativeClustering
 
-from oasis.rtpm.embedder import DEFAULT_EMBED_MODEL, MINILM_REVISION
+from oasis.cm import NamedEmbedder
+from oasis.rtpm.embedder import DEFAULT_EMBED_MODEL, MiniLMEmbedder, load_encoder
 from oasis.tce._log import log_tce_decision
 from oasis.tce.config import ComplexityConfig, load_complexity_config
 from oasis.tce.types import Estimate, SubScores, WeightedContribution
 from oasis.xai.decision_log import DecisionLog
-
-# ---------------------------------------------------------------------------
-# Module-level model caches for zero-overhead repeated calls (NFR-1)
-# ---------------------------------------------------------------------------
-_SPACY_NLP: Any | None = None
-_SBERT_MODEL: Any | None = None
 
 ORDERING_WORDS = frozenset(
     {
@@ -60,6 +55,7 @@ ENUM_REGEX = re.compile(
 )
 
 
+@lru_cache(maxsize=2)
 def get_spacy_nlp(model_name: str = "en_core_web_sm") -> Any:
     """Lazy-load and cache the spaCy English pipeline (NFR-1).
 
@@ -78,58 +74,21 @@ def get_spacy_nlp(model_name: str = "en_core_web_sm") -> Any:
     RuntimeError
         If the model is not installed or available locally (offline per NFR-1).
     """
-    global _SPACY_NLP
-    if _SPACY_NLP is None:
-        try:
-            _SPACY_NLP = spacy.load(model_name)
-        except Exception as exc:
-            raise RuntimeError(
-                f"spaCy model {model_name!r} not available locally. "
-                "Download or install the pipeline offline per NFR-1 / TESTING.md."
-            ) from exc
-    return _SPACY_NLP
+    try:
+        return spacy.load(model_name)
+    except OSError as exc:
+        raise RuntimeError(f"spaCy model {model_name!r} not available locally.") from exc
 
 
-def get_sbert_model(model_name: str = "sentence-transformers/all-MiniLM-L6-v2") -> Any:
-    """Lazy-load and cache the SBERT embedding model (NFR-1, NFR-5).
-
-    Enforces local_files_only to guarantee zero network calls at test/eval time.
-
-    Parameters
-    ----------
-    model_name:
-        Pinned SBERT model identifier from configuration (NFR-5).
-
-    Returns
-    -------
-    SentenceTransformer
-        Cached SentenceTransformer model instance.
-
-    Raises
-    ------
-    RuntimeError
-        If the model weights are not cached locally on disk.
-    """
-    global _SBERT_MODEL
-    if _SBERT_MODEL is None:
-        try:
-            _SBERT_MODEL = SentenceTransformer(
-                model_name, local_files_only=True,
-                revision=MINILM_REVISION if model_name == DEFAULT_EMBED_MODEL else None,
-            )
-        except Exception as exc:
-            raise RuntimeError(
-                f"SBERT model {model_name!r} not available locally. "
-                "Ensure model weights are cached on disk per NFR-1 / TESTING.md."
-            ) from exc
-    return _SBERT_MODEL
+def get_sbert_model(model_name: str = DEFAULT_EMBED_MODEL) -> Any:
+    """Load the same pinned offline encoder used by memory and monitoring."""
+    return MiniLMEmbedder(model_name)._load_model()
 
 
 def _reset_model_cache() -> None:
-    """Reset module-level model singletons (internal helper for latency / lazy-load tests)."""
-    global _SPACY_NLP, _SBERT_MODEL
-    _SPACY_NLP = None
-    _SBERT_MODEL = None
+    """Clear both caches for cold-start tests."""
+    get_spacy_nlp.cache_clear()
+    load_encoder.cache_clear()
 
 
 def are_models_available_locally(config: ComplexityConfig | None = None) -> bool:
@@ -303,7 +262,7 @@ def extract_subtasks(statement: str, nlp: Any | None = None) -> list[str]:
 def compute_skill_clusters(
     subtasks: list[str],
     config: ComplexityConfig,
-    embedder: Any | None = None,
+    embedder: NamedEmbedder | None = None,
 ) -> int:
     """Compute skill-diversity cluster count via Agglomerative Clustering (FR-2, FR-3).
 
@@ -317,18 +276,20 @@ def compute_skill_clusters(
     config:
         Validated ComplexityConfig.
     embedder:
-        Optional pre-loaded SentenceTransformer instance.
+        Optional named encoder matching the configured model.
 
     Returns
     -------
     int
         Number of distinct skill clusters.
     """
+    if embedder is not None and embedder.model_name != config.sbert_model:
+        raise ValueError(f"Configured embedding model {config.sbert_model!r} differs from {embedder.model_name!r}")
     if len(subtasks) <= 1:
         return 1
 
-    model = embedder or get_sbert_model(config.sbert_model)
-    embeddings = model.encode(subtasks, normalize_embeddings=True)
+    model = embedder or MiniLMEmbedder(config.sbert_model)
+    embeddings = model.embed(subtasks)
 
     clustering = AgglomerativeClustering(
         n_clusters=None,
@@ -510,6 +471,7 @@ def estimate(
     config: ComplexityConfig | None = None,
     *,
     decision_log: DecisionLog | None = None,
+    embedder: NamedEmbedder | None = None,
 ) -> Estimate:
     """Produce an integer MVTS estimate and sub-score breakdown (FR-1, FR-2, FR-3, FR-24, NFR-1).
 
@@ -560,7 +522,7 @@ def estimate(
     subtask_count = len(subtasks)
 
     # 2. Skill clusters (FR-2, FR-3, NFR-5)
-    skill_clusters = compute_skill_clusters(subtasks, config=cfg)
+    skill_clusters = compute_skill_clusters(subtasks, config=cfg, embedder=embedder)
 
     # 3. Dependency graph density (FR-2)
     dep_density = compute_dependency_density(
@@ -618,6 +580,7 @@ def estimate(
     log_inputs: dict[str, Any] = {
         "statement": statement,
         "subscores": subscores.model_dump(),
+        "embed_model": cfg.sbert_model,
         "weights": cfg.weights.to_dict(),
         "contributions": contributions.model_dump(),
         "composite_score": composite_score,
@@ -691,8 +654,7 @@ def similarity(
         return 1.0
 
     cfg = config or load_complexity_config()
-    embedder = get_sbert_model(cfg.sbert_model)
-
-    embeddings = embedder.encode([text_a, text_b], normalize_embeddings=True)
+    embedder = MiniLMEmbedder(cfg.sbert_model)
+    embeddings = embedder.embed([text_a, text_b])
     cos_sim = float(np.dot(embeddings[0], embeddings[1]))
     return max(0.0, min(1.0, cos_sim))

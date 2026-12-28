@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 
 from oasis.rtpm.config import RTPMConfig
-from oasis.rtpm.embedder import Embedder, MiniLMEmbedder
+from oasis.rtpm.embedder import Embedder, MiniLMEmbedder, load_encoder
 from oasis.rtpm.l1_embed import cosine_similarity, score_l1
 
 
@@ -114,6 +114,10 @@ class TestL1EmbedScore:
 class TestMiniLMEmbedderOfflineGuards:
     """Verify lazy loading, NFR-5 pinning, and offline error messages without loading weights."""
 
+    @pytest.fixture(autouse=True)
+    def clear_cache(self) -> None:
+        load_encoder.cache_clear()
+
     @pytest.mark.parametrize("bad_model", ["", "   ", "all-MiniLM-latest"])
     def test_rejects_unpinned_or_blank_model_name(self, bad_model: str) -> None:
         with pytest.raises(ValueError, match="model"):
@@ -153,3 +157,33 @@ class TestMiniLMEmbedderOfflineGuards:
         embedder = MiniLMEmbedder()
         with pytest.raises(RuntimeError, match="local_files_only=True"):
             embedder.embed(["hello"])
+
+
+def test_encoder_cache_distinguishes_model_and_revision(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sentence_transformers
+
+    from oasis.tce import load_complexity_config
+    from oasis.tce.heuristic import compute_skill_clusters, get_sbert_model
+
+    loaded = []
+
+    def load(name: str, *, revision: str | None, local_files_only: bool) -> object:
+        assert local_files_only
+        loaded.append((name, revision))
+        return object()
+
+    monkeypatch.setattr(sentence_transformers, "SentenceTransformer", load)
+    load_encoder.cache_clear()
+    try:
+        first = get_sbert_model("fixture/encoder-v1")
+        assert first is MiniLMEmbedder("fixture/encoder-v1")._load_model()
+        config = load_complexity_config().model_copy(update={"sbert_model": "fixture/encoder-v2"})
+        with pytest.raises(ValueError, match="fixture/encoder-v2"):
+            compute_skill_clusters(["single"], config=config, embedder=MiniLMEmbedder("fixture/encoder-v1"))
+        second = get_sbert_model(config.sbert_model)
+        assert second is not first
+        assert load_encoder("fixture/encoder-v2", "revision-b") is not second
+        assert loaded == [("fixture/encoder-v1", None), ("fixture/encoder-v2", None),
+                          ("fixture/encoder-v2", "revision-b")]
+    finally:
+        load_encoder.cache_clear()

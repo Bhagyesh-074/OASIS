@@ -74,7 +74,7 @@ CREATE TABLE team_config (
   topology     TEXT NOT NULL,
   roles_json   TEXT NOT NULL,
   mvts_proposed INTEGER,                -- pre-enforcement
-  subscores_json TEXT,                  -- subtask_count, skill_clusters, dep_density
+  subscores_json TEXT,                  -- estimate, including subscores, weights and contributions
   memory_mem_id TEXT REFERENCES config_memory(mem_id),
   memory_similarity REAL
 );

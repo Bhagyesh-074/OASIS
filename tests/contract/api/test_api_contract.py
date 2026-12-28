@@ -89,6 +89,7 @@ class TestBudgetAndPlanningContract:
         assert 1 <= data["mvts"] <= 8
         assert "subscores" in data
         assert "subtask_count" in data["subscores"]
+        assert data["subscores"].keys() == data["contributions"].keys() == data["weights"].keys()
         assert "justification" in data
 
     def test_plan_endpoint(self, client: TestClient) -> None:
@@ -109,9 +110,37 @@ class TestBudgetAndPlanningContract:
         assert "config" in data
         assert "enforcement" in data
         assert data["enforcement"]["feasible"] is True
-        assert any(row["decision"] == "estimate_mvts" for row in data["decisions"])
+        assert [row["decision"] for row in data["decisions"][:2]] == ["retrieve_miss", "estimate_mvts"]
+        assert data["decisions"][0]["inputs"]["candidate_count"] == 0
+        assert data["decisions"][1]["inputs"]["mvts"] == data["config"]["team_size"]
         assert all(row["justification"].strip() for row in data["decisions"])
         assert Database().list_runs() == []
+
+    def test_memory_enabled_run_uses_the_preview_sizing(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from oasis.eval.runner import BenchmarkRunner
+        from oasis.gateway.fake_llm import FakeLLM
+        from oasis.gateway.jsonl_sink import JSONLSink
+
+        def fake_backend(runner: BenchmarkRunner, run: Any) -> tuple[FakeLLM, JSONLSink]:
+            return FakeLLM(), JSONLSink(runner.cache_dir / "calls.jsonl")
+
+        monkeypatch.setattr(BenchmarkRunner, "_backend_and_sink", fake_backend)
+        request = {
+            "statement": "Classify a checkout outage.",
+            "domain": "support_triage",
+            "use_memory": True,
+            "budget": {"max_tokens": 50000, "max_cost_usd": 0.2, "max_wall_seconds": 120, "max_calls": 20},
+        }
+        preview = client.post("/v1/plan", json=request, headers=AUTH_HEADER).json()
+        response = client.post("/v1/runs", json={**request, "arm": "tce_rbe"}, headers=AUTH_HEADER)
+        assert response.status_code == 202
+        run_id = response.json()["run_id"]
+        detail = client.get(f"/v1/runs/{run_id}", headers=AUTH_HEADER).json()
+        assert detail["status"] == "completed"
+        assert detail["config"]["roles"] == preview["config"]["roles"]
+        assert [row.decision for row in Database().get_decisions(run_id)[:2]] == ["retrieve_miss", "estimate_mvts"]
 
 
 class TestRunLifecycleContract:
