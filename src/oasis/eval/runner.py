@@ -6,6 +6,7 @@ Supports the following currently executable ablation arms:
 3. tce_only
 4. rbe_only
 5. tce_rbe
+6. monitor_only
 
 Operational constraints:
 - Bounded concurrency via asyncio.Semaphore (default 8 per DEPLOYMENT.md).
@@ -23,8 +24,8 @@ import json
 import logging
 import os
 import time
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Lock
 from typing import Any
@@ -55,6 +56,7 @@ from oasis.db.sinks import (
 )
 from oasis.eval.lifecycle import RunCancelled, RunConflict, RunControl, own_run
 from oasis.eval.manifest import run_manifest
+from oasis.eval.monitor import OutputMonitor, Verifier
 from oasis.gateway._hash import hash_request
 from oasis.gateway.fake_llm import FakeLLM
 from oasis.gateway.jsonl_sink import JSONLSink
@@ -78,10 +80,10 @@ DEFAULT_MATRIX_ARMS = (
 )
 _EXECUTABLE_ARMS = frozenset({
     *DEFAULT_MATRIX_ARMS,
+    "monitor_only",
 })
 _UNAVAILABLE_ARMS = {
     "captainagent": "the CaptainAgent baseline adapter is not implemented",
-    "monitor_only": "the RTPM scoring pipeline is not implemented",
     "full": "the RTPM and replacement pipelines are not implemented",
     "oracle": "the oracle team-size sweep is not implemented",
 }
@@ -196,6 +198,7 @@ class RunContext:
     backend_type: type
     adapter: AdapterBase
     use_memory: bool = False
+    monitor_scores: dict[str, float] = field(default_factory=dict)
 
 
 class BenchmarkRunner:
@@ -209,6 +212,7 @@ class BenchmarkRunner:
         spend_ceiling_usd: float = 250.0,
         cache_dir: Path | str | None = None,
         fake_llm: FakeLLM | None = None,
+        verifiers: Mapping[str, Verifier] | None = None,
     ) -> None:
         if mode not in ("live", "replay"):
             raise ValueError(f"Unsupported run mode: {mode!r}; expected 'live' or 'replay'")
@@ -221,6 +225,7 @@ class BenchmarkRunner:
         self.cache_dir = Path(cache_dir or os.environ.get("OASIS_CACHE_DIR", "./artifacts/llm_calls"))
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.fake_llm = fake_llm
+        self.verifiers = dict(verifiers or {})
 
     def _backend_and_sink(
         self, run: RunRecord
@@ -469,12 +474,13 @@ class BenchmarkRunner:
                  if event["action"] == "halt" and event["call_id"] == exc.call_data.get("call_id")),
                 None,
             )
-            # Prefer scored answers. Within each output use its last available
-            # composite in layer order, breaking ties by the latest turn.
-            scores = {
-                row.output_id: row.composite for row in self.db.get_scores_for_run(run_id)
-                if row.composite is not None
-            }
+            # Only complete observations can rank monitored outputs on a halt.
+            scores = context.monitor_scores
+            if arm not in ("monitor_only", "full"):
+                scores = {
+                    row.output_id: row.composite for row in self.db.get_scores_for_run(run_id)
+                    if row.composite is not None
+                }
             outputs = self.db.get_agent_outputs(run_id)
             halt = handle_halt(
                 outputs=[{"output_id": row.output_id, "content": row.content} for row in reversed(outputs)],
@@ -630,6 +636,10 @@ class BenchmarkRunner:
         prior_outputs: list[tuple[str, str]] = []
         step = 0
         task_prompt = context.task.statement
+        monitor = None
+        if context.run.arm in ("monitor_only", "full"):
+            verifier = self.verifiers.get(context.task.verifier_type or "")
+            monitor = OutputMonitor(context, verifier)
 
         def complete_turn(role_name: str, subtask: str | None = None) -> dict[str, Any]:
             control.check_dispatch()
@@ -670,6 +680,7 @@ class BenchmarkRunner:
             return {
                 "agent_id": current_ag_id,
                 "role_slot": role_name,
+                "role_context": system_prompt,
                 "call_id": response["_accounting"]["call_id"],
                 "content": response.get("content", ""),
                 "accounting": response["_accounting"],
@@ -694,6 +705,8 @@ class BenchmarkRunner:
                 step += 1
                 content = event["content"]
                 accounting = event["accounting"]
+                if accounting["purpose"] != "productive" or accounting["call_id"] != event["call_id"]:
+                    raise RuntimeError("Expected a productive call for the yielded output")
                 content_sha = hashlib.sha256(content.encode("utf-8")).hexdigest()
                 prompt_sha = event["prompt_sha"]
                 out_id = str(ulid.ULID())
@@ -713,6 +726,8 @@ class BenchmarkRunner:
                     latency_ms=round(accounting["latency_ms"]),
                 )
                 self.db.insert_agent_output(output_rec)
+                if monitor is not None:
+                    await monitor.observe(output_rec, event["role_context"])
                 prior_outputs.append((role_name, content))
 
         finally:
