@@ -16,7 +16,7 @@ from collections.abc import Callable
 from typing import Any
 
 from oasis.rbe.budget import Budget, BudgetDimension
-from oasis.xai.decision_log import DecisionLog, InMemorySink
+from oasis.xai.decision_log import DecisionLog
 
 # ------------------------------------------------------------------
 # Netra's TCE Interface Contract (Role Semantic Similarity)
@@ -95,7 +95,7 @@ class TeamReducer:
         *,
         similarity_fn: Callable[[Any, Any], float] | None = None,
         merge_fn: Callable[[dict[str, Any], dict[str, Any]], dict[str, Any]] | None = None,
-        decision_log: DecisionLog | None = None,
+        decision_log: DecisionLog,
     ) -> None:
         """Initialise with optional historical per-role token estimates.
 
@@ -111,17 +111,13 @@ class TeamReducer:
             Pluggable role merger function ``merge(role_a, role_b) -> merged_role``.
             Defaults to ``self._default_merge``.
         decision_log:
-            Optional injected :class:`~oasis.xai.decision_log.DecisionLog`
+            Injected :class:`~oasis.xai.decision_log.DecisionLog`
             for recording FR-24 reduction decisions.
         """
         self._estimates = per_role_token_estimates or {}
         self._similarity_fn = similarity_fn or default_role_similarity
         self._merge_fn = merge_fn or self._default_merge
-        self._decision_log = (
-            decision_log
-            if decision_log is not None
-            else DecisionLog(run_id="", sink=InMemorySink())
-        )
+        self._decision_log = decision_log
 
     @property
     def decision_log(self) -> DecisionLog:
@@ -289,8 +285,7 @@ class TeamReducer:
         budget:
             :class:`~oasis.rbe.budget.Budget` or matching dict.
         decision_log:
-            Optional per-call :class:`~oasis.xai.decision_log.DecisionLog`
-            override for recording FR-24 reduction decisions.
+            Optional identity check against the reducer's injected decision log.
 
         Returns
         -------
@@ -304,7 +299,10 @@ class TeamReducer:
         BudgetInfeasibleError
             If even after all possible reductions, the team cannot satisfy the budget.
         """
-        active_log = decision_log if decision_log is not None else self._decision_log
+        if decision_log is not None and decision_log is not self._decision_log:
+            raise ValueError("The reducer must use the same decision log throughout a run")
+        active_log = self._decision_log
+        active_log.require_open()
         b = self._ensure_budget(budget)
         current_team = [dict(r) for r in team]
         reduction_log: list[dict[str, Any]] = []

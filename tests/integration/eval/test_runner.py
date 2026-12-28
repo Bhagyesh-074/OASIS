@@ -27,6 +27,7 @@ from oasis.gateway.jsonl_sink import JSONLSink
 from oasis.gateway.litellm_hooks import Gateway
 from oasis.rbe.budget import Budget
 from oasis.tce.types import Estimate, SubScores
+from oasis.xai.decision_log import DecisionLog
 
 
 @pytest.fixture
@@ -251,7 +252,17 @@ async def test_smoke_matrix_execution(runner_env: tuple[Database, BenchmarkRunne
         assert r.total_tokens > 0
         assert r.wall_ms is not None
 
+    all_calls: set[str] = set()
+    reopened = Database(db.db_path)
     for run in results:
+        history = reopened.get_decisions(run.run_id)
+        admissions = [row for row in history if row.decision.startswith("admit_")]
+        calls = [json.loads(row.inputs_json)["call_id"] for row in admissions]
+        events = reopened.get_budget_events(run.run_id)
+        assert calls and calls == [event.call_id for event in events]
+        assert all(row.run_id == run.run_id and row.justification.strip() for row in history)
+        assert len(set(calls)) == len(calls) and not all_calls.intersection(calls)
+        all_calls.update(calls)
         assert db.get_replacement_events(run.run_id) == []
         assert run.quality_composite is None
 
@@ -360,10 +371,10 @@ async def test_tce_arm_uses_configured_estimator_and_persists_run_decision(
     )
     db.insert_task(task)
 
-    def estimate(statement: str, domain: str) -> Estimate:
+    def estimate(statement: str, domain: str, *, decision_log: DecisionLog) -> Estimate:
         assert statement == task.statement
         assert domain == task.domain
-        return Estimate(
+        result = Estimate(
             mvts=8,
             subscores=SubScores(subtask_count=3, skill_clusters=2, dep_density=0.5),
             weights={"subtask_count": 0.4, "skill_clusters": 0.4, "dep_density": 0.2},
@@ -376,6 +387,9 @@ async def test_tce_arm_uses_configured_estimator_and_persists_run_decision(
             justification="MVTS=8 from the configured estimator",
             latency_ms=1.0,
         )
+
+        decision_log.record("TCE", "estimate_mvts", result.model_dump(mode="json"), result.justification)
+        return result
 
     monkeypatch.setattr("oasis.eval.runner.estimate_complexity", estimate)
 

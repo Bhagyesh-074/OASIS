@@ -12,6 +12,7 @@ from oasis.rbe.admission import (
     check_spend_ceiling,
 )
 from oasis.rbe.budget import Budget, BudgetState
+from oasis.xai.decision_log import DecisionLog, InMemorySink
 
 
 class TestGlobalKillSwitchPureCalculations:
@@ -19,29 +20,31 @@ class TestGlobalKillSwitchPureCalculations:
 
     def test_check_kill_switch_strictly_at_and_above_120_percent(self) -> None:
         """check_kill_switch() returns True only at/above 120% of given ceiling and False below it."""
+        log = DecisionLog("test-run", InMemorySink())
         ceiling = 250.0  # e.g. OASIS_SPEND_CEILING_USD
 
         # Below 120% (ceiling * 1.2 = 300.0)
-        assert check_kill_switch(0.0, ceiling) is False
-        assert check_kill_switch(249.99, ceiling) is False
-        assert check_kill_switch(250.0, ceiling) is False
-        assert check_kill_switch(299.99, ceiling) is False
+        assert check_kill_switch(0.0, ceiling, decision_log=log) is False
+        assert check_kill_switch(249.99, ceiling, decision_log=log) is False
+        assert check_kill_switch(250.0, ceiling, decision_log=log) is False
+        assert check_kill_switch(299.99, ceiling, decision_log=log) is False
 
         # At exactly 120%
-        assert check_kill_switch(300.0, ceiling) is True
+        assert check_kill_switch(300.0, ceiling, decision_log=log) is True
 
         # Above 120%
-        assert check_kill_switch(300.01, ceiling) is True
-        assert check_kill_switch(500.0, ceiling) is True
+        assert check_kill_switch(300.01, ceiling, decision_log=log) is True
+        assert check_kill_switch(500.0, ceiling, decision_log=log) is True
 
     def test_check_spend_ceiling_at_100_percent(self) -> None:
         """check_spend_ceiling() returns True at/above 100% of ceiling to block run creation."""
+        log = DecisionLog("test-run", InMemorySink())
         ceiling = 250.0
 
-        assert check_spend_ceiling(100.0, ceiling) is False
-        assert check_spend_ceiling(249.99, ceiling) is False
-        assert check_spend_ceiling(250.0, ceiling) is True
-        assert check_spend_ceiling(251.0, ceiling) is True
+        assert check_spend_ceiling(100.0, ceiling, decision_log=log) is False
+        assert check_spend_ceiling(249.99, ceiling, decision_log=log) is False
+        assert check_spend_ceiling(250.0, ceiling, decision_log=log) is True
+        assert check_spend_ceiling(251.0, ceiling, decision_log=log) is True
 
 
 class TestPerRunHardCeiling:
@@ -61,7 +64,9 @@ class TestPerRunHardCeiling:
         state.record(tokens=1000, cost_usd=1.99, calls=1)
 
         # per_run_max_cost_usd is set to $2.00
-        controller = AdmissionController(state, per_run_max_cost_usd=2.00)
+        controller = AdmissionController(
+            state, per_run_max_cost_usd=2.00, decision_log=DecisionLog("test-run", InMemorySink()),
+        )
 
         # Next call projects $0.05 spend -> total would be $2.04 > $2.00 limit
         call_data = {
@@ -93,7 +98,7 @@ class TestPerRunHardCeiling:
         state = BudgetState(budget)
         state.record(tokens=1000, cost_usd=1.50, calls=1)
 
-        controller = AdmissionController(state)
+        controller = AdmissionController(state, decision_log=DecisionLog("test-run", InMemorySink()))
         call_data = {
             "model": "gpt-4o-2024-08-06",
             "messages": [{"role": "user", "content": "next call"}],

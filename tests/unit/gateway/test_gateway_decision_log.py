@@ -49,7 +49,6 @@ class TestGatewayDecisionLog:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", DeprecationWarning)
             clear_decision_log()
-            shim_log = get_decision_log()
 
         run_id = "run-gw-shared-1"
         xai_sink = InMemorySink()
@@ -170,7 +169,8 @@ class TestGatewayDecisionLog:
         assert_all_justified(records)
 
         # Nothing landed in the deprecated global shim log
-        assert len(shim_log) == 0
+        with pytest.warns(DeprecationWarning):
+            assert get_decision_log() == []
         # Sealing does NOT happen inside Gateway
         assert not decision_log.sealed
 
@@ -232,6 +232,22 @@ class TestGatewayDecisionLog:
         assert state.calls == 1
         assert len(jsonl_path.read_text(encoding="utf-8").strip().splitlines()) == 1
         assert len(xai_sink.records) == 1
+
+    def test_reject_split_history_and_conflicting_run_id(self, tmp_path: Path) -> None:
+        from oasis.rbe.admission import AdmissionController
+
+        log = DecisionLog("run-a", InMemorySink())
+        other = DecisionLog("run-a", InMemorySink())
+        budget = Budget(max_tokens=10000, max_cost_usd=1, max_wall_seconds=60, max_calls=5)
+        controller = AdmissionController(BudgetState(budget), decision_log=other)
+        sink = JSONLSink(tmp_path / "calls.jsonl")
+        fake = FakeLLM()
+        with pytest.raises(ValueError, match="same decision log"):
+            Gateway(sink=sink, llm=fake, decision_log=log, admission_controller=controller)
+        gw = Gateway(sink=sink, llm=fake, decision_log=log)
+        with pytest.raises(ValueError, match="Run ID"):
+            gw.call(model=MODEL, messages=[], run_id="run-b")
+        assert fake.call_count == 0 and gw.call_count == 0
 
     def test_pre_call_hook_forwards_optional_decision_log(self) -> None:
         """Standalone pre_call_hook forwards injected decision_log to AdmissionController."""

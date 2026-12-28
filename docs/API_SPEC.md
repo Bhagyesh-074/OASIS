@@ -45,7 +45,7 @@ POST /v1/estimate — complexity only, no side effects.
   "justification": "…", "latency_ms": 63 }
 ```
 
-POST /v1/plan — memory lookup, estimation and pre-execution enforcement; returns the configuration that would be spawned.
+POST /v1/plan — memory lookup, estimation and pre-execution enforcement; returns the configuration that would be spawned. The response includes decisions for this preview, associated with the configuration ID. A preview creates no run.
 
 ```
 // request

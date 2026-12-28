@@ -21,17 +21,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from oasis.rbe.budget import BudgetDimension, BudgetState
-from oasis.xai.decision_log import DecisionLog, InMemorySink
-
-
-def _resolve_decision_log(
-    decision_log: DecisionLog | None,
-    run_id: str = "",
-) -> DecisionLog:
-    """Return *decision_log* if provided, otherwise a fresh ephemeral DecisionLog."""
-    if decision_log is not None:
-        return decision_log
-    return DecisionLog(run_id=run_id, sink=InMemorySink())
+from oasis.xai.decision_log import DecisionLog
 
 # ------------------------------------------------------------------
 # Dimension and Action constants matching DATABASE.md
@@ -157,8 +147,8 @@ def check_kill_switch(
     ceiling_usd: float,
     *,
     kill_multiplier: float = 1.2,
-    decision_log: DecisionLog | None = None,
-    run_id: str = "",
+    decision_log: DecisionLog,
+    run_id: str | None = None,
 ) -> bool:
     """NFR-3 global kill switch: True if cumulative spend reaches or exceeds 120% of ceiling.
 
@@ -166,8 +156,8 @@ def check_kill_switch(
     """
     is_killed = float(cumulative_spend_usd) >= (float(ceiling_usd) * float(kill_multiplier))
     if is_killed:
-        log = _resolve_decision_log(decision_log, run_id=run_id)
-        log.record(
+        decision_log.require_run(run_id)
+        decision_log.record(
             component="RBE",
             decision="global_kill_switch_halt",
             inputs={
@@ -187,8 +177,8 @@ def check_spend_ceiling(
     cumulative_spend_usd: float,
     ceiling_usd: float,
     *,
-    decision_log: DecisionLog | None = None,
-    run_id: str = "",
+    decision_log: DecisionLog,
+    run_id: str | None = None,
 ) -> bool:
     """NFR-3 ceiling check: True if cumulative spend reaches or exceeds 100% of ceiling.
 
@@ -196,8 +186,8 @@ def check_spend_ceiling(
     """
     is_reached = float(cumulative_spend_usd) >= float(ceiling_usd)
     if is_reached:
-        log = _resolve_decision_log(decision_log, run_id=run_id)
-        log.record(
+        decision_log.require_run(run_id)
+        decision_log.record(
             component="RBE",
             decision="spend_ceiling_reached",
             inputs={
@@ -328,11 +318,11 @@ def admission_check(
 def handle_halt(
     outputs: list[Any] | None = None,
     *,
-    run_id: str = "",
+    run_id: str | None = None,
     budget_event: dict[str, Any] | None = None,
     quality_fn: Callable[[Any], float] | None = None,
     halt_reason: str | None = None,
-    decision_log: DecisionLog | None = None,
+    decision_log: DecisionLog,
 ) -> dict[str, Any]:
     """Terminate with status 'halted_budget' and return the best output produced so far (FR-8).
 
@@ -351,7 +341,7 @@ def handle_halt(
     halt_reason:
         Optional human-readable explanation.
     decision_log:
-        Optional injected :class:`~oasis.xai.decision_log.DecisionLog`.
+        Injected :class:`~oasis.xai.decision_log.DecisionLog`.
 
     Returns
     -------
@@ -376,8 +366,8 @@ def handle_halt(
     if not reason:
         reason = "Budget exhausted (FR-8)"
 
-    log = _resolve_decision_log(decision_log, run_id=run_id)
-    log.record(
+    run_id = decision_log.require_run(run_id)
+    decision_log.record(
         component="RBE",
         decision="run_halt",
         inputs={
@@ -409,9 +399,9 @@ class AdmissionController:
         self,
         budget_state: Any,
         *,
-        run_id: str = "",
+        run_id: str | None = None,
         per_run_max_cost_usd: float | None = None,
-        decision_log: DecisionLog | None = None,
+        decision_log: DecisionLog,
     ) -> None:
         """Bind this controller to a live budget state.
 
@@ -421,18 +411,18 @@ class AdmissionController:
             A :class:`~oasis.rbe.budget.BudgetState` tracking
             consumption for the current run.
         run_id:
-            Optional run identifier associated with this controller.
+            Optional identity check against the injected log.
         per_run_max_cost_usd:
             Optional hard per-run cost ceiling in USD (NFR-3). If None,
             reads OASIS_PER_RUN_MAX_COST_USD from environment if set.
         decision_log:
-            Optional injected :class:`~oasis.xai.decision_log.DecisionLog`
+            Injected :class:`~oasis.xai.decision_log.DecisionLog`
             for recording FR-24 admission and handoff decisions.
         """
         self._budget_state = budget_state
-        self._run_id = run_id
+        decision_log.require_run(run_id)
         self._per_run_max_cost_usd = per_run_max_cost_usd
-        self._decision_log = _resolve_decision_log(decision_log, run_id=run_id)
+        self._decision_log = decision_log
         self._step: int = 0
         self._events: list[dict[str, Any]] = []
 
@@ -503,9 +493,8 @@ class AdmissionController:
         else:
             model_after = model_before
 
-        run_id = call_data.get("run_id") or self._run_id or "default-run"
+        run_id = self._decision_log.require_run(call_data.get("run_id"))
         step = call_data.get("step", self._step)
-        self._step = step + 1
 
         # Calculate remaining for the binding dimension
         if hasattr(self._budget_state, "remaining"):
@@ -535,7 +524,6 @@ class AdmissionController:
             "justification": justification,
             "created_at": datetime.now(UTC).isoformat(),
         }
-        self._events.append(event)
 
         # FR-24: Every automated decision writes to decision_log
         self._decision_log.record(
@@ -544,6 +532,7 @@ class AdmissionController:
             inputs={
                 "model": model_before,
                 "call_id": event["call_id"],
+                "event_id": event["event_id"],
                 "dimension": dim,
                 "projected": float(projected.get(dim, 0.0)),
                 "remaining": remaining_val,
@@ -553,6 +542,8 @@ class AdmissionController:
             justification=justification,
         )
 
+        self._step = step + 1
+        self._events.append(event)
         return verdict
 
     def request_handoff_budget(
@@ -580,6 +571,7 @@ class AdmissionController:
         -------
         bool
         """
+        self._decision_log.require_open()
         if hasattr(self._budget_state, "remaining"):
             rem_tokens = self._budget_state.remaining(BudgetDimension.MAX_TOKENS)
             rem_cost = self._budget_state.remaining(BudgetDimension.MAX_COST_USD)
@@ -590,12 +582,6 @@ class AdmissionController:
             return False
 
         if rem_tokens >= estimated_tokens and rem_cost >= estimated_cost_usd:
-            # Record reservation as consumption
-            if hasattr(self._budget_state, "record"):
-                self._budget_state.record(
-                    tokens=estimated_tokens,
-                    cost_usd=estimated_cost_usd,
-                )
             self._decision_log.record(
                 component="RBE",
                 decision="handoff_budget_granted",
@@ -609,6 +595,8 @@ class AdmissionController:
                     f"{estimated_tokens} tokens and ${estimated_cost_usd:.4f} allocated for replacement."
                 ),
             )
+            if hasattr(self._budget_state, "record"):
+                self._budget_state.record(tokens=estimated_tokens, cost_usd=estimated_cost_usd)
             return True
 
         self._decision_log.record(

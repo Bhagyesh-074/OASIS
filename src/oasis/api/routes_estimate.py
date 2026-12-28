@@ -12,6 +12,7 @@ import yaml
 from fastapi import APIRouter, HTTPException
 
 from oasis.api.schemas import (
+    DecisionRecordResponse,
     EnforcementProjectionModel,
     EnforcementResultModel,
     EstimateRequest,
@@ -26,6 +27,7 @@ from oasis.api.schemas import (
 from oasis.db.models import Database
 from oasis.rbe.budget import Budget
 from oasis.rbe.reducer import BudgetInfeasibleError, TeamReducer
+from oasis.xai.decision_log import DecisionLog, InMemorySink
 
 router = APIRouter(tags=["Estimation & Planning"])
 
@@ -133,13 +135,14 @@ def plan_team(req: PlanRequest) -> PlanResponse:
     # 2. Team Generation (either from memory or TCE estimate)
     roles: list[dict[str, Any]] = []
     origin: Literal["estimator", "memory", "baseline", "oracle"] = (
-        "memory" if seed_config else "estimator"
+        "memory" if seed_config and "roles" in seed_config else "estimator"
     )
 
     if seed_config and "roles" in seed_config:
         roles = list(seed_config["roles"])
         justification = f"Seeded from memory ({memory_hit.mem_id if memory_hit else ''})"
     else:
+        memory_hit = None
         mvts, _, _, justification = _estimate_mvts(req.statement, req.domain)
         role_names = ["researcher", "analyst", "planner", "executor", "reviewer", "synthesizer", "editor", "verifier"]
         for i in range(mvts):
@@ -162,7 +165,19 @@ def plan_team(req: PlanRequest) -> PlanResponse:
         max_wall_seconds=req.budget.max_wall_seconds,
         max_calls=req.budget.max_calls,
     )
-    reducer = TeamReducer()
+    # A preview has no run. Return its decisions with the proposed configuration.
+    config_id = str(ulid.ULID())
+    history = InMemorySink()
+    preview_log = DecisionLog(config_id, history)
+    if req.use_memory:
+        preview_log.record(
+            "CM", "memory_hit" if memory_hit else "memory_miss",
+            {"domain": req.domain, "mem_id": memory_hit.mem_id if memory_hit else None},
+            justification if memory_hit else "No eligible memory entry met the quality threshold.",
+        )
+    if origin == "estimator":
+        preview_log.record("TCE", "estimate_mvts", {"mvts": len(roles), "domain": req.domain}, justification)
+    reducer = TeamReducer(decision_log=preview_log)
 
     try:
         reduced_team, reduction_log = reducer.reduce(roles, rbe_budget)
@@ -205,7 +220,7 @@ def plan_team(req: PlanRequest) -> PlanResponse:
 
     final_roles = [RoleConfigModel(**r) for r in reduced_team]
     config_model = TeamConfigModel(
-        config_id=str(ulid.ULID()),
+        config_id=config_id,
         team_size=len(reduced_team),
         origin=origin,
         topology="hub_and_spoke",
@@ -213,7 +228,15 @@ def plan_team(req: PlanRequest) -> PlanResponse:
         justification=justification,
     )
 
+    preview_log.seal()
     return PlanResponse(
+        decisions=[
+            DecisionRecordResponse(
+                decision_id=row.decision_id, ts=row.created_at, component=row.component,
+                decision=row.decision, inputs=row.inputs, justification=row.justification,
+            )
+            for row in history.records
+        ],
         config=config_model,
         memory_hit=memory_hit,
         enforcement=enforcement_result,

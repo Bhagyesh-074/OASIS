@@ -59,7 +59,7 @@ class TestSupervisionAccounting:
             sink=sink,
             llm=fake,
             budget_state=state,
-            decision_log=DecisionLog(run_id="", sink=InMemorySink()),
+            decision_log=DecisionLog(run_id="test-run", sink=InMemorySink()),
         )
 
         # Call 1: productive
@@ -107,7 +107,7 @@ class TestSupervisionAccounting:
             sink=sink,
             llm=fake,
             budget_state=state,
-            decision_log=DecisionLog(run_id="", sink=InMemorySink()),
+            decision_log=DecisionLog(run_id="test-run", sink=InMemorySink()),
         )
 
         # Call 1 consumes the only call allowed in budget
@@ -133,7 +133,7 @@ class TestSupervisionAccounting:
         state = BudgetState(budget)
         state.record(tokens=100, cost_usd=0.01, calls=1)
 
-        controller = AdmissionController(state)
+        controller = AdmissionController(state, decision_log=DecisionLog("test-run", InMemorySink()))
         # Check productive
         verdict_prod = controller.check({
             "model": "gpt-4o-2024-08-06",
@@ -155,7 +155,7 @@ class TestSupervisionAccounting:
         gw = Gateway(
             sink=sink,
             llm=FakeLLM(),
-            decision_log=DecisionLog(run_id="", sink=InMemorySink()),
+            decision_log=DecisionLog(run_id="test-run", sink=InMemorySink()),
         )
         with pytest.raises(ValueError, match="Invalid purpose"):
             gw.call(

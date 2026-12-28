@@ -45,7 +45,7 @@ class TestCallCountReconciliation:
             sink=sink,
             llm=fake,
             budget_state=budget_state,
-            decision_log=DecisionLog(run_id="", sink=InMemorySink()),
+            decision_log=DecisionLog(run_id="test-run", sink=InMemorySink()),
         )
 
         for _ in range(3):
@@ -84,7 +84,7 @@ class TestAccountingReconciliation:
             sink=sink,
             llm=fake,
             budget_state=budget_state,
-            decision_log=DecisionLog(run_id="", sink=InMemorySink()),
+            decision_log=DecisionLog(run_id="test-run", sink=InMemorySink()),
         )
         gw.call(model="gpt-4o", messages=[{"role": "user", "content": "a"}])
         gw.call(model="gpt-4o", messages=[{"role": "user", "content": "b"}])
@@ -118,7 +118,7 @@ class TestAccountingReconciliation:
             sink=sink,
             llm=fake,
             budget_state=budget_state,
-            decision_log=DecisionLog(run_id="", sink=InMemorySink()),
+            decision_log=DecisionLog(run_id="test-run", sink=InMemorySink()),
         )
         gw.call(
             model="gpt-4o",

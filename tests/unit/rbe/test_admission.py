@@ -11,6 +11,7 @@ from oasis.rbe.admission import (
     project_call_cost,
 )
 from oasis.rbe.budget import Budget, BudgetState
+from oasis.xai.decision_log import DecisionLog, InMemorySink
 
 
 class TestAdmissionBoundaries:
@@ -125,7 +126,7 @@ class TestBudgetEventSchemaCompliance:
             max_calls=10,
         )
         state = BudgetState(budget)
-        controller = AdmissionController(state, run_id="run-xyz")
+        controller = AdmissionController(state, decision_log=DecisionLog("run-xyz", InMemorySink()))
 
         controller.check({
             "model": "gpt-4o",
@@ -167,7 +168,7 @@ class TestHandleHalt:
     """Test FR-8 handle_halt returns best output without raising errors."""
 
     def test_empty_outputs(self) -> None:
-        result = handle_halt([], run_id="run-1")
+        result = handle_halt([], run_id="run-1", decision_log=DecisionLog("run-1", InMemorySink()))
         assert result["status"] == "halted_budget"
         assert result["best_output"] is None
         assert result["outputs_count"] == 0
@@ -178,13 +179,13 @@ class TestHandleHalt:
             {"text": "draft 2", "score": 0.95},
             {"text": "draft 3", "score": 0.4},
         ]
-        result = handle_halt(outputs, run_id="run-2")
+        result = handle_halt(outputs, run_id="run-2", decision_log=DecisionLog("run-2", InMemorySink()))
         assert result["status"] == "halted_budget"
         assert result["best_output"] == {"text": "draft 2", "score": 0.95}
         assert result["outputs_count"] == 3
 
     def test_outputs_with_custom_quality_fn(self) -> None:
         outputs = ["apple", "watermelon", "fig"]
-        result = handle_halt(outputs, quality_fn=lambda x: len(x))
+        result = handle_halt(outputs, quality_fn=lambda x: len(x), decision_log=DecisionLog("test-run", InMemorySink()))
         assert result["status"] == "halted_budget"
         assert result["best_output"] == "watermelon"

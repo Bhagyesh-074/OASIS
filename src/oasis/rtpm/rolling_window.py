@@ -69,6 +69,10 @@ class RollingWindow:
         self._windows: dict[str, deque[_WindowEntry]] = {}
         self._flagged: dict[str, bool] = {}
 
+    @property
+    def decision_log(self) -> DecisionLog:
+        return self._decision_log
+
     def add(
         self,
         agent_id: str,
@@ -103,6 +107,7 @@ class RollingWindow:
         RuntimeError
             If a flag occurs while the injected ``decision_log`` is sealed.
         """
+        self._decision_log.require_open()
         if not isinstance(agent_id, str) or not agent_id.strip():
             raise ValueError("agent_id must not be blank")
         if isinstance(composite, bool) or not isinstance(composite, (int, float)):

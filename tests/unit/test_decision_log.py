@@ -131,7 +131,8 @@ class TestInMemorySink:
         )
         sink.write(rec)
         assert len(sink.records) == 1
-        assert sink.records[0] is rec
+        assert sink.records[0] == rec
+        assert sink.records[0] is not rec
 
     def test_records_returns_copy(self) -> None:
         """Mutating the returned list does not affect the internal buffer."""
@@ -212,7 +213,8 @@ class TestDecisionLogRecord:
             justification="Complexity computed",
         )
         assert len(sink.records) == 1
-        assert sink.records[0] is rec
+        assert sink.records[0] == rec
+        assert sink.records[0] is not rec
 
     def test_all_valid_components_accepted(self) -> None:
         """Every component in VALID_COMPONENTS is accepted."""
@@ -493,3 +495,21 @@ class TestValidComponents:
     def test_frozen(self) -> None:
         """VALID_COMPONENTS is immutable."""
         assert isinstance(VALID_COMPONENTS, frozenset)
+
+
+def test_nested_snapshots_survive_mutations_after_sealing() -> None:
+    log, sink = _make_log()
+    inputs = {"nested": [{"value": 1}]}
+    record = log.record("TCE", "estimate_mvts", inputs, "One subtask")
+    before = sink.records
+    log.seal()
+    inputs["nested"][0]["value"] = 2
+    record.inputs["nested"][0]["value"] = 3
+    before[0].inputs["nested"][0]["value"] = 4
+    assert sink.records[0].inputs == {"nested": [{"value": 1}]}
+
+
+@pytest.mark.parametrize("run_id", ["", "  "])
+def test_reject_blank_run_identity(run_id: str) -> None:
+    with pytest.raises(ValueError, match="run ID"):
+        DecisionLog(run_id, InMemorySink())

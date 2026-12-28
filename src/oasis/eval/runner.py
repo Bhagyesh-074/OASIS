@@ -40,7 +40,6 @@ from oasis.db.models import (
     AgentOutputRecord,
     BudgetEventRecord,
     Database,
-    DecisionLogRecord,
     RunRecord,
     TaskRecord,
     TeamConfigRecord,
@@ -218,9 +217,11 @@ class BenchmarkRunner:
         budget: Budget,
         run_id: str | None = None,
         *,
-        decision_log: DecisionLog | None = None,
+        decision_log: DecisionLog,
     ) -> tuple[list[dict[str, Any]], str, list[dict[str, Any]]]:
         """Configure team roles and pre-execution reductions for the chosen arm."""
+        decision_log.require_run(run_id)
+        decision_log.require_open()
         all_roles = [
             "researcher",
             "analyst",
@@ -254,18 +255,8 @@ class BenchmarkRunner:
             ]
         elif arm in ("tce_only", "tce_rbe", "full"):
             origin = "estimator"
-            estimate_result = estimate_complexity(task.statement, domain=task.domain)
+            estimate_result = estimate_complexity(task.statement, domain=task.domain, decision_log=decision_log)
             mvts = estimate_result.mvts
-            if run_id is not None:
-                self.db.insert_decision(
-                    DecisionLogRecord(
-                        run_id=run_id,
-                        component="TCE",
-                        decision="estimate_mvts",
-                        inputs_json=estimate_result.model_dump(mode="json"),
-                        justification=estimate_result.justification,
-                    )
-                )
             for i in range(mvts):
                 roles.append({
                     "role": all_roles[i % len(all_roles)],
@@ -298,7 +289,10 @@ class BenchmarkRunner:
             try:
                 roles, reductions = reducer.reduce(roles, budget)
             except BudgetInfeasibleError:
-                # Keep single role if infeasible
+                decision_log.record(
+                    "RBE", "fallback_single_role", {"role": roles[0]["role"]},
+                    "The projected team exceeds the budget. Keep one role for runtime admission.",
+                )
                 roles = roles[:1]
 
         return roles, origin, reductions
@@ -324,7 +318,7 @@ class BenchmarkRunner:
                 f"Cannot execute arm {arm!r}: {_UNAVAILABLE_ARMS[arm]}"
             )
 
-        run_id = run_id or str(ulid.ULID())
+        run_id = str(ulid.ULID()) if run_id is None else run_id
         run_budget = budget or load_budget_profile("moderate")
 
         with own_run(self.db, run_id) as control:
@@ -333,10 +327,11 @@ class BenchmarkRunner:
                 return existing
             if existing is not None and existing.status != "queued":
                 raise ValueError(f"Run {run_id!r} cannot start from status {existing.status!r}")
+            decision_log = DecisionLog(run_id, SQLiteDecisionSink(self.db, run_id))
             try:
                 worker = asyncio.create_task(self._execute_run(
                     task, arm, seed, run_budget, framework, job_id, run_id, control, existing,
-                    retry_of_run_id, replay_session_id,
+                    retry_of_run_id, replay_session_id, decision_log,
                 ))
                 try:
                     return await asyncio.shield(worker)
@@ -353,6 +348,8 @@ class BenchmarkRunner:
                     ):
                         broadcast_run_event(run_id, "run_completed", {"run_id": run_id, "status": status})
                 raise
+            finally:
+                decision_log.seal()
 
     async def _execute_run(
         self,
@@ -367,6 +364,7 @@ class BenchmarkRunner:
         existing: RunRecord | None,
         retry_of_run_id: str | None,
         replay_session_id: str | None,
+        decision_log: DecisionLog,
     ) -> RunRecord:
         budget_state = BudgetState(run_budget)
 
@@ -398,9 +396,14 @@ class BenchmarkRunner:
         elif not self.db.update_run_status(run_id, status="running", manifest=run_manifest(existing)):
             raise ValueError(f"Run {run_id!r} is no longer queued")
 
-        if control.cancelled.is_set() or self.db.get_cumulative_spend() >= self.spend_ceiling_usd:
+        from oasis.rbe.admission import check_spend_ceiling
+
+        if control.cancelled.is_set() or check_spend_ceiling(
+            self.db.get_cumulative_spend(), self.spend_ceiling_usd, decision_log=decision_log,
+        ):
             with control.lock:
                 status = "cancelled" if control.cancelled.is_set() else "failed"
+                decision_log.seal()
                 detail = "Cancelled by user request" if status == "cancelled" else "global_spend_limit"
                 self.db.update_run_status(run_id, status, status_detail=detail)
             broadcast_run_event(run_id, "run_completed", {"run_id": run_id, "status": status})
@@ -408,7 +411,6 @@ class BenchmarkRunner:
             assert final_run is not None
             return final_run
 
-        decision_log = DecisionLog(run_id, SQLiteDecisionSink(self.db, run_id))
         try:
             roles, origin, _reductions = self.prepare_team_roles(
                 task,

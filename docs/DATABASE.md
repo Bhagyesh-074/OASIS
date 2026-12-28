@@ -9,6 +9,8 @@ The numbered migrations in `src/oasis/db/schema` define the executable schema. V
 
 The runner and API record a versioned manifest with attempt identity, budget, seed, configuration hashes, configured models, Python and dependency versions, lock hash and Git revision. Finalization records observed model identifiers and temperatures keyed by agent ID with the totals. The budget is a JSON object for queued and direct runs. Packaged builds can supply `OASIS_GIT_COMMIT`. Unavailable metadata is recorded as null. CLI reproduction requires a clean checkout.
 
+The runner owns a single decision log per run. TCE, RBE and the Gateway share it. Monitoring, replacement and memory receive the same log when invoked. The log snapshots JSON inputs at write time and rejects writes after sealing. Read the current history using the run ID. A preview returns its own decisions with the proposed configuration.
+
 The SQLite sinks in `oasis.db.sinks` bind writes to a run. Memory reads span runs for retrieval. Version 4 adds a retirement flag. Resetting the shared store retires active entries across runs and preserves historical team references. Embeddings use little-endian float32 values and must share a model and dimension. A duplicate output and layer raises `DuplicateLayerScoreError` in the score sink.
 
 ```sql

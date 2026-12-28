@@ -26,8 +26,10 @@ from __future__ import annotations
 import json
 import uuid
 from collections.abc import Callable, Sequence
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from threading import Lock
 from typing import Any, Protocol, runtime_checkable
 
 # Valid components per DATABASE.md CHECK constraint.
@@ -113,12 +115,12 @@ class InMemorySink:
         record : DecisionRecord
             Validated decision record.
         """
-        self._records.append(record)
+        self._records.append(deepcopy(record))
 
     @property
     def records(self) -> list[DecisionRecord]:
-        """Return a shallow copy of all buffered records."""
-        return list(self._records)
+        """Return independent snapshots of all buffered records."""
+        return deepcopy(self._records)
 
     def clear(self) -> None:
         """Clear the in-memory buffer."""
@@ -153,6 +155,9 @@ class DecisionLog:
         clock: Callable[[], str] | None = None,
         id_factory: Callable[[], str] | None = None,
     ) -> None:
+        if not isinstance(run_id, str) or not run_id.strip():
+            raise ValueError("DecisionLog requires a non-blank run ID")
+        self._lock = Lock()
         self._run_id = run_id
         self._sink = sink
         self._clock: Callable[[], str] = clock or (
@@ -163,7 +168,19 @@ class DecisionLog:
         )
         self._sealed = False
 
-    # -- public API --------------------------------------------------------
+    @property
+    def run_id(self) -> str:
+        return self._run_id
+
+    def require_run(self, run_id: str | None) -> str:
+        """Use the log identity and reject conflicting explicit identifiers."""
+        if run_id is not None and run_id != self.run_id:
+            raise ValueError("Run ID does not match the decision log")
+        return self.run_id
+
+    def require_open(self) -> None:
+        if self._sealed:
+            raise RuntimeError("Decision log is sealed; no further records may be written")
 
     def record(
         self,
@@ -204,10 +221,7 @@ class DecisionLog:
         TypeError
             If *inputs* cannot be serialised to JSON.
         """
-        if self._sealed:
-            raise RuntimeError(
-                "Decision log is sealed; no further records may be written"
-            )
+        self.require_open()
 
         # --- validate component ---
         if component not in VALID_COMPONENTS:
@@ -232,22 +246,26 @@ class DecisionLog:
         # valid JSON per RFC 8259, even though Python's encoder accepts them
         # by default.
         try:
-            json.dumps(inputs, allow_nan=False)
+            snapshot = json.loads(json.dumps(inputs, allow_nan=False))
         except (TypeError, ValueError, OverflowError) as exc:
             raise TypeError(
                 f"Inputs must be JSON-serialisable: {exc}"
             ) from exc
 
-        rec = DecisionRecord(
-            decision_id=self._id_factory(),
-            run_id=self._run_id,
-            component=component,
-            decision=decision,
-            inputs=dict(inputs),  # shallow copy to prevent caller mutation
-            justification=justification,
-            created_at=self._clock(),
-        )
-        self._sink.write(rec)
+        if not isinstance(snapshot, dict):
+            raise TypeError("Decision inputs must be a JSON object")
+        with self._lock:
+            self.require_open()
+            rec = DecisionRecord(
+                decision_id=self._id_factory(),
+                run_id=self._run_id,
+                component=component,
+                decision=decision,
+                inputs=snapshot,
+                justification=justification,
+                created_at=self._clock(),
+            )
+            self._sink.write(rec)
         return rec
 
     def seal(self) -> None:
@@ -257,7 +275,8 @@ class DecisionLog:
         Sealing is idempotent — calling ``seal()`` on an already-sealed log
         is a no-op.
         """
-        self._sealed = True
+        with self._lock:
+            self._sealed = True
 
     @property
     def sealed(self) -> bool:

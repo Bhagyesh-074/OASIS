@@ -83,6 +83,7 @@ def should_escalate(
     RuntimeError
         If *decision_log* is already sealed.
     """
+    decision_log.require_open()
     if isinstance(l1_score, bool) or not isinstance(l1_score, (int, float)):
         raise TypeError(f"l1_score must be numeric, got {type(l1_score).__name__}")
     score = float(l1_score)

@@ -8,7 +8,6 @@ from typing import Any
 import pytest
 import yaml  # type: ignore[import-untyped]
 
-from oasis.rbe.decision_log_client import clear_decision_log, get_decision_log
 from oasis.tce.config import load_complexity_config
 from oasis.tce.heuristic import (
     _extract_role_text,
@@ -25,6 +24,7 @@ from oasis.tce.heuristic import (
     split_statement,
 )
 from oasis.tce.types import Estimate, SubScores, WeightedContribution
+from oasis.xai.decision_log import DecisionLog, InMemorySink
 
 
 @pytest.fixture(autouse=True)
@@ -214,12 +214,13 @@ def test_estimate_schema_and_contributions_sum() -> None:
 
 def test_estimate_decision_logging() -> None:
     """FR-24: Every estimate writes a decision-log record with component='TCE'."""
-    clear_decision_log()
+    sink = InMemorySink()
+    log = DecisionLog("test-tce", sink)
 
     statement = "Build a REST API endpoint for user profile updates."
-    result = estimate(statement, domain="code_generation")
+    result = estimate(statement, domain="code_generation", decision_log=log)
 
-    records = get_decision_log()
+    records = sink.records
     assert len(records) >= 1
     tce_records = [r for r in records if r.component == "TCE"]
     assert len(tce_records) >= 1
@@ -447,13 +448,15 @@ def test_statement_with_ten_long_paragraphs_identical_to_instruction_alone() -> 
     context_text = "\n\n".join(ten_paragraphs)
     statement_with_context = f"{instruction}\n\n{cfg.context_marker}\n\n{context_text}"
 
-    clear_decision_log()
-    est_alone = estimate(instruction, config=cfg)
-    alone_log = get_decision_log()[-1]
+    sink = InMemorySink()
+    log = DecisionLog("test-tce", sink)
+    est_alone = estimate(instruction, config=cfg, decision_log=log)
+    alone_log = sink.records[-1]
 
-    clear_decision_log()
-    est_with_context = estimate(statement_with_context, config=cfg)
-    context_log = get_decision_log()[-1]
+    sink = InMemorySink()
+    log = DecisionLog("test-tce", sink)
+    est_with_context = estimate(statement_with_context, config=cfg, decision_log=log)
+    context_log = sink.records[-1]
 
     # Identical MVTS, sub-scores, contributions, and subtasks
     assert est_with_context.mvts == est_alone.mvts
@@ -479,9 +482,10 @@ def test_absent_marker_leaves_behaviour_unchanged() -> None:
     cfg = load_complexity_config()
     statement = "Write a python function to check if a string is a palindrome."
 
-    clear_decision_log()
-    est = estimate(statement, config=cfg)
-    record = get_decision_log()[-1]
+    sink = InMemorySink()
+    log = DecisionLog("test-tce", sink)
+    est = estimate(statement, config=cfg, decision_log=log)
+    record = sink.records[-1]
 
     assert est.mvts >= 1
     assert est.subscores.subtask_count >= 1
@@ -494,9 +498,10 @@ def test_empty_instruction_falls_back_with_justification() -> None:
     cfg = load_complexity_config()
     raw_statement = f"{cfg.context_marker}\n\nFirst design architecture. Next implement raft. Then add logging."
 
-    clear_decision_log()
-    est = estimate(raw_statement, config=cfg)
-    record = get_decision_log()[-1]
+    sink = InMemorySink()
+    log = DecisionLog("test-tce", sink)
+    est = estimate(raw_statement, config=cfg, decision_log=log)
+    record = sink.records[-1]
 
     # Verifies fallback in justification string (FR-24)
     assert (

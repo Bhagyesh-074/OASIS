@@ -19,13 +19,6 @@ from oasis.rbe.admission import (
     project_call_cost,
 )
 from oasis.rbe.budget import Budget, BudgetDimension, BudgetState
-from oasis.rbe.decision_log_client import (
-    DecisionLogClient,
-    DecisionRecord,
-    clear_decision_log,
-    get_decision_log,
-    log_decision,
-)
 from oasis.rbe.reducer import BudgetInfeasibleError, TeamReducer
 
 __all__ = [
@@ -35,16 +28,11 @@ __all__ = [
     "BudgetDimension",
     "BudgetInfeasibleError",
     "BudgetState",
-    "DecisionLogClient",
-    "DecisionRecord",
     "TeamReducer",
     "admission_check",
     "check_kill_switch",
     "check_spend_ceiling",
-    "clear_decision_log",
-    "get_decision_log",
     "handle_halt",
-    "log_decision",
     "project_call_cost",
 ]
 
