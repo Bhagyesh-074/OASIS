@@ -349,6 +349,9 @@ def handle_halt(
         Status record containing 'status' ('halted_budget'), 'best_output',
         'outputs_count', 'halt_reason', 'budget_event', and 'run_id'.
     """
+    run_id = decision_log.require_run(run_id)
+    if budget_event is not None:
+        decision_log.require_run(budget_event.get("run_id"))
     outputs_list = list(outputs or [])
 
     best = None
@@ -366,11 +369,12 @@ def handle_halt(
     if not reason:
         reason = "Budget exhausted (FR-8)"
 
-    run_id = decision_log.require_run(run_id)
     decision_log.record(
         component="RBE",
         decision="run_halt",
         inputs={
+            "event_id": budget_event.get("event_id") if budget_event else None,
+            "call_id": budget_event.get("call_id") if budget_event else None,
             "outputs_count": len(outputs_list),
             "has_best_output": best is not None,
         },

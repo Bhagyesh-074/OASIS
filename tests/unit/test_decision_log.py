@@ -513,3 +513,19 @@ def test_nested_snapshots_survive_mutations_after_sealing() -> None:
 def test_reject_blank_run_identity(run_id: str) -> None:
     with pytest.raises(ValueError, match="run ID"):
         DecisionLog(run_id, InMemorySink())
+
+
+def test_buffered_sink_owns_its_snapshot_after_sealing() -> None:
+    class Buffer:
+        def __init__(self) -> None:
+            self.pending: list[DecisionRecord] = []
+
+        def write(self, record: DecisionRecord) -> None:
+            self.pending.append(record)
+
+    sink = Buffer()
+    log = DecisionLog("run", sink)
+    result = log.record("RBE", "admit_allow", {"nested": [1]}, "Fits the budget.")
+    log.seal()
+    result.inputs["nested"].append(2)
+    assert sink.pending[0].inputs == {"nested": [1]}

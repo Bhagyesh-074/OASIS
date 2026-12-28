@@ -396,7 +396,7 @@ class BenchmarkRunner:
         elif not self.db.update_run_status(run_id, status="running", manifest=run_manifest(existing)):
             raise ValueError(f"Run {run_id!r} is no longer queued")
 
-        from oasis.rbe.admission import check_spend_ceiling
+        from oasis.rbe.admission import check_spend_ceiling, handle_halt
 
         if control.cancelled.is_set() or check_spend_ceiling(
             self.db.get_cumulative_spend(), self.spend_ceiling_usd, decision_log=decision_log,
@@ -576,8 +576,18 @@ class BenchmarkRunner:
 
         except RunCancelled:
             status = "cancelled"
-        except GatewayHaltError:
-            status = "halted_budget"
+        except GatewayHaltError as exc:
+            refused = next(
+                (event for event in reversed(gw.admission_controller.events)
+                 if event["action"] == "halt" and event["call_id"] == exc.call_data.get("call_id")),
+                None,
+            )
+            halt = handle_halt(
+                outputs=[{"content": content} for _, content in prior_outputs],
+                budget_event=refused,
+                decision_log=decision_log,
+            )
+            status = halt["status"]
             status_detail = "Halted by RBE admission control"
         except ReplayCacheMissError as exc:
             status = "failed"

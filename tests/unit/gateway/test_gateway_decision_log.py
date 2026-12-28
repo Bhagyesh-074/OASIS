@@ -12,8 +12,10 @@ Verifies:
 
 from __future__ import annotations
 
+import json
 import warnings
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -22,6 +24,7 @@ from oasis.gateway.jsonl_sink import JSONLSink
 from oasis.gateway.litellm_hooks import (
     Gateway,
     UnpinnedModelError,
+    post_call_hook,
     pre_call_hook,
 )
 from oasis.rbe.admission import check_kill_switch, check_spend_ceiling
@@ -270,3 +273,50 @@ class TestGatewayDecisionLog:
         assert len(xai_sink.records) == 1
         assert xai_sink.records[0].decision == "admit_allow"
         assert_all_justified(xai_sink.records)
+
+
+def test_nested_admission_controller_cannot_split_history() -> None:
+    from oasis.rbe.admission import AdmissionController
+
+    sink_a, sink_b = InMemorySink(), InMemorySink()
+    log_a, log_b = DecisionLog("A", sink_a), DecisionLog("B", sink_b)
+    budget = Budget(max_tokens=10000, max_cost_usd=1, max_wall_seconds=60, max_calls=5)
+    controller = AdmissionController(BudgetState(budget), decision_log=log_b)
+    state = SimpleNamespace(admission_controller=controller)
+    request = {"model": MODEL, "messages": [], "call_id": "call"}
+    with pytest.raises(ValueError, match="same decision log"):
+        pre_call_hook(request, state, decision_log=log_a)
+    assert not controller.events and not sink_a.records and not sink_b.records
+    pre_call_hook(request, state, decision_log=log_b)
+    assert [r.inputs["call_id"] for r in sink_b.records] == ["call"]
+
+
+def test_unlogged_controller_rejected_before_dispatch(tmp_path: Path) -> None:
+    fake = FakeLLM()
+    log = DecisionLog("run", InMemorySink())
+    controller = SimpleNamespace(check=lambda request: "allow")
+    with pytest.raises(TypeError, match="AdmissionController"):
+        Gateway(
+            sink=JSONLSink(tmp_path / "calls.jsonl"), llm=fake,
+            decision_log=log, admission_controller=controller,
+        )
+    assert fake.call_count == 0
+
+
+def test_standalone_callback_records_exactly_one_verdict() -> None:
+    sink = InMemorySink()
+    state = SimpleNamespace(check_admission=lambda request: "halt")
+    pre_call_hook({"model": MODEL}, state, decision_log=DecisionLog("A", sink))
+    assert [row.decision for row in sink.records] == ["admit_halt"]
+
+
+def test_post_call_rejects_missing_or_conflicting_run_id(tmp_path: Path) -> None:
+    path = tmp_path / "calls.jsonl"
+    sink = JSONLSink(path)
+    gateway = Gateway(sink=sink, decision_log=DecisionLog("A", InMemorySink()))
+    with pytest.raises(ValueError, match="run ID"):
+        post_call_hook({"model": MODEL}, {}, sink=sink)
+    with pytest.raises(ValueError, match="Run ID"):
+        gateway.post_call_hook({"model": MODEL, "run_id": "B"}, {})
+    gateway.post_call_hook({"model": MODEL}, {})
+    assert json.loads(path.read_text(encoding="utf-8"))["run_id"] == "A"

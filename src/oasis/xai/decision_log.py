@@ -266,7 +266,9 @@ class DecisionLog:
                 created_at=self._clock(),
             )
             self._sink.write(rec)
-        return rec
+        # A buffering sink may retain rec until a later flush. The caller
+        # must never share its nested containers, even after sealing.
+        return deepcopy(rec)
 
     def seal(self) -> None:
         """Seal the log at run completion.
