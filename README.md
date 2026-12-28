@@ -4,6 +4,10 @@ Framework-agnostic supervisory layer over LangGraph / AutoGen: complexity-based
 team sizing, runtime budget enforcement, mid-run agent replacement — studying
 whether the three interfere under a shared budget. Group A-9.
 
+## Offline demo
+
+Run the [synthetic support-triage demo](docs/TESTING.md#offline-supervisor-demo) to see the supervisor replace an agent, reconcile costs and save the final configuration without an API key.
+
 ## Setup (uv)
 
 ```bash
