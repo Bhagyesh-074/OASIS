@@ -516,7 +516,8 @@ class BenchmarkRunner:
 
         finally:
             try:
-                adapter.teardown()
+                # Keep cancellation responsive until cleanup finishes and the terminal write begins.
+                await asyncio.to_thread(adapter.teardown)
             except Exception as exc:  # noqa: BLE001 — teardown failures must not leave the run active.
                 status = "failed"
                 status_detail = f"adapter_teardown_error: {type(exc).__name__}"
