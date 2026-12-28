@@ -362,7 +362,11 @@ class AutoGenAdapter(AdapterBase):
                     reply = agent_obj.generate_reply(subtask) if agent_obj else f"Response from {speaker}"
                     output = {"content": reply}
                 else:
-                    output = complete_turn(speaker, subtask)
+                    handoff = runnable.handoffs.get(speaker)
+                    output = (
+                        complete_turn(speaker, subtask, handoff=handoff)
+                        if handoff else complete_turn(speaker, subtask)
+                    )
 
                 event = {
                     "agent": speaker,

@@ -28,6 +28,7 @@ class AgentTemplate:
     template_id: str
     model: str
     temperature: float
+    system_prompt: str | None = None
 
 
 class TemplateLibrary:
@@ -96,10 +97,14 @@ class TemplateLibrary:
                 raise ValueError(
                     f"Template {tid_raw!r} 'temperature' must be finite; got {temp!r}"
                 )
+            prompt = entry.get("system_prompt")
+            if prompt is not None and (not isinstance(prompt, str) or not prompt.strip()):
+                raise ValueError(f"Template {tid_raw!r} requires a non-empty system prompt when supplied")
             parsed[tid_raw] = AgentTemplate(
                 template_id=tid_raw,
                 model=model.strip(),
                 temperature=temp,
+                system_prompt=prompt,
             )
 
         return cls(parsed)

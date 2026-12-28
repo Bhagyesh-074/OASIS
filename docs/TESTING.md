@@ -68,6 +68,12 @@ Run `uv run --offline --frozen python -m pytest -q tests/integration/eval/test_o
 
 The runner accepts a verifier mapping keyed by the stored task's verifier type. Each callable receives the task and output and returns an L3 record. The test registers a synthetic verifier. The built-in domain verifiers are scheduled for Steps 32–35. Missing or invalid required evidence stops the run before a composite can enter the window.
 
+### Replacement at the next turn
+
+Run `uv run --offline --frozen python -m pytest -q tests/integration/eval/test_turn_replacement.py` to check the adapter and Gateway together. The test supplies a flag after turn three of a six-turn LangGraph session. The replacement engine selects the template and requests the handoff reservation. The turn session applies the confirmed event. The fourth request must match the scripted hash for the incoming model, system prompt, prior outputs and handoff. The test also checks that stale agents cannot dispatch and that a failed successor insert rolls back both database changes.
+
+The full supervisor acceptance test covers automatic flag routing and finalization. The adapter test uses the repository's LangGraph implementation. Native framework verification follows in Step 24.
+
 ## Supervisor acceptance test
 
 The synthetic support-triage fixture in `tests/integration/eval/test_supervisor_acceptance.py` follows the [ADR-018 trace](INTEGRATION_CONTRACT.md#example-trace). A fresh database starts with empty memory. The test scripts the external encoder and provider and lets the runner drive the framework. Seed 1 keeps the three strong turns outside the audit sample. The provisional judge responses use three numeric grades. The task has no L3 verifier.

@@ -19,7 +19,6 @@ Operational constraints:
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import logging
 import os
@@ -41,7 +40,6 @@ from oasis.api.routes_runs import broadcast_run_event
 from oasis.cm import ConfigMemory, load_cm_config
 from oasis.db.models import (
     AgentInstanceRecord,
-    AgentOutputRecord,
     BudgetEventRecord,
     Database,
     RunRecord,
@@ -57,6 +55,7 @@ from oasis.db.sinks import (
 from oasis.eval.lifecycle import RunCancelled, RunConflict, RunControl, own_run
 from oasis.eval.manifest import run_manifest
 from oasis.eval.monitor import OutputMonitor, Verifier
+from oasis.eval.turns import TurnSession
 from oasis.gateway._hash import hash_request
 from oasis.gateway.fake_llm import FakeLLM
 from oasis.gateway.jsonl_sink import JSONLSink
@@ -591,7 +590,7 @@ class BenchmarkRunner:
 
     def _prepare_team(
         self, context: RunContext, roles: list[dict[str, Any]], origin: str, sizing: Estimate | None,
-    ) -> dict[str, str]:
+    ) -> list[AgentInstanceRecord]:
         run_id = context.run.run_id
         arm = context.run.arm
         team_cfg = TeamConfigRecord(
@@ -605,22 +604,19 @@ class BenchmarkRunner:
         )
         self.db.insert_team_config(team_cfg)
 
-        agent_instances: dict[str, str] = {}
+        agent_instances: list[AgentInstanceRecord] = []
         for r in roles:
-            ag_id = str(ulid.ULID())
-            agent_instances[r["role"]] = ag_id
-            self.db.insert_agent_instance(
-                AgentInstanceRecord(
-                    agent_id=ag_id,
-                    run_id=run_id,
-                    role=r["role"],
-                    role_slot=r["role"],
-                    template_id=r.get("template_id", "fast_cheap"),
-                    model=r.get("model", "gpt-4o-mini-2024-07-18"),
-                    temperature=r.get("temperature", 0.2),
-                    active_from_step=1,
-                )
+            agent = AgentInstanceRecord(
+                run_id=run_id,
+                role=r["role"],
+                role_slot=r["role"],
+                template_id=r.get("template_id", "fast_cheap"),
+                model=r.get("model", "gpt-4o-mini-2024-07-18"),
+                temperature=r.get("temperature", 0.2),
+                active_from_step=1,
             )
+            self.db.insert_agent_instance(agent)
+            agent_instances.append(agent)
 
         broadcast_run_event(run_id, "run_started", {"run_id": run_id, "arm": arm, "team_size": len(roles)})
 
@@ -628,107 +624,29 @@ class BenchmarkRunner:
 
     async def _run_turns(
         self, context: RunContext, gw: Gateway, roles: list[dict[str, Any]],
-        agent_instances: dict[str, str], observed_models: set[str],
+        agent_instances: list[AgentInstanceRecord], observed_models: set[str],
     ) -> None:
         control = context.control
-        run_id = context.run.run_id
         adapter = context.adapter
-        prior_outputs: list[tuple[str, str]] = []
-        step = 0
+        turns = TurnSession(context, agent_instances, roles)
         task_prompt = context.task.statement
         monitor = None
         if context.run.arm in ("monitor_only", "full"):
             verifier = self.verifiers.get(context.task.verifier_type or "")
             monitor = OutputMonitor(context, verifier)
 
-        def complete_turn(role_name: str, subtask: str | None = None) -> dict[str, Any]:
-            control.check_dispatch()
-            current_ag_id = agent_instances.get(role_name)
-            if current_ag_id is None:
-                raise RuntimeError(f"Adapter emitted unknown agent role {role_name!r}")
-
-            role_config = next(
-                (role for role in roles if role.get("role") == role_name),
-                {},
-            )
-            system_prompt = role_config.get(
-                "system_prompt",
-                f"You are the {role_name} agent. Work on the task and use prior agent output where helpful.",
-            )
-            context = "\n\n".join(
-                f"{name}: {content}" for name, content in prior_outputs
-            )
-            user_content = f"Task:\n{task_prompt}"
-            if subtask:
-                user_content += f"\n\nCurrent subtask:\n{subtask}"
-            if context:
-                user_content += f"\n\nPrior agent outputs:\n{context}"
-            call_messages = [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_content},
-            ]
-            model = role_config.get(
-                "model",
-                os.environ.get("OASIS_MODEL_DEFAULT", "gpt-4o-mini-2024-07-18"),
-            )
-            temperature = float(role_config.get("temperature", 0.2))
-
-            response = gw.call(
-                model=model, messages=call_messages, temperature=temperature, agent_id=current_ag_id
-            )
-            observed_models.add(response.get("model") or model)
-            return {
-                "agent_id": current_ag_id,
-                "role_slot": role_name,
-                "role_context": system_prompt,
-                "call_id": response["_accounting"]["call_id"],
-                "content": response.get("content", ""),
-                "accounting": response["_accounting"],
-                "prompt_sha": response["_prompt_sha"],
-            }
-
-        runnable = adapter.build({
-            "roles": roles, "topology": "hub_and_spoke", "complete_turn": complete_turn,
-        })
+        runnable = turns.build(turns_per_role=6 if context.run.arm == "full" else 1)
         events = adapter.run(runnable, task_prompt)
         try:
             while not control.cancelled.is_set():
                 event = await asyncio.to_thread(next, events, None)
                 if event is None:
                     break
-                role_name = event["agent"]
-                if role_name == "supervisor":
+                if event["agent"] == "supervisor":
                     continue
-                current_ag_id = event["agent_id"]
-                if agent_instances.get(role_name) != current_ag_id:
-                    raise RuntimeError(f"Unexpected agent for role {role_name!r}")
-                step += 1
-                content = event["content"]
-                accounting = event["accounting"]
-                if accounting["purpose"] != "productive" or accounting["call_id"] != event["call_id"]:
-                    raise RuntimeError("Expected a productive call for the yielded output")
-                content_sha = hashlib.sha256(content.encode("utf-8")).hexdigest()
-                prompt_sha = event["prompt_sha"]
-                out_id = str(ulid.ULID())
-
-                output_rec = AgentOutputRecord(
-                    output_id=out_id,
-                    run_id=run_id,
-                    agent_id=current_ag_id,
-                    step=step,
-                    content=content,
-                    content_sha=content_sha,
-                    prompt_sha=prompt_sha,
-                    call_id=event["call_id"],
-                    tokens_in=accounting["tokens_in"],
-                    tokens_out=accounting["tokens_out"],
-                    cost_usd=accounting["cost_usd"],
-                    latency_ms=round(accounting["latency_ms"]),
-                )
-                self.db.insert_agent_output(output_rec)
+                output_rec = turns.persist(event)
                 if monitor is not None:
                     await monitor.observe(output_rec, event["role_context"])
-                prior_outputs.append((role_name, content))
 
         finally:
             close = getattr(events, "close", None)

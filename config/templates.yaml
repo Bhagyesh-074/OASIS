@@ -3,6 +3,8 @@ templates:
   fast_cheap:
     model: gpt-4o-mini-2024-07-18   # illustrative pin — substitute what you actually have access to
     temperature: 0.2
+    system_prompt: Work on the task and use prior agent output where helpful.
   accurate_slow:
     model: gpt-4o-2024-11-20        # illustrative pin
     temperature: 0.2
+    system_prompt: Check the task requirements and prior work carefully. Correct errors and verify the answer before responding.

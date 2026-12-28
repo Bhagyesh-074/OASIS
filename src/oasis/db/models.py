@@ -688,27 +688,49 @@ class Database:
     def insert_agent_instance(self, agent: AgentInstanceRecord) -> None:
         """Insert agent instance record."""
         with self._write_lock, self.get_connection() as conn:
-            conn.execute(
-                """
-                INSERT INTO agent_instance (
-                    agent_id, run_id, role, template_id, model, temperature,
-                    active_from_step, active_to_step, replaces_agent_id,
-                    role_slot
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-                """,
-                (
-                    agent.agent_id,
-                    agent.run_id,
-                    agent.role,
-                    agent.template_id,
-                    agent.model,
-                    agent.temperature,
-                    agent.active_from_step,
-                    agent.active_to_step,
-                    agent.replaces_agent_id,
-                    agent.role_slot,
-                ),
+            self._insert_agent(conn, agent)
+
+    @staticmethod
+    def _insert_agent(conn: sqlite3.Connection, agent: AgentInstanceRecord) -> None:
+        conn.execute(
+            """
+            INSERT INTO agent_instance (
+                agent_id, run_id, role, template_id, model, temperature,
+                active_from_step, active_to_step, replaces_agent_id,
+                role_slot
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                agent.agent_id,
+                agent.run_id,
+                agent.role,
+                agent.template_id,
+                agent.model,
+                agent.temperature,
+                agent.active_from_step,
+                agent.active_to_step,
+                agent.replaces_agent_id,
+                agent.role_slot,
+            ),
+        )
+
+    def replace_agent_instance(self, successor: AgentInstanceRecord) -> None:
+        """Close the active predecessor and insert its successor in one transaction."""
+        if not successor.replaces_agent_id or not successor.role_slot or successor.active_from_step < 2:
+            raise ValueError("Replacement requires a predecessor, slot and next step")
+        with self._write_lock, self.get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            updated = conn.execute(
+                """UPDATE agent_instance SET active_to_step = ?
+                   WHERE run_id = ? AND agent_id = ? AND role_slot = ? AND role = ?
+                   AND active_to_step IS NULL AND active_from_step < ?
+                   AND EXISTS (SELECT 1 FROM run WHERE run_id = ? AND status = 'running')""",
+                (successor.active_from_step - 1, successor.run_id, successor.replaces_agent_id,
+                 successor.role_slot, successor.role, successor.active_from_step, successor.run_id),
             )
+            if updated.rowcount != 1:
+                raise ValueError("No matching active predecessor for replacement")
+            self._insert_agent(conn, successor)
 
     def deactivate_agent_instance(self, agent_id: str, active_to_step: int) -> None:
         """Mark an agent instance as deactivated at step."""
