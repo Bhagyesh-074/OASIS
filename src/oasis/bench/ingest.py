@@ -317,7 +317,7 @@ def load_raw_from_huggingface(
         If HuggingFace `datasets` package is not installed.
     """
     try:
-        from datasets import (  # type: ignore[import-not-found,import-untyped]
+        from datasets import (
             load_dataset,
         )
     except ImportError as exc:
@@ -616,7 +616,7 @@ def write_to_db_adapter(records: list[TaskRecord]) -> int:
         Number of records written to DB (0 if models.py does not yet implement writer).
     """
     try:
-        from oasis.db import models  # type: ignore[import-untyped]
+        from oasis.db import models
 
         if hasattr(models, "insert_tasks"):
             insert_fn = models.insert_tasks

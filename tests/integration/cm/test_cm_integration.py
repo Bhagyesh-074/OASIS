@@ -143,13 +143,15 @@ class TestConfigMemoryIntegration:
         assert_all_justified(sink.records)
         assert not log.sealed
 
-    def test_optional_real_minilm_paraphrase_vs_unrelated_cached_only(self) -> None:
+    def test_optional_real_minilm_paraphrase_vs_unrelated_cached_only(self, request: pytest.FixtureRequest) -> None:
         """Optional offline MiniLM smoke test: auto-skipped if weights not cached locally."""
         embedder = MiniLMEmbedder()
         try:
             vecs = embedder.embed(["test cache availability"])
         except (ImportError, RuntimeError):
-            pytest.skip("all-MiniLM-L6-v2 not cached locally; skipping offline MiniLM test")
+            if request.config.getoption("--require-models"):
+                raise
+            pytest.skip("MiniLM unavailable. Run the offline model setup in docs/TESTING.md.")
 
         # Round-trip the 384-dim real MiniLM vector through serialization as well
         assert len(unpack_embedding(pack_embedding(vecs[0]))) == 384

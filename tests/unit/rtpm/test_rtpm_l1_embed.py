@@ -142,8 +142,9 @@ class TestMiniLMEmbedderOfflineGuards:
         fake_mod = ModuleType("sentence_transformers")
 
         class StubSentenceTransformer:
-            def __init__(self, model_name: str, *, local_files_only: bool = False) -> None:
+            def __init__(self, model_name: str, *, revision: str, local_files_only: bool = False) -> None:
                 assert local_files_only is True
+                assert revision == "1110a243fdf4706b3f48f1d95db1a4f5529b4d41"
                 raise OSError("Local cache entry not found")
 
         fake_mod.SentenceTransformer = StubSentenceTransformer  # type: ignore[attr-defined]

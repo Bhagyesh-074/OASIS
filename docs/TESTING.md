@@ -28,5 +28,23 @@ Statistical protocol. Three seeds minimum per cell, medians with 10,000-resample
 CI configuration
 GitHub Actions on push and PR: lint (ruff), type-check (mypy on component modules), unit and contract tests, integration tests with FakeLLM, all invariant tests, replay-purity test, coverage report. A nightly scheduled job runs the 5-task live smoke set against real pinned models with a five-dollar cap, catching provider drift early — this is the only job that spends money and it fails loudly rather than retrying. A pre-release job rebuilds the Docker image and executes the artifact's one-command reproduction from the shipped replay cache.
 
+## Offline development checks
+
+Prepare a fresh environment with `uv sync --frozen` and `uv run --frozen python tests/prepare_models.py`. Setup can fetch dependencies and model files. The lockfile pins the spaCy English pipeline at 3.8.0 with a wheel hash. The preparation script fetches the MiniLM configuration, tokenizer and weights at the revision shared by TCE and RTPM. Copy the prepared Hugging Face cache to the offline machine or point `HF_HOME` at it.
+
+Run these commands from the repository root after preparation.
+
+```sh
+uv run --offline --frozen ruff check .
+uv run --offline --frozen mypy --strict src/oasis
+uv run --offline --frozen coverage run --source=src/oasis -m pytest -ra --require-models tests/
+uv run --offline --frozen coverage report -m
+uv run --offline --frozen python -m pytest -q tests/invariant/eval/test_replay_purity.py
+```
+
+The test session blocks network requests and fails on attempted connections, even when a dependency catches the error. The suite uses temporary databases, call caches and benchmark output paths. The provider response test installs a stub before the backend imports LiteLLM. With `--require-models`, missing spaCy or MiniLM assets fail the suite. Without that option, model-dependent tests report the setup requirement as a skip. CI publishes the coverage report as `backend-coverage`.
+
+The only expected skip with the prepared models is `test_real_download_from_huggingface`. Run `uv run --frozen python -m pytest -m real_download tests/unit/bench/test_ingest.py` separately with network access to check the real dataset. This test uses a temporary file and disables database writes.
+
 Definition of done
 A component is done when its FR-mapped unit tests pass, it participates in a green end-to-end integration run, its decisions appear in the decision log with justifications, its costs appear in the accounting reconciliation, and its section of the paper's method description is drafted. The last condition exists because writing the method reveals design incoherence faster than any test.

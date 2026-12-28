@@ -49,7 +49,7 @@ VERDICT_HALT = "halt"
 _VALID_VERDICTS = frozenset({VERDICT_ALLOW, VERDICT_DOWNGRADE, VERDICT_TRUNCATE, VERDICT_HALT})
 
 
-class Verdict(dict):
+class Verdict(dict[str, Any]):
     """Admission verdict returned by pre_call_hook.
 
     Behaves both as a dictionary (e.g. ``verdict["verdict"]``) and as a string
@@ -61,7 +61,7 @@ class Verdict(dict):
 
     @property
     def verdict(self) -> str:
-        return self.get("verdict", VERDICT_ALLOW)
+        return str(self.get("verdict", VERDICT_ALLOW))
 
     def __eq__(self, other: object) -> bool:
         if isinstance(other, str):

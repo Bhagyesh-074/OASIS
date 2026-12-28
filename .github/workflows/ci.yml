@@ -35,7 +35,7 @@ jobs:
         run: uv run ruff check .
 
       - name: Type check with mypy
-        run: uv run mypy src/oasis
+        run: uv run --frozen mypy --strict src/oasis
 
   backend-tests:
     name: Offline Test Suite & Invariants
@@ -56,22 +56,32 @@ jobs:
       - name: Install dependencies
         run: uv sync --frozen
 
-      - name: Download spaCy and embeddings models
-        run: |
-          uv run python -m spacy download en_core_web_sm
-          uv run python -c "from sentence_transformers import SentenceTransformer as S; S('all-MiniLM-L6-v2')"
+      - name: Cache pinned MiniLM fixture
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface/hub/models--sentence-transformers--all-MiniLM-L6-v2
+          key: minilm-${{ hashFiles('src/oasis/rtpm/embedder.py') }}
+
+      - name: Prepare NLP fixtures
+        run: uv run --frozen python tests/prepare_models.py
 
       - name: Run offline tests with FakeLLM
+        env:
+          HF_HUB_OFFLINE: "1"
+          HF_DATASETS_OFFLINE: "1"
+          TRANSFORMERS_OFFLINE: "1"
+          LITELLM_LOCAL_MODEL_COST_MAP: "True"
         run: |
-          uv run pytest -v \
-            tests/contract/ \
-            tests/unit/ \
-            tests/integration/ \
-            tests/invariant/
+          uv run --frozen coverage run --source=src/oasis -m pytest -ra --require-models tests/
+          uv run --frozen coverage report -m
+          uv run --frozen coverage json
+          uv run --frozen python -m pytest -q tests/invariant/eval/test_replay_purity.py
 
-      - name: Run Replay Purity Invariant Test (FR-30)
-        run: |
-          uv run pytest -v tests/invariant/eval/test_replay_purity.py
+      - name: Upload coverage report
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-coverage
+          path: coverage.json
 
   frontend-ci:
     name: Frontend Lint, Test & Build

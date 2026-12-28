@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -51,7 +51,7 @@ def create_app() -> FastAPI:
     # -----------------------------------------------------------------
 
     @application.middleware("http")
-    async def api_key_auth_middleware(request: Request, call_next: Any) -> Response:
+    async def api_key_auth_middleware(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
         """Enforce static X-API-Key header except on public endpoints (docs, healthz)."""
         exempt_paths = {"/healthz", "/docs", "/openapi.json", "/redoc"}
         if request.url.path in exempt_paths:

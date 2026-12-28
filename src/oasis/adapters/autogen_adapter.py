@@ -135,7 +135,7 @@ class CustomSpeakerSelector:
         # Explicit agent in subtask dict
         if isinstance(subtask, dict) and "agent" in subtask:
             specified = subtask["agent"]
-            if specified in self.roster:
+            if isinstance(specified, str) and specified in self.roster:
                 self.active_speaker = specified
                 return specified
 

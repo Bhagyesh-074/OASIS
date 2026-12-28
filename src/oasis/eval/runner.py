@@ -157,7 +157,7 @@ class _ReplayLLMBackend:
             raise ReplayCacheMissError(
                 f"No cached response for prompt hash {prompt_sha}"
             )
-        return record["response"]
+        return dict(record["response"])
 
 
 def load_budget_profile(profile_name: str = "moderate") -> Budget:
@@ -197,7 +197,7 @@ class BenchmarkRunner:
         concurrency: int = 8,
         mode: str = "live",
         spend_ceiling_usd: float = 250.0,
-        cache_dir: Path | str = "./artifacts/llm_calls",
+        cache_dir: Path | str | None = None,
         fake_llm: FakeLLM | None = None,
     ) -> None:
         if mode not in ("live", "replay"):
@@ -208,7 +208,7 @@ class BenchmarkRunner:
         self.concurrency = concurrency
         self.mode = mode
         self.spend_ceiling_usd = float(os.environ.get("OASIS_SPEND_CEILING_USD", spend_ceiling_usd))
-        self.cache_dir = Path(cache_dir)
+        self.cache_dir = Path(cache_dir or os.environ.get("OASIS_CACHE_DIR", "./artifacts/llm_calls"))
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.fake_llm = fake_llm
 
