@@ -23,6 +23,7 @@ import logging
 import os
 import time
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
 from typing import Any
@@ -44,7 +45,12 @@ from oasis.db.models import (
     TaskRecord,
     TeamConfigRecord,
 )
-from oasis.db.sinks import SQLiteDecisionSink
+from oasis.db.sinks import (
+    SQLiteDecisionSink,
+    SQLiteInjectionSink,
+    SQLiteMemoryStore,
+    SQLiteScoreSink,
+)
 from oasis.eval.lifecycle import RunCancelled, RunControl, own_run
 from oasis.eval.manifest import run_manifest
 from oasis.gateway._hash import hash_request
@@ -162,6 +168,21 @@ def load_budget_profile(profile_name: str = "moderate") -> Budget:
             return Budget(**content[profile_name])
     # Fallback default moderate profile
     return Budget(max_tokens=200000, max_cost_usd=0.75, max_wall_seconds=300.0, max_calls=60)
+
+
+@dataclass(frozen=True)
+class RunContext:
+    """Resources owned by one claimed attempt. The runner owns their lifetime."""
+
+    run: RunRecord
+    task: TaskRecord
+    control: RunControl
+    budget_state: BudgetState
+    decision_log: DecisionLog
+    scores: SQLiteScoreSink
+    injections: SQLiteInjectionSink
+    memory: SQLiteMemoryStore
+    adapter: AdapterBase
 
 
 class BenchmarkRunner:
@@ -319,20 +340,57 @@ class BenchmarkRunner:
             )
 
         run_id = str(ulid.ULID()) if run_id is None else run_id
-        run_budget = budget or load_budget_profile("moderate")
-
+        if not run_id.strip():
+            raise ValueError("Run ID must not be blank")
         with own_run(self.db, run_id) as control:
             existing = self.db.get_run(run_id)
             if existing is not None and existing.status == "cancelled":
                 return existing
             if existing is not None and existing.status != "queued":
                 raise ValueError(f"Run {run_id!r} cannot start from status {existing.status!r}")
+
+            stored = self.db.get_task(task.task_id)
+            if stored is None or (stored.statement, stored.domain) != (task.statement, task.domain):
+                raise ValueError("Task does not match the stored task")
+            if existing is not None:
+                reserved = (
+                    Budget.model_validate_json(existing.budget_json)
+                    if isinstance(existing.budget_json, str)
+                    else Budget.model_validate(existing.budget_json)
+                )
+                if budget is not None and budget != reserved:
+                    raise ValueError("Budget does not match the queued run")
+                budget = reserved
+            run_budget = budget or load_budget_profile("moderate")
+            requested = RunRecord(
+                attempt_id=existing.attempt_id if existing is not None else str(ulid.ULID()),
+                run_id=run_id, task_id=stored.task_id, job_id=job_id, arm=arm, seed=seed,
+                framework=framework, mode=self.mode, budget_json=run_budget.model_dump(),
+                retry_of_run_id=retry_of_run_id, replay_session_id=replay_session_id,
+                status="running", started_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            )
+            if existing is not None:
+                for key in ("task_id", "arm", "seed", "job_id", "framework", "mode",
+                            "retry_of_run_id", "replay_session_id", "oracle_k"):
+                    if getattr(existing, key) != getattr(requested, key):
+                        raise ValueError(f"Queued run mismatch for {key}")
+                requested.started_at = existing.started_at or requested.started_at
+            run = requested
+            manifest = run_manifest(run)
+            run.manifest_json = manifest
             decision_log = DecisionLog(run_id, SQLiteDecisionSink(self.db, run_id))
+            if existing is None:
+                self.db.create_run(run)
+            elif not self.db.update_run_status(run_id, status="running", manifest=manifest):
+                raise ValueError(f"Run {run_id!r} is no longer queued")
             try:
-                worker = asyncio.create_task(self._execute_run(
-                    task, arm, seed, run_budget, framework, job_id, run_id, control, existing,
-                    retry_of_run_id, replay_session_id, decision_log,
-                ))
+                context = RunContext(
+                    run=run, task=stored, control=control, budget_state=BudgetState(run_budget),
+                    decision_log=decision_log, scores=SQLiteScoreSink(self.db, run_id),
+                    injections=SQLiteInjectionSink(self.db, run_id), memory=SQLiteMemoryStore(self.db, run_id),
+                    adapter=self.get_adapter(run.framework),
+                )
+                worker = asyncio.create_task(self._execute_run(context))
                 try:
                     return await asyncio.shield(worker)
                 except asyncio.CancelledError:
@@ -342,6 +400,7 @@ class BenchmarkRunner:
                     raise
             except Exception as exc:
                 with control.lock:
+                    decision_log.seal()
                     status = "cancelled" if control.cancelled.is_set() else "failed"
                     if self.db.update_run_status(
                         run_id, status, status_detail=f"execution_error: {type(exc).__name__}"
@@ -351,85 +410,131 @@ class BenchmarkRunner:
             finally:
                 decision_log.seal()
 
-    async def _execute_run(
-        self,
-        task: TaskRecord,
-        arm: str,
-        seed: int,
-        run_budget: Budget,
-        framework: str,
-        job_id: str | None,
-        run_id: str,
-        control: RunControl,
-        existing: RunRecord | None,
-        retry_of_run_id: str | None,
-        replay_session_id: str | None,
-        decision_log: DecisionLog,
-    ) -> RunRecord:
-        budget_state = BudgetState(run_budget)
-
-        # Create the run before planning so estimator decisions can be linked to it.
+    async def _execute_run(self, context: RunContext) -> RunRecord:
+        run_id = context.run.run_id
+        control = context.control
+        decision_log = context.decision_log
+        budget_state = context.budget_state
+        run_budget = budget_state.budget
+        task = context.task
+        arm = context.run.arm
+        adapter = context.adapter
         t0_orch = time.perf_counter()
-        budget_dict = {
-            "max_tokens": run_budget.max_tokens,
-            "max_cost_usd": run_budget.max_cost_usd,
-            "max_wall_seconds": run_budget.max_wall_seconds,
-            "max_calls": run_budget.max_calls,
-        }
-        run_record = RunRecord(
-            run_id=run_id,
-            task_id=task.task_id,
-            job_id=job_id,
-            arm=arm,
-            seed=seed,
-            framework=framework,
-            mode=self.mode,
-            budget_json=budget_dict,
-            retry_of_run_id=retry_of_run_id,
-            replay_session_id=replay_session_id,
-            status="running",
-            started_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        )
-        if existing is None:
-            run_record.manifest_json = run_manifest(run_record)
-            self.db.create_run(run_record)
-        elif not self.db.update_run_status(run_id, status="running", manifest=run_manifest(existing)):
-            raise ValueError(f"Run {run_id!r} is no longer queued")
-
         from oasis.rbe.admission import check_spend_ceiling, handle_halt
 
-        if control.cancelled.is_set() or check_spend_ceiling(
-            self.db.get_cumulative_spend(), self.spend_ceiling_usd, decision_log=decision_log,
-        ):
-            with control.lock:
-                status = "cancelled" if control.cancelled.is_set() else "failed"
-                decision_log.seal()
-                detail = "Cancelled by user request" if status == "cancelled" else "global_spend_limit"
-                self.db.update_run_status(run_id, status, status_detail=detail)
-            broadcast_run_event(run_id, "run_completed", {"run_id": run_id, "status": status})
-            final_run = self.db.get_run(run_id)
-            assert final_run is not None
-            return final_run
-
+        status = "completed"
+        status_detail: str | None = None
+        observed_models: set[str] = set()
+        gw: Gateway | None = None
         try:
-            roles, origin, _reductions = self.prepare_team_roles(
-                task,
-                arm,
-                run_budget,
-                run_id=run_id,
+            control.check_dispatch()
+            if check_spend_ceiling(
+                self.db.get_cumulative_spend(), self.spend_ceiling_usd, decision_log=decision_log,
+            ):
+                status = "failed"
+                status_detail = "global_spend_limit"
+            else:
+                roles, origin, _ = self.prepare_team_roles(
+                    task, arm, run_budget, run_id=run_id, decision_log=decision_log,
+                )
+                control.check_dispatch()
+                gw, agents = self._prepare_gateway(context, roles, origin)
+                await self._run_turns(context, gw, roles, agents, observed_models)
+        except RunCancelled:
+            status = "cancelled"
+        except GatewayHaltError as exc:
+            assert gw is not None
+            refused = next(
+                (event for event in reversed(gw.admission_controller.events)
+                 if event["action"] == "halt" and event["call_id"] == exc.call_data.get("call_id")),
+                None,
+            )
+            halt = handle_halt(
+                outputs=[{"content": row.content} for row in self.db.get_agent_outputs(run_id)],
+                budget_event=refused,
                 decision_log=decision_log,
             )
-        except Exception as exc:
-            with control.lock:
-                status = "cancelled" if control.cancelled.is_set() else "failed"
-                self.db.update_run_status(run_id, status, status_detail=f"planning_error: {type(exc).__name__}")
-                decision_log.seal()
-            broadcast_run_event(run_id, "run_completed", {"run_id": run_id, "status": status})
-            logger.error("Run %s failed during planning (%s)", run_id, type(exc).__name__)
-            raise
+            status = halt["status"]
+            status_detail = "Halted by RBE admission control"
+        except ReplayCacheMissError as exc:
+            status = "failed"
+            status_detail = f"cache_miss_in_replay: {exc}"
+        except Exception as exc:  # noqa: BLE001 — provider and adapter errors must finalize the run.
+            status = "failed"
+            status_detail = f"execution_error: {type(exc).__name__}"
+            logger.error("Run %s failed during execution (%s)", run_id, type(exc).__name__)
 
-        # 3. Record team configuration and initial agent instances.
-        # Record team config
+        finally:
+            try:
+                adapter.teardown()
+            except Exception as exc:  # noqa: BLE001 — teardown failures must not leave the run active.
+                status = "failed"
+                status_detail = f"adapter_teardown_error: {type(exc).__name__}"
+                logger.error("Run %s adapter teardown failed (%s)", run_id, type(exc).__name__)
+
+        # 6. Finalize Run Record
+        t_orch_end = time.perf_counter()
+        elapsed_ms = int((t_orch_end - t0_orch) * 1000)
+        provider_latency_ms = sum(
+            float(record.get("latency_ms", 0.0)) for record in (gw.accounting_log if gw is not None else [])
+        )
+        if self.mode == "replay" and self.fake_llm is None:
+            orch_ms = elapsed_ms
+            wall_ms = elapsed_ms + int(provider_latency_ms)
+        elif self.mode == "live" and self.fake_llm is None:
+            wall_ms = elapsed_ms
+            orch_ms = max(0, int(elapsed_ms - provider_latency_ms))
+        else:
+            wall_ms = elapsed_ms
+            orch_ms = elapsed_ms
+
+        tot_tokens = budget_state.consumed("max_tokens")
+        tot_cost = budget_state.consumed("max_cost_usd")
+        tot_calls = budget_state.consumed("max_calls")
+
+        tokens_ok = tot_tokens <= run_budget.max_tokens
+        cost_ok = tot_cost <= run_budget.max_cost_usd
+        calls_ok = tot_calls <= run_budget.max_calls
+        wall_ok = wall_ms / 1000.0 <= run_budget.max_wall_seconds
+        compliant_all = tokens_ok and cost_ok and calls_ok and wall_ok
+
+        with control.lock:
+            if control.cancelled.is_set():
+                status = "cancelled"
+                status_detail = status_detail or "Cancelled by user request"
+            decision_log.seal()
+            committed = self.db.finalize_run(
+                run_id=run_id,
+                totals={
+                    "tokens": tot_tokens,
+                    "cost_usd": tot_cost,
+                    "calls": tot_calls,
+                    "supervision_tokens": budget_state.supervision_tokens,
+                    "supervision_cost_usd": budget_state.supervision_cost_usd,
+                },
+                compliant_all=compliant_all,
+                quality_composite=None,
+                status=status,
+                status_detail=status_detail,
+                wall_ms=wall_ms,
+                orchestration_ms=orch_ms,
+                observed_models=observed_models,
+            )
+
+        if committed:
+            broadcast_run_event(run_id, "run_completed", {"run_id": run_id, "status": status, "compliant": compliant_all})
+        final_run = self.db.get_run(run_id)
+        assert final_run is not None
+        return final_run
+
+    def _prepare_gateway(
+        self, context: RunContext, roles: list[dict[str, Any]], origin: str,
+    ) -> tuple[Gateway, dict[str, str]]:
+        run_id = context.run.run_id
+        arm = context.run.arm
+        control = context.control
+        decision_log = context.decision_log
+        budget_state = context.budget_state
         team_cfg = TeamConfigRecord(
             run_id=run_id,
             team_size=len(roles),
@@ -439,7 +544,6 @@ class BenchmarkRunner:
         )
         self.db.insert_team_config(team_cfg)
 
-        # Record initial agent instances
         agent_instances: dict[str, str] = {}
         for r in roles:
             ag_id = str(ulid.ULID())
@@ -459,9 +563,8 @@ class BenchmarkRunner:
 
         broadcast_run_event(run_id, "run_started", {"run_id": run_id, "arm": arm, "team_size": len(roles)})
 
-        # 4. Set up Gateway & Sinks
-        llm_backend, sink = self._backend_and_sink(job_id)
-        gw = Gateway(
+        llm_backend, sink = self._backend_and_sink(context.run.job_id)
+        gateway = Gateway(
             sink=sink,
             llm=llm_backend,
             check_dispatch=control.check_dispatch,
@@ -472,14 +575,18 @@ class BenchmarkRunner:
             purpose="productive",
         )
 
-        adapter = self.get_adapter(framework)
+        return gateway, agent_instances
 
-        # 5. Execution Loop
-        status = "completed"
-        status_detail: str | None = None
-        step = 0
-        task_prompt = task.statement
+    async def _run_turns(
+        self, context: RunContext, gw: Gateway, roles: list[dict[str, Any]],
+        agent_instances: dict[str, str], observed_models: set[str],
+    ) -> None:
+        control = context.control
+        run_id = context.run.run_id
+        adapter = context.adapter
         prior_outputs: list[tuple[str, str]] = []
+        step = 0
+        task_prompt = context.task.statement
 
         def complete_turn(role_name: str, subtask: str | None = None) -> dict[str, Any]:
             control.check_dispatch()
@@ -526,12 +633,11 @@ class BenchmarkRunner:
                 "prompt_sha": response["_prompt_sha"],
             }
 
-        observed_models: set[str] = set()
+        runnable = adapter.build({
+            "roles": roles, "topology": "hub_and_spoke", "complete_turn": complete_turn,
+        })
+        events = adapter.run(runnable, task_prompt)
         try:
-            runnable = adapter.build({
-                "roles": roles, "topology": "hub_and_spoke", "complete_turn": complete_turn,
-            })
-            events = adapter.run(runnable, task_prompt)
             while not control.cancelled.is_set():
                 controller = gw.admission_controller
                 before = len(controller.events)
@@ -574,90 +680,10 @@ class BenchmarkRunner:
                 self.db.insert_agent_output(output_rec)
                 prior_outputs.append((role_name, content))
 
-        except RunCancelled:
-            status = "cancelled"
-        except GatewayHaltError as exc:
-            refused = next(
-                (event for event in reversed(gw.admission_controller.events)
-                 if event["action"] == "halt" and event["call_id"] == exc.call_data.get("call_id")),
-                None,
-            )
-            halt = handle_halt(
-                outputs=[{"content": content} for _, content in prior_outputs],
-                budget_event=refused,
-                decision_log=decision_log,
-            )
-            status = halt["status"]
-            status_detail = "Halted by RBE admission control"
-        except ReplayCacheMissError as exc:
-            status = "failed"
-            status_detail = f"cache_miss_in_replay: {exc}"
-        except Exception as exc:  # noqa: BLE001 — provider and adapter errors must finalize the run.
-            status = "failed"
-            status_detail = f"execution_error: {type(exc).__name__}"
-            logger.error("Run %s failed during execution (%s)", run_id, type(exc).__name__)
-
         finally:
-            try:
-                adapter.teardown()
-            except Exception as exc:  # noqa: BLE001 — teardown failures must not leave the run active.
-                status = "failed"
-                status_detail = f"adapter_teardown_error: {type(exc).__name__}"
-                logger.error("Run %s adapter teardown failed (%s)", run_id, type(exc).__name__)
-
-        # 6. Finalize Run Record
-        t_orch_end = time.perf_counter()
-        elapsed_ms = int((t_orch_end - t0_orch) * 1000)
-        provider_latency_ms = sum(
-            float(record.get("latency_ms", 0.0)) for record in gw.accounting_log
-        )
-        if self.mode == "replay" and self.fake_llm is None:
-            orch_ms = elapsed_ms
-            wall_ms = elapsed_ms + int(provider_latency_ms)
-        elif self.mode == "live" and self.fake_llm is None:
-            wall_ms = elapsed_ms
-            orch_ms = max(0, int(elapsed_ms - provider_latency_ms))
-        else:
-            wall_ms = elapsed_ms
-            orch_ms = elapsed_ms
-
-        tot_tokens = budget_state.consumed("max_tokens")
-        tot_cost = budget_state.consumed("max_cost_usd")
-        tot_calls = budget_state.consumed("max_calls")
-
-        tokens_ok = tot_tokens <= run_budget.max_tokens
-        cost_ok = tot_cost <= run_budget.max_cost_usd
-        calls_ok = tot_calls <= run_budget.max_calls
-        wall_ok = wall_ms / 1000.0 <= run_budget.max_wall_seconds
-        compliant_all = tokens_ok and cost_ok and calls_ok and wall_ok
-
-        with control.lock:
-            if control.cancelled.is_set():
-                status = "cancelled"
-                status_detail = status_detail or "Cancelled by user request"
-            decision_log.seal()
-            self.db.finalize_run(
-                run_id=run_id,
-                totals={
-                    "tokens": tot_tokens,
-                    "cost_usd": tot_cost,
-                    "calls": tot_calls,
-                    "supervision_tokens": budget_state.supervision_tokens,
-                    "supervision_cost_usd": budget_state.supervision_cost_usd,
-                },
-                compliant_all=compliant_all,
-                quality_composite=None,
-                status=status,
-                status_detail=status_detail,
-                wall_ms=wall_ms,
-                orchestration_ms=orch_ms,
-                observed_models=observed_models,
-            )
-
-        broadcast_run_event(run_id, "run_completed", {"run_id": run_id, "status": status, "compliant": compliant_all})
-        final_run = self.db.get_run(run_id)
-        assert final_run is not None
-        return final_run
+            close = getattr(events, "close", None)
+            if close is not None:
+                close()
 
     async def run_matrix(
         self,
@@ -742,12 +768,13 @@ class BenchmarkRunner:
                         existing.manifest_json = run_manifest(existing)
                         self.db.create_run(existing)
                     elif existing.status in ("queued", "running"):
-                        self.db.update_run_status(
+                        if not self.db.update_run_status(
                             run_id,
                             status="failed",
                             status_detail=f"execution_error: {type(exc).__name__}",
                             ended_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                        )
+                        ):
+                            return self.db.get_run(run_id) or existing
                     else:
                         return existing
                     broadcast_run_event(
