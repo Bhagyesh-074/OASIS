@@ -18,6 +18,7 @@ import datetime
 import json
 import sqlite3
 import threading
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
@@ -286,6 +287,14 @@ class DecisionLogRecord(BaseModel):
     created_at: str = Field(
         default_factory=lambda: datetime.datetime.now(datetime.UTC).isoformat()
     )
+
+
+@dataclass
+class TerminalWrites:
+    """Run-owned writes staged until the terminal status transition wins."""
+
+    decision: DecisionLogRecord | None = None
+    memory: ConfigMemoryRecord | None = None
 
 
 class InjectedFailureRecord(BaseModel):
@@ -575,6 +584,9 @@ class Database:
         wall_ms: int | None = None,
         orchestration_ms: int | None = None,
         observed_models: set[str] | None = None,
+        terminal: TerminalWrites | None = None,
+        final_config: dict[str, Any] | None = None,
+        quality_policy: str | None = None,
     ) -> bool:
         """Commit final totals once and report whether this caller won the transition."""
         if status not in ("completed", "cancelled", "halted_budget", "failed"):
@@ -624,7 +636,35 @@ class Database:
                     run_id,
                 ),
             )
-            return cursor.rowcount == 1
+            if cursor.rowcount != 1:
+                return False
+            if final_config is not None or quality_policy is not None:
+                conn.execute(
+                    """UPDATE run SET manifest_json = json_set(
+                           manifest_json, '$.final_config', json(?), '$.quality_policy', ?)
+                       WHERE run_id = ?""",
+                    (json.dumps(final_config, allow_nan=False), quality_policy, run_id),
+                )
+            if terminal is not None:
+                decision = terminal.decision
+                memory = terminal.memory
+                if decision is None or decision.run_id != run_id or decision.component != "CM":
+                    raise ValueError("Expected a terminal memory decision for this run")
+                if decision.decision != ("store_config" if memory is not None else "skip_store"):
+                    raise ValueError("Memory decision disagrees with the staged entry")
+                if memory is not None:
+                    inputs = json.loads(decision.inputs_json) if isinstance(decision.inputs_json, str) else decision.inputs_json
+                    if inputs.get("mem_id") != memory.mem_id or inputs.get("source_run_id") != run_id:
+                        raise ValueError("Memory decision must identify the staged entry")
+                    if (
+                        status != "completed" or not compliant_all or memory.source_run_id != run_id
+                        or memory.quality != quality_composite or memory.cost_usd != totals.get("cost_usd")
+                        or memory.config_json != final_config
+                    ):
+                        raise ValueError("Memory must match the qualifying completed run")
+                    self._insert_config_memory(conn, memory, validate_embedding=True)
+                self._insert_decision(conn, decision)
+            return True
 
     def list_runs(
         self, job_id: str | None = None, arm: str | None = None
@@ -1016,23 +1056,27 @@ class Database:
         if not decision.justification or not decision.justification.strip():
             raise ValueError("FR-24 Invariant: justification string cannot be empty")
         with self._write_lock, self.get_connection() as conn:
-            conn.execute(
-                """
-                INSERT INTO decision_log (
-                    decision_id, run_id, component, decision, inputs_json,
-                    justification, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?);
-                """,
-                (
-                    decision.decision_id,
-                    decision.run_id,
-                    decision.component,
-                    decision.decision,
-                    _to_json_str(decision.inputs_json),
-                    decision.justification,
-                    decision.created_at,
-                ),
-            )
+            self._insert_decision(conn, decision)
+
+    @staticmethod
+    def _insert_decision(conn: sqlite3.Connection, decision: DecisionLogRecord) -> None:
+        conn.execute(
+            """
+            INSERT INTO decision_log (
+                decision_id, run_id, component, decision, inputs_json,
+                justification, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                decision.decision_id,
+                decision.run_id,
+                decision.component,
+                decision.decision,
+                _to_json_str(decision.inputs_json),
+                decision.justification,
+                decision.created_at,
+            ),
+        )
 
     def get_decisions(self, run_id: str) -> list[DecisionLogRecord]:
         """Get the full XAI decision trail for a run."""
@@ -1053,45 +1097,50 @@ class Database:
         with self._write_lock, self.get_connection() as conn:
             if validate_embedding:
                 conn.execute("BEGIN IMMEDIATE")
-                mismatch = conn.execute(
-                    "SELECT 1 FROM config_memory WHERE retired = 0 AND (embed_model != ? OR length(embedding) != ?)",
-                    (memory.embed_model, len(memory.embedding)),
-                ).fetchone()
-                if mismatch:
-                    raise ValueError("Memory embedding model and dimension must match the store")
-            source = conn.execute(
-                "SELECT r.task_id, t.domain FROM run r JOIN task t ON t.task_id = r.task_id WHERE r.run_id = ?",
-                (memory.source_run_id,),
+            self._insert_config_memory(conn, memory, validate_embedding=validate_embedding)
+
+    @staticmethod
+    def _insert_config_memory(conn: sqlite3.Connection, memory: ConfigMemoryRecord, *, validate_embedding: bool) -> None:
+        if validate_embedding:
+            mismatch = conn.execute(
+                "SELECT 1 FROM config_memory WHERE retired = 0 AND (embed_model != ? OR length(embedding) != ?)",
+                (memory.embed_model, len(memory.embedding)),
             ).fetchone()
-            if source is not None and source[1] != memory.domain:
-                raise ValueError("Memory domain must match its source task")
-            if source is None or source[0] != memory.task_id:
-                raise ValueError("Memory task must match its source run")
-            conn.execute(
-                """
-                INSERT INTO config_memory (
-                    mem_id, source_run_id, domain, statement, embedding,
-                    embed_model, complexity_json, budget_json, config_json,
-                    quality, cost_usd, created_at,
-                    task_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-                """,
-                (
-                    memory.mem_id,
-                    memory.source_run_id,
-                    memory.domain,
-                    memory.statement,
-                    memory.embedding,
-                    memory.embed_model,
-                    _to_json_str(memory.complexity_json),
-                    _to_json_str(memory.budget_json),
-                    _to_json_str(memory.config_json),
-                    memory.quality,
-                    memory.cost_usd,
-                    memory.created_at,
-                    memory.task_id,
-                ),
-            )
+            if mismatch:
+                raise ValueError("Memory embedding model and dimension must match the store")
+        source = conn.execute(
+            "SELECT r.task_id, t.domain FROM run r JOIN task t ON t.task_id = r.task_id WHERE r.run_id = ?",
+            (memory.source_run_id,),
+        ).fetchone()
+        if source is not None and source[1] != memory.domain:
+            raise ValueError("Memory domain must match its source task")
+        if source is None or source[0] != memory.task_id:
+            raise ValueError("Memory task must match its source run")
+        conn.execute(
+            """
+            INSERT INTO config_memory (
+                mem_id, source_run_id, domain, statement, embedding,
+                embed_model, complexity_json, budget_json, config_json,
+                quality, cost_usd, created_at,
+                task_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                memory.mem_id,
+                memory.source_run_id,
+                memory.domain,
+                memory.statement,
+                memory.embedding,
+                memory.embed_model,
+                _to_json_str(memory.complexity_json),
+                _to_json_str(memory.budget_json),
+                _to_json_str(memory.config_json),
+                memory.quality,
+                memory.cost_usd,
+                memory.created_at,
+                memory.task_id,
+            ),
+        )
 
     def list_config_memory(
         self, domain: str | None = None, exclude_run_id: str | None = None

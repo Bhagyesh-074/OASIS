@@ -69,6 +69,28 @@ class TurnSession:
         self.active[successor.agent_id] = successor
         self.prompts[previous.role] = template.system_prompt
 
+    def _prompt(self, agent: AgentInstanceRecord) -> str:
+        role = agent.role
+        prompt = self.prompts[role] or (
+            f"You are the {role} agent. Work on the task and use prior agent output where helpful."
+        )
+        if agent.replaces_agent_id:
+            prompt = f"You are the {role} agent. {prompt}"
+        return prompt
+
+    def final_config(self) -> dict[str, Any]:
+        """Preserve the original slot order and the effective prompt of each active agent."""
+        by_role = {agent.role: agent for agent in self.active.values()}
+        roles = []
+        for role in self.prompts:
+            agent = by_role[role]
+            roles.append({
+                "role": role, "role_slot": agent.role_slot, "agent_id": agent.agent_id,
+                "template_id": agent.template_id, "model": agent.model, "temperature": agent.temperature,
+                "system_prompt": self._prompt(agent),
+            })
+        return {"topology": "hub_and_spoke", "team_size": len(roles), "roles": roles}
+
     def complete_turn(
         self, agent_id: str, subtask: str | None = None, *, handoff: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -77,12 +99,7 @@ class TurnSession:
         agent = self.active.get(agent_id)
         if agent is None:
             raise RuntimeError("Framework requested an inactive agent")
-        role = agent.role
-        prompt = self.prompts[role] or (
-            f"You are the {role} agent. Work on the task and use prior agent output where helpful."
-        )
-        if agent.replaces_agent_id:
-            prompt = f"You are the {role} agent. {prompt}"
+        prompt = self._prompt(agent)
         user_content = f"Task:\n{ctx.task.statement}"
         if subtask:
             user_content += f"\n\nCurrent subtask:\n{subtask}"

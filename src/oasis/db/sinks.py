@@ -15,6 +15,7 @@ from oasis.db.models import (
     DecisionLogRecord,
     InjectedFailureRecord,
     ScoreRecord,
+    TerminalWrites,
 )
 from oasis.rtpm.scores import DuplicateLayerScoreError
 from oasis.rtpm.scores import ScoreRecord as LayerScore
@@ -25,11 +26,12 @@ if TYPE_CHECKING:
 
 
 class _RunSink:
-    def __init__(self, db: Database, run_id: str) -> None:
+    def __init__(self, db: Database, run_id: str, *, terminal: TerminalWrites | None = None) -> None:
         if not run_id.strip():
             raise ValueError("A sink requires a run ID")
         self.db = db
         self.run_id = run_id
+        self.terminal = terminal
 
     def check_run(self, run_id: str) -> None:
         if run_id != self.run_id:
@@ -39,11 +41,17 @@ class _RunSink:
 class SQLiteDecisionSink(_RunSink):
     def write(self, record: DecisionRecord) -> None:
         self.check_run(record.run_id)
-        self.db.insert_decision(DecisionLogRecord(
+        row = DecisionLogRecord(
             run_id=record.run_id, decision_id=record.decision_id, component=record.component,
             decision=record.decision, inputs_json=record.inputs_json,
             justification=record.justification, created_at=record.created_at,
-        ))
+        )
+        if self.terminal is not None and record.component == "CM" and record.decision in ("store_config", "skip_store"):
+            if self.terminal.decision is not None:
+                raise ValueError("Duplicate terminal memory decision")
+            self.terminal.decision = row
+        else:
+            self.db.insert_decision(row)
 
 
 class SQLiteScoreSink(_RunSink):
@@ -67,13 +75,19 @@ class SQLiteMemoryStore(_RunSink):
 
     def add(self, entry: MemoryEntry) -> None:
         self.check_run(entry.source_run_id)
-        self.db.insert_config_memory(ConfigMemoryRecord(
+        row = ConfigMemoryRecord(
             mem_id=entry.mem_id, source_run_id=entry.source_run_id, task_id=entry.task_id,
             domain=entry.domain, statement=entry.statement, embed_model=entry.embed_model,
             embedding=struct.pack(f"<{len(entry.embedding)}f", *entry.embedding),
             complexity_json=entry.complexity_profile, budget_json=entry.budget, config_json=entry.config,
             quality=entry.quality, cost_usd=entry.cost_usd, created_at=entry.created_at,
-        ), validate_embedding=True)
+        )
+        if self.terminal is None:
+            self.db.insert_config_memory(row, validate_embedding=True)
+        elif self.terminal.memory is not None:
+            raise ValueError("Duplicate terminal memory entry")
+        else:
+            self.terminal.memory = row
 
     def all(self) -> list[MemoryEntry]:
         return [

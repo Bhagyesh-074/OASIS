@@ -81,11 +81,10 @@ The synthetic support-triage fixture in `tests/integration/eval/test_supervisor_
 Run the test after preparing the offline environment.
 
 ```sh
-uv run --offline --frozen python -m pytest -q -rx tests/integration/eval/test_supervisor_acceptance.py
-uv run --offline --frozen python -m pytest -q --runxfail tests/integration/eval/test_supervisor_acceptance.py
+uv run --offline --frozen python -m pytest -q tests/integration/eval/test_supervisor_acceptance.py
 ```
 
-The public LangGraph runner now completes the six-turn replacement trace. The test checks nine charges, nine layer scores and one applied replacement after reopening SQLite. The first replacement publication follows the sixth call. The second follows the ninth call and includes the mean of three incoming observations. The strict expected failure covers the missing final quality and memory write. Step 20 removes that marker and the pending exception once finalization is connected.
+The public LangGraph runner now completes the six-turn replacement trace. The test checks nine charges, nine layer scores and one applied replacement after reopening SQLite. The first replacement publication follows the sixth call. The second follows the ninth call and includes the mean of three incoming observations. The final answer matches the stored reference and earns 1.0 independently of the incoming window mean of 0.85. The test reopens SQLite to verify the final configuration, memory, totals and CM decision. Retrying the same terminal write leaves exactly one memory. Other cases exercise a missing reference, a nonmatching answer, a budget halt and a failed decision insert after the memory insert.
 
 Definition of done
 A component is done when its FR-mapped unit tests pass, it participates in a green end-to-end integration run, its decisions appear in the decision log with justifications, its costs appear in the accounting reconciliation, and its section of the paper's method description is drafted. The last condition exists because writing the method reveals design incoherence faster than any test.

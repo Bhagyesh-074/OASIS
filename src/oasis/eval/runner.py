@@ -38,7 +38,7 @@ from oasis.adapters.base import AdapterBase
 from oasis.adapters.crewai_stub import CrewAIStub
 from oasis.adapters.langgraph_adapter import LangGraphAdapter
 from oasis.api.routes_runs import ReplacementEventWriter, broadcast_run_event
-from oasis.cm import ConfigMemory, load_cm_config
+from oasis.cm import CompletedRun, ConfigMemory, load_cm_config
 from oasis.db.models import (
     AgentInstanceRecord,
     BudgetEventRecord,
@@ -46,6 +46,7 @@ from oasis.db.models import (
     RunRecord,
     TaskRecord,
     TeamConfigRecord,
+    TerminalWrites,
 )
 from oasis.db.sinks import (
     SQLiteDecisionSink,
@@ -53,6 +54,7 @@ from oasis.db.sinks import (
     SQLiteMemoryStore,
     SQLiteScoreSink,
 )
+from oasis.eval.fixture_quality import reference_quality
 from oasis.eval.lifecycle import RunCancelled, RunConflict, RunControl, own_run
 from oasis.eval.manifest import run_manifest
 from oasis.eval.monitor import OutputMonitor, Verifier
@@ -390,7 +392,8 @@ class BenchmarkRunner:
             run = requested
             manifest = run_manifest(run, use_memory=use_memory)
             run.manifest_json = manifest
-            decision_log = DecisionLog(run_id, SQLiteDecisionSink(self.db, run_id))
+            terminal = TerminalWrites() if arm == "full" else None
+            decision_log = DecisionLog(run_id, SQLiteDecisionSink(self.db, run_id, terminal=terminal))
             if existing is None:
                 self.db.create_run(run)
             elif not self.db.update_run_status(
@@ -408,7 +411,8 @@ class BenchmarkRunner:
                 context = RunContext(
                     run=run, task=stored, control=control, budget_state=state,
                     decision_log=decision_log, scores=SQLiteScoreSink(self.db, run_id),
-                    injections=SQLiteInjectionSink(self.db, run_id), memory=SQLiteMemoryStore(self.db, run_id),
+                    injections=SQLiteInjectionSink(self.db, run_id),
+                    memory=SQLiteMemoryStore(self.db, run_id, terminal=terminal),
                     gateway=gateway, backend_type=type(backend), adapter=self.get_adapter(run.framework),
                     use_memory=use_memory,
                 )
@@ -452,6 +456,9 @@ class BenchmarkRunner:
         status = "completed"
         status_detail: str | None = None
         observed_models: set[str] = set()
+        final_config: dict[str, Any] | None = None
+        quality: float | None = None
+        sizing: Estimate | None = None
         gw = context.gateway
         try:
             control.check_dispatch()
@@ -467,7 +474,7 @@ class BenchmarkRunner:
                 )
                 control.check_dispatch()
                 agents = self._prepare_team(context, roles, origin, sizing)
-                await self._run_turns(context, gw, roles, agents, observed_models)
+                final_config = await self._run_turns(context, gw, roles, agents, observed_models)
         except (RunCancelled, asyncio.CancelledError):
             control.request_cancel()
             status = "cancelled"
@@ -515,6 +522,15 @@ class BenchmarkRunner:
                 status_detail = f"adapter_teardown_error: {type(exc).__name__}"
                 logger.error("Run %s adapter teardown failed (%s)", run_id, type(exc).__name__)
 
+        if status == "completed" and not control.cancelled.is_set():
+            try:
+                if task.domain == "support_triage" and task.source == "authored" and task.reference_answer:
+                    outputs = self.db.get_agent_outputs(run_id)
+                    quality = reference_quality(outputs[-1].content if outputs else None, reference=task.reference_answer)
+            except ValueError as exc:
+                status = "failed"
+                status_detail = f"final_quality_error: {exc}"
+
         # 6. Finalize Run Record
         t_orch_end = time.perf_counter()
         elapsed_ms = int((t_orch_end - t0_orch) * 1000)
@@ -541,30 +557,77 @@ class BenchmarkRunner:
             if control.cancelled.is_set():
                 status = "cancelled"
                 status_detail = status_detail or "Cancelled by user request"
+            terminal = None
+            if status == "completed" and arm == "full":
+                try:
+                    if final_config is None or sizing is None:
+                        raise ValueError("Missing final configuration or sizing")
+                    self._stage_memory(context, sizing, final_config, quality, tot_cost, compliant_all)
+                    terminal = context.memory.terminal
+                except Exception as exc:  # noqa: BLE001 — discard staged writes on failed preparation.
+                    status = "failed"
+                    status_detail = f"memory_error: {type(exc).__name__}"
+            if status != "completed":
+                quality = None
+                final_config = None
             decision_log.seal()
-            committed = self.db.finalize_run(
-                run_id=run_id,
-                totals={
-                    "tokens": tot_tokens,
-                    "cost_usd": tot_cost,
-                    "calls": tot_calls,
-                    "supervision_tokens": budget_state.supervision_tokens,
-                    "supervision_cost_usd": budget_state.supervision_cost_usd,
-                },
-                compliant_all=compliant_all,
-                quality_composite=None,
-                status=status,
-                status_detail=status_detail,
-                wall_ms=wall_ms,
-                orchestration_ms=orch_ms,
-                observed_models=observed_models,
-            )
+            totals = {
+                "tokens": tot_tokens, "cost_usd": tot_cost, "calls": tot_calls,
+                "supervision_tokens": budget_state.supervision_tokens,
+                "supervision_cost_usd": budget_state.supervision_cost_usd,
+            }
+            try:
+                committed = self.db.finalize_run(
+                    run_id=run_id, totals=totals, compliant_all=compliant_all,
+                    quality_composite=quality, final_config=final_config if arm == "full" else None,
+                    quality_policy="support-triage-reference-v0" if quality is not None else None,
+                    terminal=terminal, status=status, status_detail=status_detail,
+                    wall_ms=wall_ms, orchestration_ms=orch_ms, observed_models=observed_models,
+                )
+            except Exception as exc:  # Preserve usage after a rolled-back terminal write.
+                if terminal is None:
+                    raise
+                status = "failed"
+                committed = self.db.finalize_run(
+                    run_id=run_id, totals=totals, compliant_all=compliant_all,
+                    status=status, status_detail=f"finalization_error: {type(exc).__name__}",
+                    wall_ms=wall_ms, orchestration_ms=orch_ms, observed_models=observed_models,
+                )
 
         if committed:
             broadcast_run_event(run_id, "run_completed", {"run_id": run_id, "status": status, "compliant": compliant_all})
         final_run = self.db.get_run(run_id)
         assert final_run is not None
         return final_run
+
+    def _stage_memory(
+        self, ctx: RunContext, sizing: Estimate, config: dict[str, Any],
+        quality: float | None, cost: float, compliant: bool,
+    ) -> None:
+        """Use the run's decision log and CM policy before sealing the terminal transaction."""
+        task = ctx.task
+        if ctx.memory.terminal is None:
+            raise RuntimeError("Missing terminal write buffer")
+        if quality is None or not compliant or ctx.run.mode == "replay":
+            if quality is None:
+                reason = "No independent final quality is available."
+            elif not compliant:
+                reason = "The run exceeded its budget."
+            else:
+                reason = "Replay cannot seed the live configuration store."
+            ctx.decision_log.record(
+                "CM", "skip_store",
+                {"source_run_id": ctx.run.run_id, "task_id": task.task_id, "quality": quality, "cost_usd": cost},
+                reason,
+            )
+            return
+        encoder = MiniLMEmbedder(load_complexity_config().sbert_model)
+        memory = ConfigMemory(load_cm_config(), ctx.memory, encoder, ctx.decision_log)
+        memory.maybe_store(CompletedRun(
+            source_run_id=ctx.run.run_id, task_id=task.task_id, domain=task.domain, statement=task.statement,
+            complexity_profile=sizing.model_dump(mode="json"), budget=ctx.budget_state.budget.model_dump(),
+            config=config, quality=quality, cost_usd=cost,
+        ))
 
     def _persist_admission(self, admission: dict[str, Any]) -> None:
         event = BudgetEventRecord.model_validate(admission)
@@ -648,7 +711,7 @@ class BenchmarkRunner:
     async def _run_turns(
         self, context: RunContext, gw: Gateway, roles: list[dict[str, Any]],
         agent_instances: list[AgentInstanceRecord], observed_models: set[str],
-    ) -> None:
+    ) -> dict[str, Any]:
         control = context.control
         adapter = context.adapter
         turns = TurnSession(context, agent_instances, roles)
@@ -691,6 +754,7 @@ class BenchmarkRunner:
             close = getattr(events, "close", None)
             if close is not None:
                 close()
+        return turns.final_config()
 
     async def run_matrix(
         self,
