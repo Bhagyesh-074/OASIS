@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import random
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +19,7 @@ from oasis.eval.runner import BenchmarkRunner
 from oasis.gateway.fake_llm import FakeLLM
 from oasis.rbe.budget import Budget
 from oasis.rtpm.config import load_rtpm_config
-from oasis.rtpm.embedder import MiniLMEmbedder
+from oasis.rtpm.embedder import MiniLMEmbedder, load_encoder
 from oasis.rtpm.l1_embed import score_l1
 from oasis.tce.heuristic import estimate
 
@@ -58,9 +59,14 @@ class TriageEmbeddings:
 
 
 @pytest.fixture
-def embeddings(monkeypatch: pytest.MonkeyPatch) -> None:
+def embeddings(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     # Both TCE and RTPM use the external encoder. Leave their scoring logic intact.
     monkeypatch.setattr(sentence_transformers, "SentenceTransformer", lambda *args, **kwargs: TriageEmbeddings())
+    load_encoder.cache_clear()
+    try:
+        yield
+    finally:
+        load_encoder.cache_clear()
 
 
 class TriageLLM(FakeLLM):

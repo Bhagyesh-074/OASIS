@@ -509,6 +509,8 @@ class ConfigMemory:
             decision=decision_name,
             inputs={
                 "similarity": top_sim,
+                "embed_model": self._embed_model,
+                "domain": domain,
                 "similarity_floor": self._cfg.similarity_floor,
                 "k": self._cfg.k,
                 "excluded_count": excluded_count,

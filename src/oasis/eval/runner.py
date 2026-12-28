@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import os
 import time
@@ -36,6 +37,7 @@ from oasis.adapters.base import AdapterBase
 from oasis.adapters.crewai_stub import CrewAIStub
 from oasis.adapters.langgraph_adapter import LangGraphAdapter
 from oasis.api.routes_runs import broadcast_run_event
+from oasis.cm import ConfigMemory, load_cm_config
 from oasis.db.models import (
     AgentInstanceRecord,
     AgentOutputRecord,
@@ -59,7 +61,10 @@ from oasis.gateway.jsonl_sink import JSONLSink
 from oasis.gateway.litellm_hooks import Gateway, GatewayHaltError
 from oasis.rbe.budget import Budget, BudgetState
 from oasis.rbe.reducer import BudgetInfeasibleError, TeamReducer
+from oasis.rtpm.embedder import MiniLMEmbedder
+from oasis.tce import Estimate, load_complexity_config
 from oasis.tce import estimate as estimate_complexity
+from oasis.tce.roles import roles_for_size
 from oasis.xai.decision_log import DecisionLog
 
 CONFIG_DIR = Path(__file__).resolve().parent.parent.parent.parent / "config"
@@ -82,6 +87,10 @@ _UNAVAILABLE_ARMS = {
 }
 _CACHE_WRITE_LOCK = Lock()
 logger = logging.getLogger(__name__)
+
+
+class MemorySeedUnavailable(RuntimeError):
+    """A matching team requires the memory-hit execution path."""
 
 
 class ReplayCacheMissError(RuntimeError):
@@ -186,6 +195,7 @@ class RunContext:
     gateway: Gateway
     backend_type: type
     adapter: AdapterBase
+    use_memory: bool = False
 
 
 class BenchmarkRunner:
@@ -243,20 +253,11 @@ class BenchmarkRunner:
         run_id: str | None = None,
         *,
         decision_log: DecisionLog,
+        estimate_result: Estimate | None = None,
     ) -> tuple[list[dict[str, Any]], str, list[dict[str, Any]]]:
         """Configure team roles and pre-execution reductions for the chosen arm."""
         decision_log.require_run(run_id)
         decision_log.require_open()
-        all_roles = [
-            "researcher",
-            "analyst",
-            "planner",
-            "executor",
-            "reviewer",
-            "synthesizer",
-            "editor",
-            "verifier",
-        ]
         roles: list[dict[str, Any]] = []
         origin = "baseline"
         reductions: list[dict[str, Any]] = []
@@ -279,18 +280,9 @@ class BenchmarkRunner:
             ]
         elif arm in ("tce_only", "tce_rbe", "full"):
             origin = "estimator"
-            estimate_result = estimate_complexity(task.statement, domain=task.domain, decision_log=decision_log)
-            mvts = estimate_result.mvts
-            for i in range(mvts):
-                roles.append({
-                    "role": all_roles[i % len(all_roles)],
-                    "template_id": "fast_cheap",
-                    "model": "gpt-4o-mini-2024-07-18",
-                    "temperature": 0.2,
-                    "est_tokens": 15000,
-                    "est_wall_seconds": 20.0,
-                    "est_calls": 4,
-                })
+            if estimate_result is None:
+                estimate_result = estimate_complexity(task.statement, domain=task.domain, decision_log=decision_log)
+            roles = roles_for_size(estimate_result.mvts)
         else:
             # vanilla_fixed, rbe_only, monitor_only (default size 3)
             origin = "baseline"
@@ -324,8 +316,9 @@ class BenchmarkRunner:
         *,
         retry_of_run_id: str | None = None,
         replay_session_id: str | None = None,
+        use_memory: bool = False,
     ) -> RunRecord:
-        """Execute a single benchmark run under the specified arm and budget."""
+        """Execute one run. Memory lookup is opt-in for tce_rbe and required for full."""
         if arm not in _EXECUTABLE_ARMS and arm not in _UNAVAILABLE_ARMS:
             raise ValueError(f"Unsupported benchmark arm: {arm!r}")
         if arm in _UNAVAILABLE_ARMS:
@@ -333,6 +326,9 @@ class BenchmarkRunner:
                 f"Cannot execute arm {arm!r}: {_UNAVAILABLE_ARMS[arm]}"
             )
 
+        if use_memory and arm not in ("tce_rbe", "full"):
+            raise ValueError("Memory lookup requires the tce_rbe or full arm")
+        use_memory = use_memory or arm == "full"
         run_id = str(ulid.ULID()) if run_id is None else run_id
         if not run_id.strip():
             raise ValueError("Run ID must not be blank")
@@ -364,6 +360,8 @@ class BenchmarkRunner:
                 status="running", started_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             )
             condition = ("task_id", "arm", "seed", "job_id", "framework", "mode", "oracle_k")
+            if existing is not None and self._memory_setting(existing) != use_memory:
+                raise RunConflict("Memory setting differs from the queued run")
             if existing is not None:
                 for key in (*condition, "retry_of_run_id", "replay_session_id"):
                     if getattr(existing, key) != getattr(requested, key):
@@ -373,11 +371,13 @@ class BenchmarkRunner:
                 previous = self.db.get_run(retry_of_run_id)
                 if previous is None or previous.status in ("queued", "running"):
                     raise ValueError("A retry requires a finished prior attempt")
+                if self._memory_setting(previous) != use_memory:
+                    raise ValueError("Retry mismatch for use_memory")
                 for key in condition:
                     if getattr(previous, key) != getattr(requested, key):
                         raise ValueError(f"Retry mismatch for {key}")
             run = requested
-            manifest = run_manifest(run)
+            manifest = run_manifest(run, use_memory=use_memory)
             run.manifest_json = manifest
             decision_log = DecisionLog(run_id, SQLiteDecisionSink(self.db, run_id))
             if existing is None:
@@ -399,6 +399,7 @@ class BenchmarkRunner:
                     decision_log=decision_log, scores=SQLiteScoreSink(self.db, run_id),
                     injections=SQLiteInjectionSink(self.db, run_id), memory=SQLiteMemoryStore(self.db, run_id),
                     gateway=gateway, backend_type=type(backend), adapter=self.get_adapter(run.framework),
+                    use_memory=use_memory,
                 )
                 worker = asyncio.create_task(self._execute_run(context))
                 try:
@@ -449,11 +450,12 @@ class BenchmarkRunner:
                 status = "failed"
                 status_detail = "global_spend_limit"
             else:
+                sizing = self._estimate_team(context) if arm in ("tce_only", "tce_rbe", "full") else None
                 roles, origin, _ = self.prepare_team_roles(
-                    task, arm, run_budget, run_id=run_id, decision_log=decision_log,
+                    task, arm, run_budget, run_id=run_id, decision_log=decision_log, estimate_result=sizing,
                 )
                 control.check_dispatch()
-                agents = self._prepare_team(context, roles, origin)
+                agents = self._prepare_team(context, roles, origin, sizing)
                 await self._run_turns(context, gw, roles, agents, observed_models)
         except (RunCancelled, asyncio.CancelledError):
             control.request_cancel()
@@ -482,6 +484,9 @@ class BenchmarkRunner:
             )
             status = halt["status"]
             status_detail = halt["halt_reason"]
+        except MemorySeedUnavailable as exc:
+            status = "failed"
+            status_detail = str(exc)
         except ReplayCacheMissError as exc:
             status = "failed"
             status_detail = f"cache_miss_in_replay: {exc}"
@@ -554,8 +559,32 @@ class BenchmarkRunner:
         self.db.insert_budget_event(event)
         broadcast_run_event(event.run_id, "budget_event", event.model_dump(mode="json"))
 
+    @staticmethod
+    def _memory_setting(run: RunRecord) -> bool:
+        manifest = json.loads(run.manifest_json) if isinstance(run.manifest_json, str) else run.manifest_json
+        return bool(manifest.get("use_memory", run.arm == "full"))
+
+    def _estimate_team(self, context: RunContext) -> Estimate:
+        task = context.task
+        if not context.use_memory:
+            return estimate_complexity(task.statement, domain=task.domain, decision_log=context.decision_log)
+
+        config = load_complexity_config()
+        encoder = MiniLMEmbedder(config.sbert_model)
+        memory = ConfigMemory(load_cm_config(), context.memory, encoder, context.decision_log)
+        retrieval = memory.retrieve(
+            task.statement, domain=task.domain, exclude_task_ids={task.task_id},
+            exclude_run_ids={context.run.run_id},
+        )
+        if retrieval.seed is not None:
+            raise MemorySeedUnavailable("Memory hit requires stored-team execution")
+        context.control.check_dispatch()
+        return estimate_complexity(
+            task.statement, domain=task.domain, config=config, embedder=encoder, decision_log=context.decision_log,
+        )
+
     def _prepare_team(
-        self, context: RunContext, roles: list[dict[str, Any]], origin: str,
+        self, context: RunContext, roles: list[dict[str, Any]], origin: str, sizing: Estimate | None,
     ) -> dict[str, str]:
         run_id = context.run.run_id
         arm = context.run.arm
@@ -565,6 +594,8 @@ class BenchmarkRunner:
             origin=origin,
             topology="hub_and_spoke",
             roles_json=roles,
+            mvts_proposed=sizing.mvts if sizing else None,
+            subscores_json=sizing.model_dump(mode="json") if sizing else None,
         )
         self.db.insert_team_config(team_cfg)
 

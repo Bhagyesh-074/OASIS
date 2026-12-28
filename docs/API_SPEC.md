@@ -41,6 +41,7 @@ POST /v1/estimate — complexity only, no side effects.
 { "mvts": 3,
   "subscores": { "subtask_count": 4, "skill_clusters": 3, "dep_density": 0.42 },
   "weights": { "subtask_count": 0.4, "skill_clusters": 0.4, "dep_density": 0.2 },
+  "contributions": { "subtask_count": 0.171429, "skill_clusters": 0.114286, "dep_density": 0.084 },
   "subtasks": ["retrieve papers", "extract claims", "compare", "format table"],
   "justification": "…", "latency_ms": 63 }
 ```
@@ -80,6 +81,8 @@ POST /v1/runs — start a run. Returns immediately with 202.
 // 202
 { "run_id": "01J…", "status": "queued", "events_url": "/v1/runs/01J…/events" }
 ```
+
+For a single `tce_rbe` run, set `use_memory` to true to request a lookup before sizing. The default keeps the comparison independent of stored configurations. The runner excludes the current task and run. A miss records the proposed size and all three weighted contributions before budget reduction. A matching stored team requires the execution path planned for Step 27. The `full` arm requires memory lookup when enabled.
 
 Valid arm values are the eight ablation configurations: vanilla_fixed, single_agent, captainagent, tce_only, rbe_only, monitor_only, tce_rbe, full.
 
