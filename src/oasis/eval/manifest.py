@@ -25,6 +25,7 @@ MANIFEST_DISTRIBUTIONS = (
     "oasis",
     "datasets",
     "fastapi",
+    "langgraph",
     "litellm",
     "networkx",
     "numpy",

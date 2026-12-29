@@ -16,8 +16,9 @@ import numpy as np
 import pytest
 import pytest_asyncio
 import sentence_transformers
+from langgraph.graph.state import CompiledStateGraph
 
-from oasis.adapters.langgraph_adapter import LangGraphAdapter
+from oasis.adapters.langgraph_adapter import LangGraphAdapter, LangGraphRun
 from oasis.db.migrate import apply_migrations
 from oasis.db.models import Database, RunRecord, TaskRecord
 from oasis.eval.fixture_quality import reference_quality
@@ -203,6 +204,71 @@ async def triage_run(
     (attempt,) = attempts
     assert not saved.finalize_run(**attempt)
     return saved, run, provider
+
+
+@pytest.mark.asyncio
+async def test_native_langgraph_routes_successor_from_same_checkpoint_thread(
+    triage_case: tuple[Database, TaskRecord], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Observe the native checkpoints at the public runner's output boundaries."""
+    db, task = triage_case
+    provider = TriageLLM()
+    runner = BenchmarkRunner(db=db, fake_llm=provider, cache_dir=tmp_path / "calls")
+    original_run = LangGraphAdapter.run
+    handles = []
+    snapshots = []
+
+    def observe(adapter: LangGraphAdapter, handle: LangGraphRun, prompt: str) -> Iterator[dict[str, Any]]:
+        handles.append(handle)
+        assert isinstance(handle.graph, CompiledStateGraph)
+        for event in original_run(adapter, handle, prompt):
+            snapshot = handle.graph.get_state(handle.run_config)
+            assert snapshot.values["messages"][-1]["agent"] == event["agent"]
+            snapshots.append(snapshot)
+            yield event
+
+    monkeypatch.setattr(LangGraphAdapter, "run", observe)
+    result = await runner.run_task(task, arm="full", framework="langgraph", seed=1)
+    assert result.status == "completed", result.status_detail
+    assert json.loads(str(result.manifest_json))["library_versions"]["langgraph"] == "1.3.6"
+    (handle,) = handles
+    assert len(snapshots) == 12
+    assert {s.config["configurable"]["thread_id"] for s in snapshots} == {handle.thread_id}
+    assert len({s.config["configurable"]["checkpoint_id"] for s in snapshots}) == 12
+    assert [s.values["step_count"] for s in snapshots] == list(range(1, 13))
+    assert snapshots[5].next == ("supervisor",) and snapshots[6].next == ("slot_0",)
+    assert snapshots[-1].next == () and snapshots[-1].values["status"] == "completed"
+    assert handle.is_torn_down and handle.checkpoints.get_tuple(handle.run_config) is None
+
+    saved = Database(db.db_path)
+    outgoing, incoming = saved.get_agent_instances(result.run_id)
+    (swap,) = saved.get_replacement_events(result.run_id)
+    before, after = snapshots[5].values, snapshots[6].values
+    assert before["routes"] == {outgoing.role: outgoing.agent_id}
+    assert after["routes"] == {incoming.role: incoming.agent_id}
+    assert after["messages"][:6] == before["messages"]
+    assert after["messages"][-1]["target"] == incoming.agent_id == swap.in_agent_id
+    assert after["last_swap"]["out_agent"] == outgoing.agent_id == swap.out_agent_id
+    assert after["last_swap"]["pre_swap_message_count"] == 6
+    handoff = after["handoffs"][incoming.agent_id]
+    assert handoff["tokens"] == swap.handoff_tokens and handoff["summary"]
+
+    calls = [json.loads(line) for line in (tmp_path / "calls" / "runs.jsonl").read_text("utf8").splitlines()]
+    productive = [call for call in calls if call["purpose"] == "productive"]
+    assert len(calls) == result.total_calls == provider.call_count == 9
+    assert len(productive) == 6
+    for index, (checkpoint, call) in enumerate(zip(snapshots[1::2], productive, strict=True)):
+        message = checkpoint.values["messages"][-1]
+        agent = outgoing if index < 3 else incoming
+        assert message["content"] == ANSWERS[index]
+        assert message["agent"] == call["agent_id"] == agent.agent_id
+        assert message["call_id"] == call["call_id"]
+        assert message["accounting"]["model"] == call["model"] == agent.model
+        if index >= 3:
+            prompt = call["messages"][1]["content"]
+            assert all(answer in prompt for answer in ANSWERS[:index])
+            assert handoff["summary"] in prompt and "Handoff:" in prompt
+    assert outgoing.model != incoming.model
 
 
 def test_full_supervisor_support_triage(

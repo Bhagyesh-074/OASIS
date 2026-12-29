@@ -72,7 +72,15 @@ The runner accepts a verifier mapping keyed by the stored task's verifier type. 
 
 Run `uv run --offline --frozen python -m pytest -q tests/integration/eval/test_turn_replacement.py` to check the adapter and Gateway together. The test supplies a flag after turn three of a six-turn LangGraph session. The replacement engine selects the template and requests the handoff reservation. The turn session applies the confirmed event. The fourth request must match the scripted hash for the incoming model, system prompt, prior outputs and handoff. The test also checks that stale agents cannot dispatch and that a failed successor insert rolls back both database changes.
 
-The full supervisor acceptance test covers automatic flag routing and finalization. The adapter test uses the repository's LangGraph implementation. Native framework verification follows in Step 24.
+### Native LangGraph verification
+
+Run the full supervisor against the compiled LangGraph graph with the scripted provider and embedding fixture.
+
+```sh
+uv run --offline --frozen python -m pytest -q --require-models tests/integration/eval/test_supervisor_acceptance.py::test_native_langgraph_routes_successor_from_same_checkpoint_thread
+```
+
+The test reads the native checkpoint after each of six supervisor decisions and six agent outputs. It checks that the same thread retains the first three outputs, routes the fourth turn to the new agent and supplies the handoff and prior answers to each remaining turn. The Gateway records confirm the model and call ID at each invocation. Teardown deletes the in-memory thread. SQLite retains the run evidence.
 
 ## Offline supervisor demo
 

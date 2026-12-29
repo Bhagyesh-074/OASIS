@@ -73,6 +73,8 @@ RTPM's judge calls consume the same budget as productive work and are tagged pur
 TCE's team size changes per-agent budget share, so a smaller team gives each agent more room. Whether this compensates for lost parallelism or compounds into worse quality is measurable only with both mechanisms varying independently, which the ablation matrix provides.
 
 5. Framework adapter contract
+The LangGraph adapter compiles a native graph with a supervisor and a stable node per role. Conditional edges select the role and the checkpointed roster identifies its active agent. The graph pauses after each node. At the output boundary a confirmed replacement updates the roster and handoff in the same in-memory checkpoint thread. The next node reads prior messages from that thread and calls the shared Gateway through the turn callback. Teardown removes the thread. SQLite remains the durable run record.
+
 Every adapter implements the same five operations: build(config) returns a runnable, run(runnable, task) yields output events, swap(runnable, out_agent, in_agent, handoff) returns success or a not-supported signal, capabilities() declares whether mid-run swap is available, and teardown(). LangGraph reports full mid-run swap. AutoGen reports task-boundary swap only. The paper reports results separately by capability rather than averaging over frameworks with different powers, and the CrewAI adapter exists as a stub returning not-supported, documenting the limitation honestly.
 
 6. Determinism strategy
