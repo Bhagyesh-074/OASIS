@@ -9,14 +9,13 @@ import keyword
 import re
 import textwrap
 
-import ulid
-
 from oasis.bench.models import CONTEXT_MARKER
 from oasis.db.models import AgentOutputRecord, TaskRecord
 from oasis.rtpm.l3_verifiers import docker_sandbox
+from oasis.rtpm.l3_verifiers.evidence import CODE_VERSION, CodeEvidence
 from oasis.rtpm.scores import ScoreRecord
 
-VERSION = "pytest-verifier-v1"
+VERSION = CODE_VERSION
 FENCE = re.compile(r"(?ms)^[ \t]*\x60\x60\x60(?:python|py)?[ \t]*\r?\n(.*?)^[ \t]*\x60\x60\x60[ \t]*\r?$", re.IGNORECASE)
 
 
@@ -86,15 +85,10 @@ def verify_pytest(task: TaskRecord, output: AgentOutputRecord) -> ScoreRecord:
     else:
         digest = hashlib.sha256(payload).hexdigest()
         result = docker_sandbox.execute(payload)
-    valid = result.outcome in ("passed", "failed")
-    return ScoreRecord(
-        score_id=str(ulid.ULID()), output_id=output.output_id, layer="l3_verifier",
-        rubric_version=VERSION, composite=float(result.outcome == "passed") if valid else None,
-        details_json={
-            "verifier": "pytest", "version": VERSION, "outcome": result.outcome,
-            "reason": result.reason, "valid": valid, "task_id": task.task_id,
-            "source": task.source, "request_sha256": digest, "image_id": result.image_id,
-            "wall_seconds": docker_sandbox.WALL_SECONDS, "memory_bytes": docker_sandbox.MEMORY_BYTES,
-            "output_limit_bytes": docker_sandbox.OUTPUT_BYTES, "output_bytes": result.output_bytes,
-        },
-    )
+    return CodeEvidence(
+        task_id=task.task_id, outcome=result.outcome, reason=result.reason,
+        valid=result.outcome in ("passed", "failed"), source=task.source,
+        request_sha256=digest, image_id=result.image_id,
+        wall_seconds=docker_sandbox.WALL_SECONDS, memory_bytes=docker_sandbox.MEMORY_BYTES,
+        output_limit_bytes=docker_sandbox.OUTPUT_BYTES, output_bytes=result.output_bytes,
+    ).record(output.output_id)

@@ -66,7 +66,11 @@ The Gateway settles supervision usage before parsing. An empty response raises `
 
 Run `uv run --offline --frozen python -m pytest -q tests/integration/eval/test_output_monitoring.py` to exercise the public runner with the LangGraph adapter. The sustained breach test configures three turns per role using the adapter's existing schedule option. The fixed baseline normally schedules one turn per role in LangGraph. The test checks three weak turns, a single dip on another agent and a third agent with strong scores. It verifies persisted scores before publication and links each flag to its triggering output.
 
-The runner accepts a verifier mapping keyed by the stored task's verifier type. Each callable receives the task and output and returns an L3 record. The test registers a synthetic verifier. The runner registers numeric consistency by default. The code verifier uses the isolated image described below. Research QA uses the citation verifier described below. Missing or invalid required evidence stops the run before a composite can enter the window.
+The runner selects the verifier by the stored task declaration. A task without a verifier records `l3_applicable=false` in `monitor_scored` and has no L3 row. A declared verifier produces one L3 row with the task ID, verifier, version, applicability, raw outcome, reason, validity and domain-specific details. A missing implementation or runtime failure records `unavailable` with a null grade. An abstention keeps its original reason and evidence. The monitor stops before updating the window in both cases.
+
+The monitor validates task and output identity, expected verifier, version, raw comparisons and grade before writing the row. It validates the stored evidence again before computing the composite. Contradictory or out-of-range scores stop the run. Registered custom verifiers retain their raw metadata and supplied grades in the interval from zero to one. The integration tests compare live FakeLLM and replay evidence, including an output with all three independent layers.
+
+Run `uv run --offline --frozen python -m pytest -q tests/unit/rtpm/test_l3_evidence.py tests/integration/eval/test_output_monitoring.py tests/contract/db/test_event_contracts.py` to verify the typed evidence contract.
 
 ## Citation verification
 
