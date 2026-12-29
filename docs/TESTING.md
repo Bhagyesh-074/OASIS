@@ -66,7 +66,21 @@ The Gateway settles supervision usage before parsing. An empty response raises `
 
 Run `uv run --offline --frozen python -m pytest -q tests/integration/eval/test_output_monitoring.py` to exercise the public runner with the LangGraph adapter. The sustained breach test configures three turns per role using the adapter's existing schedule option. The fixed baseline normally schedules one turn per role in LangGraph. The test checks three weak turns, a single dip on another agent and a third agent with strong scores. It verifies persisted scores before publication and links each flag to its triggering output.
 
-The runner accepts a verifier mapping keyed by the stored task's verifier type. Each callable receives the task and output and returns an L3 record. The test registers a synthetic verifier. The runner registers numeric consistency by default. The code verifier uses the isolated image described below. Citation verification follows in Step 34. Missing or invalid required evidence stops the run before a composite can enter the window.
+The runner accepts a verifier mapping keyed by the stored task's verifier type. Each callable receives the task and output and returns an L3 record. The test registers a synthetic verifier. The runner registers numeric consistency by default. The code verifier uses the isolated image described below. Research QA uses the citation verifier described below. Missing or invalid required evidence stops the run before a composite can enter the window.
+
+## Citation verification
+
+The runner registers `citation-resolve-v1` for research QA. The supplied HotpotQA paragraphs have stable IDs formed from the task ID and the one-based paragraph position in the frozen statement. For example, `research#p01` identifies the first paragraph in task `research`. The verifier checks each title against the actual paragraph header and rejects mismatched or duplicate mappings. The prompts and benchmark hashes stay intact.
+
+Use a short answer and explicit citations, such as `Yes. [Scott Derrickson] [Ed Wood]`. Bracketed paragraph IDs and their local aliases `[P01]` and `[P02]` are also accepted. An explicit `Sources:` list may use semicolons between titles. Plain mentions of a title do not count as citations. Answer comparison normalizes Unicode, case, whitespace and terminal punctuation.
+
+The L3 row records citation presence, per-citation resolution, designated support, missing IDs and answer agreement independently. A score of 1 requires the reference answer and all designated supporting paragraphs, with no unrelated citations. A missing, fabricated, irrelevant or incomplete citation set, a recorded 404 or 410, or a wrong answer earns 0. This checks agreement with the dataset's supporting labels. It does not infer whether an arbitrary passage entails a new claim.
+
+External studies may supply `supporting_references` and `external_responses` in the trusted task specification. Use `capture_response(identifier, status_code, body).model_dump()` from `oasis.rtpm.l3_verifiers.citation_records` to record an approved HTTP response before evaluation. The record includes the canonical identifier, status and SHA-256 of the body. A transport failure uses a null status. A DOI and its doi.org URL resolve to one key. URL paths retain case. A successful response establishes resolution only. Supporting status requires a designated reference.
+
+A missing recording produces `offline_miss`. A transport failure or a non-success status other than 404 or 410 produces `unreachable`. These outcomes and invalid task evidence retain a null composite, and the monitor stops before updating its window. Evaluation and replay use only supplied records and make no network calls. The 20 frozen research tasks contain no external references. The DOI and URL fixtures exercise recorded responses separately.
+
+Run `uv run --offline --frozen python -m pytest -q tests/unit/rtpm/test_citation_resolve.py tests/integration/eval/test_output_monitoring.py::test_citation_verification_in_runner tests/invariant/eval/test_replay_purity.py` for the citation checks.
 
 ## Isolated code verification
 

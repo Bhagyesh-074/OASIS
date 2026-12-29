@@ -82,6 +82,7 @@ from oasis.replacement.engine import ReplacementEngine
 from oasis.replacement.events import ReplacementEvent
 from oasis.replacement.templates import TemplateLibrary, load_template_library
 from oasis.rtpm.embedder import MiniLMEmbedder
+from oasis.rtpm.l3_verifiers.citation_resolve import verify_citations
 from oasis.rtpm.l3_verifiers.numeric_consistency import verify_numeric_consistency
 from oasis.rtpm.l3_verifiers.pytest_verifier import verify_pytest
 from oasis.tce import Estimate, estimate_with_planner, load_complexity_config
@@ -201,7 +202,8 @@ class BenchmarkRunner:
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.fake_llm = fake_llm
         self.verifiers = {
-            "numeric_consistency": verify_numeric_consistency, "pytest": verify_pytest, **(verifiers or {}),
+            "numeric_consistency": verify_numeric_consistency, "pytest": verify_pytest,
+            "citation_resolve": verify_citations, **(verifiers or {}),
         }
 
     def _backend_and_sink(
