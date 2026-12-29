@@ -108,8 +108,9 @@ class AdapterBase(abc.ABC):
         Yields
         ------
         dict
-            Output event dicts with at minimum
-            ``{"agent": str, "content": str}``.
+            Productive outputs include ``agent`` and ``content``. Boundary adapters
+            may first yield a ``boundary_swap`` event with ``out_agent`` and ``in_agent``
+            so the runner can confirm the transition before dispatch.
         """
         ...
 

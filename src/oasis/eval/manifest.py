@@ -23,6 +23,7 @@ MODEL_ENV_DEFAULTS = {
 }
 MANIFEST_DISTRIBUTIONS = (
     "oasis",
+    "ag2",
     "datasets",
     "fastapi",
     "langgraph",

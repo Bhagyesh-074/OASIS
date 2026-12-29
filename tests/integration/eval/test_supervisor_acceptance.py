@@ -271,6 +271,86 @@ async def test_native_langgraph_routes_successor_from_same_checkpoint_thread(
     assert outgoing.model != incoming.model
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interval", [3, 4, 6])
+async def test_native_ag2_boundary_lifecycle(
+    triage_case: tuple[Database, TaskRecord], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interval: int,
+) -> None:
+    from autogen import GroupChat
+
+    from oasis.adapters.autogen_adapter import AutoGenAdapter, AutoGenRunnable
+
+    db, task = triage_case
+    provider = TriageLLM()
+    runner = BenchmarkRunner(db=db, fake_llm=provider, cache_dir=tmp_path / "calls")
+    original_run = AutoGenAdapter.run
+    boundaries = []
+    published = []
+    handles = []
+
+    def observe(adapter: AutoGenAdapter, handle: AutoGenRunnable, prompt: str) -> Iterator[dict[str, Any]]:
+        handles.append(handle)
+        assert isinstance(handle.groupchat, GroupChat)
+        if interval == 3:
+            assert handle.config["boundary_interval"] == 3
+        else:
+            handle.config["boundary_interval"] = interval
+        for event in original_run(adapter, handle, prompt):
+            if event.get("type") == "boundary_swap":
+                speaker = handle.groupchat.agent_by_name(event["in_agent"])
+                assert speaker is not None and handle.groupchat.agent_by_name(event["out_agent"]) is None
+                boundaries.append((speaker, list(handle.groupchat.messages), provider.call_count))
+            yield event
+
+    def publish(run_id: str, kind: str, data: dict[str, Any]) -> None:
+        if kind == "replacement" and data["quality_after"] is None:
+            stored = Database(db.db_path)
+            event = stored.get_replacement_event(data["event_id"])
+            assert event.outcome == data["outcome"]
+            published.append((event.outcome, len(stored.get_agent_instances(run_id)), provider.call_count))
+
+    monkeypatch.setattr(AutoGenAdapter, "run", observe)
+    monkeypatch.setattr("oasis.api.routes_runs.broadcast_run_event", publish)
+    result = await runner.run_task(task, arm="full", framework="autogen")
+    assert result.status == "completed", result.status_detail
+    assert json.loads(str(result.manifest_json))["library_versions"]["ag2"] == "0.11.5"
+    assert provider.call_count == result.total_calls == 9
+    (handle,) = handles
+    assert handle.is_torn_down and not handle.pending_swaps and not handle.groupchat.messages
+    saved = Database(db.db_path)
+    agents = saved.get_agent_instances(result.run_id)
+    (event,) = saved.get_replacement_events(result.run_id)
+    assert event.step == 3 and event.swap_mode == "boundary"
+    assert published[0] == ("pending", 1, 6)
+    decisions = [row.decision for row in saved.get_decisions(result.run_id)]
+    assert decisions.count("replacement_pending") == 1
+    assert saved.get_replacement_suppression_rate(result.run_id) == 0.0
+    if interval == 6:
+        assert not boundaries and published[1:] == [("cancelled", 1, 9)]
+        assert event.outcome == "cancelled" and event.in_agent_id is None and event.candidate_agent_id
+        assert len(agents) == 1 and agents[0].active_to_step is None
+        assert decisions.count("replacement_cancelled") == 1 and "replace_agent" not in decisions
+        return
+
+    assert published[1:] == [("executed", 2, interval + 3)]
+    assert decisions.count("replace_agent") == 1 and "replacement_cancelled" not in decisions
+    outgoing, incoming = agents
+    assert outgoing.active_to_step == interval and incoming.active_from_step == interval + 1
+    assert event.outcome == "executed" and event.in_agent_id == incoming.agent_id == event.candidate_agent_id
+    ((speaker, history, call_count),) = boundaries
+    assert call_count == interval + 3 and speaker.name == incoming.agent_id
+    assert speaker.model == incoming.model != outgoing.model
+    assert [message["content"] for message in history] == list(ANSWERS[:interval])
+    calls = [json.loads(line) for line in (tmp_path / "calls" / "runs.jsonl").read_text("utf8").splitlines()]
+    productive = [call for call in calls if call["purpose"] == "productive"]
+    assert [call["agent_id"] for call in productive] == [outgoing.agent_id] * interval + [incoming.agent_id] * (6 - interval)
+    for index, call in enumerate(productive[interval:], interval):
+        assert call["model"] == speaker.model
+        assert speaker.system_message in call["messages"][0]["content"]
+        prompt = call["messages"][1]["content"]
+        assert "Handoff:" in prompt and all(answer in prompt for answer in ANSWERS[:index])
+
+
 def test_full_supervisor_support_triage(
     triage_run: tuple[Database, RunRecord, TriageLLM], tmp_path: Path,
 ) -> None:

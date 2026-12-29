@@ -31,15 +31,20 @@ class TurnSession:
         self.history: list[tuple[str, str]] = []
         self.last_output: AgentOutputRecord | None = None
 
-    def build(self, turns_per_role: int) -> Any:
+    def build(
+        self, turns_per_role: int, *, boundary_interval: int = 1,
+    ) -> Any:
         """Give the framework a stable slot and a distinct active node for each role."""
         roles = [
-            {"name": agent.agent_id, "role": agent.role, "model": agent.model}
+            {"name": agent.agent_id, "role": agent.role, "model": agent.model,
+             "system_message": self._prompt(agent)}
             for agent in self.active.values()
         ]
         return self.context.adapter.build({
             "roles": roles, "topology": "hub_and_spoke", "complete_turn": self.complete_turn,
-            "pass_history": True, "turns_per_role": turns_per_role, "max_steps": max(20, 2 * turns_per_role * len(roles)),
+            "boundary_interval": boundary_interval,
+            "pass_history": True, "turns_per_role": turns_per_role,
+            "max_steps": max(20, 2 * turns_per_role * len(roles)),
         })
 
     def activate(self, event: ReplacementEvent, template: AgentTemplate) -> None:
@@ -47,11 +52,12 @@ class TurnSession:
         ctx = self.context
         ctx.control.check_dispatch()
         previous = self.active.get(event.out_agent_id)
+        boundary = event.swap_mode == "boundary"
         if (
             event.run_id != ctx.run.run_id or event.outcome != "executed"
             or previous is None or not event.in_agent_id or event.in_agent_id in self.active
-            or event.template_id != template.template_id or event.step != len(self.history)
-            or self.last_output is None or self.last_output.output_id != event.output_id
+            or event.template_id != template.template_id or (not boundary and event.step != len(self.history))
+            or self.last_output is None or (not boundary and self.last_output.output_id != event.output_id)
             or self.last_output.agent_id != event.out_agent_id
         ):
             raise ValueError("Replacement does not match the active turn")
@@ -61,7 +67,7 @@ class TurnSession:
         successor = AgentInstanceRecord(
             agent_id=event.in_agent_id, run_id=ctx.run.run_id, role=previous.role,
             role_slot=previous.role_slot, template_id=template.template_id, model=template.model,
-            temperature=template.temperature, active_from_step=event.step + 1,
+            temperature=template.temperature, active_from_step=len(self.history) + 1,
             replaces_agent_id=previous.agent_id,
         )
         ctx.scores.db.replace_agent_instance(successor, event=ReplacementEventRecord.model_validate(event))
