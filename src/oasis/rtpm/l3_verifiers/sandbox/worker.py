@@ -1,6 +1,7 @@
 """Container entry point. The host never imports this module to evaluate submissions."""
 
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -30,7 +31,12 @@ def test_submission() -> None:
 
 
 def main() -> int:
-    if not Path("/.dockerenv").exists() or "NoNewPrivs:\t1" not in Path("/proc/self/status").read_text():
+    if sys.platform != "linux" or not Path("/.dockerenv").exists() or os.getuid() != 65534:
+        return 2
+    proc_status = Path("/proc/self/status").read_text()
+    if "NoNewPrivs:\t1" not in proc_status or "CapEff:\t0000000000000000" not in proc_status:
+        return 2
+    if set(os.listdir("/sys/class/net")) != {"lo"} or not os.statvfs("/").f_flag & os.ST_RDONLY:
         return 2
     REQUEST.write_bytes(sys.stdin.buffer.read(131073))
     results = Results()

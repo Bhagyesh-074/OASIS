@@ -60,6 +60,8 @@ def sort_matrix(M):
     assert not Path("/github/workspace").exists()
     assert set(os.listdir("/sys/class/net")) == {"lo"}
     assert os.statvfs("/").f_flag & os.ST_RDONLY
+    assert Path("/sys/fs/cgroup/memory.max").read_text().strip() == "268435456"
+    assert Path("/sys/fs/cgroup/pids.max").read_text().strip() == "16"
     assert "CapEff:\\t0000000000000000" in Path("/proc/self/status").read_text()
     return sorted(M, key=sum)
 '''

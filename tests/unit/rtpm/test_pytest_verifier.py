@@ -65,6 +65,15 @@ def test_invalid_test_data_is_unscorable(spec: object, monkeypatch: pytest.Monke
     assert row.composite is None and row.details_json["outcome"] == "invalid_input"
 
 
+def test_empty_humaneval_check_is_unscorable(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(docker_sandbox, "execute", lambda _: pytest.fail("Unexpected dispatch"))
+    task = task_for("humaneval").model_copy(update={
+        "verifier_spec": {"entry_point": "add_numbers", "test_code": "def check(candidate): pass"},
+    })
+    row = verify_pytest(task, output("    return a + b"))
+    assert row.composite is None and row.details_json["outcome"] == "invalid_input"
+
+
 def test_docker_policy_has_no_host_access_or_pull() -> None:
     args = docker_sandbox._create_command(["docker"], "test", "sha256:example")
     for option in (

@@ -58,8 +58,9 @@ def _payload(task: TaskRecord, text: str) -> bytes:
     elif task.source == "humaneval":
         if not isinstance(entry, str) or not entry.isidentifier() or keyword.iskeyword(entry):
             raise ValueError("HumanEval requires a Python entry point")
-        if not any(isinstance(node, ast.FunctionDef) and node.name == "check" for node in tree.body):
-            raise ValueError("HumanEval requires a check function")
+        checks = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "check"]
+        if len(checks) != 1 or not any(isinstance(node, ast.Assert) for node in ast.walk(checks[0])):
+            raise ValueError("HumanEval requires a check function with assertions")
         if not re.search(rf"(?m)^def\s+{re.escape(entry)}\s*\(", candidate):
             _, marker, stub = task.statement.partition(f"\n\n{CONTEXT_MARKER}\n")
             if not marker or not stub.strip() or len(stub) > 16384:
