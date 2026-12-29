@@ -21,14 +21,14 @@ from oasis.api.schemas import (
     RoleConfigModel,
     TeamConfigModel,
 )
-from oasis.cm import ConfigMemory, load_cm_config
+from oasis.cm import ConfigMemory, IncompatibleEmbeddingError, load_cm_config
 from oasis.db.models import Database
 from oasis.db.sinks import SQLiteMemoryStore
 from oasis.rbe.budget import Budget
 from oasis.rbe.reducer import BudgetInfeasibleError, TeamReducer
 from oasis.rtpm.embedder import MiniLMEmbedder
 from oasis.tce import estimate, load_complexity_config
-from oasis.tce.roles import roles_for_size
+from oasis.tce.roles import roles_for_size, roles_from_memory
 from oasis.xai.decision_log import DecisionLog, InMemorySink
 
 router = APIRouter(tags=["Estimation & Planning"])
@@ -37,6 +37,11 @@ router = APIRouter(tags=["Estimation & Planning"])
 @router.post("/v1/estimate", response_model=EstimateResponse)
 def estimate_complexity(req: EstimateRequest) -> EstimateResponse:
     """Compute a standalone estimate without creating a run."""
+    if req.estimator == "llm_planner":
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "validation_error", "message": "Use a budgeted /v1/runs request for llm_planner."},
+        )
     result = estimate(req.statement, domain=req.domain)
     return EstimateResponse.model_validate(result.model_dump())
 
@@ -63,9 +68,14 @@ def plan_team(req: PlanRequest) -> PlanResponse:
     seed_config: dict[str, Any] | None = None
     if req.use_memory:
         memory = ConfigMemory(load_cm_config(), SQLiteMemoryStore(db, config_id), encoder, preview_log)
-        retrieval = memory.retrieve(
-            req.statement, domain=req.domain, exclude_run_ids=set(), exclude_task_ids=set(),
-        )
+        try:
+            retrieval = memory.retrieve(
+                req.statement, domain=req.domain, exclude_run_ids=set(), exclude_task_ids=set(),
+            )
+        except IncompatibleEmbeddingError as exc:
+            raise HTTPException(
+                status_code=422, detail={"code": "incompatible_embedding", "message": str(exc)},
+            ) from exc
         if retrieval.seed is not None:
             best = retrieval.neighbours[0]
             memory_hit = MemoryHitModel(
@@ -76,14 +86,18 @@ def plan_team(req: PlanRequest) -> PlanResponse:
     # 2. Team Generation (either from memory or TCE estimate)
     roles: list[dict[str, Any]] = []
     origin: Literal["estimator", "memory", "baseline", "oracle"] = (
-        "memory" if seed_config and "roles" in seed_config else "estimator"
+        "memory" if seed_config is not None else "estimator"
     )
 
-    if seed_config and "roles" in seed_config:
-        roles = list(seed_config["roles"])
+    if seed_config is not None:
+        try:
+            roles = roles_from_memory(seed_config)
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(
+                status_code=422, detail={"code": "invalid_memory_seed", "message": str(exc)},
+            ) from exc
         justification = f"Seeded from memory ({memory_hit.mem_id if memory_hit else ''})"
     else:
-        memory_hit = None
         result = estimate(
             req.statement, domain=req.domain, config=complexity, embedder=encoder, decision_log=preview_log,
         )

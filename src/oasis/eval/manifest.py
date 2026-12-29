@@ -73,10 +73,13 @@ def capture_environment(*, strict: bool) -> dict[str, Any]:
     }
 
 
-def run_manifest(run: RunRecord, *, use_memory: bool = False) -> dict[str, Any]:
+def run_manifest(
+    run: RunRecord, *, use_memory: bool = False, estimator: str = "heuristic",
+) -> dict[str, Any]:
     return {
         "schema_version": 1,
         "use_memory": use_memory or run.arm == "full",
+        "estimator": estimator,
         "budget_json": json.loads(run.budget_json) if isinstance(run.budget_json, str) else run.budget_json,
         "agent_temperatures": {},
         **capture_environment(strict=False),

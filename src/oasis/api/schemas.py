@@ -212,11 +212,19 @@ class RunCreateRequest(BaseModel):
         | None
     ) = None
     arm: str = "full"
+    estimator: Literal["heuristic", "llm_planner"] = "heuristic"
     use_memory: bool = False
     framework: Literal["langgraph", "autogen", "crewai"] = "langgraph"
     seed: int = 1
     mode: Literal["live", "replay"] = "live"
     injection: InjectionConfigModel = Field(default_factory=InjectionConfigModel)
+
+    @field_validator("estimator")
+    @classmethod
+    def check_estimator_arm(cls, value: str, info: ValidationInfo) -> str:
+        if value == "llm_planner" and info.data.get("arm") not in ("tce_only", "tce_rbe", "full"):
+            raise ValueError("The planner requires a TCE arm")
+        return value
 
     @field_validator("use_memory")
     @classmethod

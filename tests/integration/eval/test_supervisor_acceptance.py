@@ -34,6 +34,7 @@ from oasis.rtpm.l1_embed import score_l1
 from oasis.rtpm.l2_judge import parse_judgment
 from oasis.rtpm.scores import InMemoryScoreSink, ScoreRecord
 from oasis.rtpm.scoring import monitor_composite
+from oasis.tce import load_complexity_config
 from oasis.tce.heuristic import estimate
 from oasis.xai.decision_log import DecisionLog, InMemorySink
 
@@ -371,6 +372,101 @@ async def test_native_ag2_failed_queue_decision_expires_pending_request(
     assert original.active_to_step is None
     decisions = [row.decision for row in saved.get_decisions(run.run_id)]
     assert decisions.count("replacement_cancelled") == 1 and "replace_agent" not in decisions
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arm", ["full", "tce_rbe"])
+async def test_memory_hit_reuses_saved_successor_without_estimating(
+    triage_case: tuple[Database, TaskRecord], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, arm: str,
+) -> None:
+    db, task = triage_case
+    source = BenchmarkRunner(db=db, fake_llm=TriageLLM(), cache_dir=tmp_path / "source")
+    first = await source.run_task(task)
+    assert first.status == "completed"
+    (entry,) = db.list_config_memory()
+    seed = json.loads(str(entry.config_json))["roles"][0]
+    query = task.model_copy(update={"task_id": "second", "statement": TASK + " Please respond now."})
+    db.insert_task(query)
+
+    def unexpected(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("A memory hit must bypass both estimators")
+
+    monkeypatch.setattr("oasis.eval.runner.estimate_complexity", unexpected)
+    monkeypatch.setattr("oasis.eval.runner.estimate_with_planner", unexpected)
+    provider = TriageLLM((REFERENCE,) * 6)
+    runner = BenchmarkRunner(db=db, fake_llm=provider, cache_dir=tmp_path / "hit")
+    result = await runner.run_task(query, arm=arm, estimator="llm_planner", use_memory=True)
+    assert result.status == "completed", result.status_detail
+    saved = Database(db.db_path)
+    team = saved.get_team_config(result.run_id)
+    assert team is not None and team.origin == "memory"
+    assert team.memory_mem_id == entry.mem_id and team.memory_similarity == pytest.approx(1.0)
+    assert team.mvts_proposed is None and team.subscores_json is None
+    (active,) = saved.get_agent_instances(result.run_id)
+    assert active.agent_id != seed["agent_id"] and active.replaces_agent_id is None
+    assert active.model == seed["model"] and active.template_id == seed["template_id"]
+    assert active.temperature == seed["temperature"] and active.role == seed["role"]
+    decisions = saved.get_decisions(result.run_id)
+    assert decisions[0].decision == "retrieve_seed_hit"
+    assert all(row.component != "TCE" for row in decisions)
+    calls = [json.loads(line) for line in (tmp_path / "hit" / "runs.jsonl").read_text("utf8").splitlines()]
+    assert len(calls) == provider.call_count == (6 if arm == "full" else 1)
+    for call in calls:
+        assert call["purpose"] == "productive" and call["agent_id"] == active.agent_id
+        assert call["messages"][0]["content"] == seed["system_prompt"]
+    if arm == "full":
+        new_entry = next(row for row in saved.list_config_memory() if row.source_run_id == result.run_id)
+        assert json.loads(str(new_entry.complexity_json))["mem_id"] == entry.mem_id
+    else:
+        assert saved.list_config_memory() == [entry]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("variant", ["reduce", "wrong-model", "wrong-dimension"])
+async def test_stored_team_is_repriced_and_incompatible_embeddings_stop_before_dispatch(
+    tmp_path: Path, triage_case: tuple[Database, TaskRecord], variant: str,
+) -> None:
+    from oasis.cm import pack_embedding
+    from oasis.db.models import ConfigMemoryRecord
+    from oasis.tce.roles import roles_for_size
+
+    db, task = triage_case
+    source = BenchmarkRunner(db=db, fake_llm=FakeLLM(), cache_dir=tmp_path / "source")
+    prior = await source.run_task(task, arm="tce_only")
+    assert prior.status == "completed"
+    query = task.model_copy(update={"task_id": "new-case", "statement": TASK + " New incident."})
+    db.insert_task(query)
+    roles = roles_for_size(2)
+    for role in roles:
+        role["agent_id"] = "old-" + role["role"]
+        role["est_tokens"] = 1
+    model = load_complexity_config().sbert_model if variant != "wrong-model" else "other-encoder-v1"
+    embedding = pack_embedding([1.0] + [0.0] * 383)
+    entry = ConfigMemoryRecord(
+        source_run_id=prior.run_id, task_id=task.task_id, domain=task.domain, statement=task.statement,
+        embedding=embedding if variant != "wrong-dimension" else embedding[:8], embed_model=model,
+        complexity_json={}, budget_json={}, config_json={"roles": roles, "team_size": 2},
+        quality=1.0, cost_usd=0.01,
+    )
+    db.insert_config_memory(entry)
+    provider = FakeLLM()
+    runner = BenchmarkRunner(db=db, fake_llm=provider, cache_dir=tmp_path / "next")
+    budget = Budget(max_tokens=25000, max_cost_usd=1, max_wall_seconds=120, max_calls=20)
+    result = await runner.run_task(query, arm="tce_rbe", use_memory=True, budget=budget)
+    team = db.get_team_config(result.run_id)
+    decisions = db.get_decisions(result.run_id)
+    if variant == "reduce":
+        assert result.status == "completed"
+        assert team is not None and team.origin == "memory" and team.memory_mem_id == entry.mem_id
+        assert team.team_size == provider.call_count == 1
+        assert [row.decision for row in decisions[:2]] == ["retrieve_seed_hit", "reduce_merge"]
+        (merged,) = json.loads(str(team.roles_json))
+        assert merged["est_tokens"] == 22500 and merged["merged_from"] == ["researcher", "analyst"]
+    else:
+        assert result.status == "failed" and result.status_detail.startswith("incompatible_embedding:")
+        assert entry.mem_id in result.status_detail
+        assert provider.call_count == result.total_calls == 0 and team is None
+        assert [row.decision for row in decisions] == ["retrieve_incompatible"]
 
 
 def test_full_supervisor_support_triage(

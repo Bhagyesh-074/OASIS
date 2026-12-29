@@ -26,9 +26,10 @@ import os
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from threading import Lock
-from typing import Any
+from typing import Any, Literal
 
 import ulid
 import yaml
@@ -38,7 +39,13 @@ from oasis.adapters.base import AdapterBase
 from oasis.adapters.crewai_stub import CrewAIStub
 from oasis.adapters.langgraph_adapter import LangGraphAdapter
 from oasis.api.routes_runs import ReplacementEventWriter, broadcast_run_event
-from oasis.cm import CompletedRun, ConfigMemory, load_cm_config
+from oasis.cm import (
+    CompletedRun,
+    ConfigMemory,
+    IncompatibleEmbeddingError,
+    Neighbour,
+    load_cm_config,
+)
 from oasis.db.models import (
     AgentInstanceRecord,
     BudgetEventRecord,
@@ -70,9 +77,9 @@ from oasis.replacement.engine import ReplacementEngine
 from oasis.replacement.events import ReplacementEvent
 from oasis.replacement.templates import TemplateLibrary, load_template_library
 from oasis.rtpm.embedder import MiniLMEmbedder
-from oasis.tce import Estimate, load_complexity_config
+from oasis.tce import Estimate, estimate_with_planner, load_complexity_config
 from oasis.tce import estimate as estimate_complexity
-from oasis.tce.roles import roles_for_size
+from oasis.tce.roles import roles_for_size, roles_from_memory
 from oasis.xai.decision_log import DecisionLog
 
 CONFIG_DIR = Path(__file__).resolve().parent.parent.parent.parent / "config"
@@ -95,10 +102,6 @@ _UNAVAILABLE_ARMS = {
 }
 _CACHE_WRITE_LOCK = Lock()
 logger = logging.getLogger(__name__)
-
-
-class MemorySeedUnavailable(RuntimeError):
-    """A matching team requires the memory-hit execution path."""
 
 
 class ReplayCacheMissError(RuntimeError):
@@ -204,6 +207,7 @@ class RunContext:
     backend_type: type
     adapter: AdapterBase
     use_memory: bool = False
+    estimator: str = "heuristic"
     monitor_scores: dict[str, float] = field(default_factory=dict)
 
 
@@ -265,6 +269,7 @@ class BenchmarkRunner:
         *,
         decision_log: DecisionLog,
         estimate_result: Estimate | None = None,
+        memory_hit: Neighbour | None = None,
         library: TemplateLibrary | None = None,
     ) -> tuple[list[dict[str, Any]], str, list[dict[str, Any]]]:
         """Configure team roles and pre-execution reductions for the chosen arm."""
@@ -291,10 +296,14 @@ class BenchmarkRunner:
                 {"role": "lead", "template_id": "accurate_slow", "model": "gpt-4o-2024-11-20", "temperature": 0.2, "est_tokens": 15000, "est_cost_usd": 0.04, "est_wall_seconds": 20.0, "est_calls": 5},
             ]
         elif arm in ("tce_only", "tce_rbe", "full"):
-            origin = "estimator"
-            if estimate_result is None:
-                estimate_result = estimate_complexity(task.statement, domain=task.domain, decision_log=decision_log)
-            roles = roles_for_size(estimate_result.mvts, library)
+            if memory_hit is not None:
+                origin = "memory"
+                roles = roles_from_memory(memory_hit.config, library)
+            else:
+                origin = "estimator"
+                if estimate_result is None:
+                    estimate_result = estimate_complexity(task.statement, domain=task.domain, decision_log=decision_log)
+                roles = roles_for_size(estimate_result.mvts, library)
         else:
             # vanilla_fixed, rbe_only, monitor_only (default size 3)
             origin = "baseline"
@@ -329,6 +338,7 @@ class BenchmarkRunner:
         retry_of_run_id: str | None = None,
         replay_session_id: str | None = None,
         use_memory: bool = False,
+        estimator: Literal["heuristic", "llm_planner"] = "heuristic",
     ) -> RunRecord:
         """Execute one run. Memory lookup is opt-in for tce_rbe and required for full."""
         if arm not in _EXECUTABLE_ARMS and arm not in _UNAVAILABLE_ARMS:
@@ -342,6 +352,10 @@ class BenchmarkRunner:
             raise NotImplementedError("The full supervisor requires LangGraph or AutoGen")
         if use_memory and arm not in ("tce_rbe", "full"):
             raise ValueError("Memory lookup requires the tce_rbe or full arm")
+        if estimator not in ("heuristic", "llm_planner"):
+            raise ValueError(f"Unknown estimator {estimator!r}")
+        if estimator == "llm_planner" and arm not in ("tce_only", "tce_rbe", "full"):
+            raise ValueError("The planner requires a TCE arm")
         use_memory = use_memory or arm == "full"
         run_id = str(ulid.ULID()) if run_id is None else run_id
         if not run_id.strip():
@@ -374,6 +388,8 @@ class BenchmarkRunner:
                 status="running", started_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             )
             condition = ("task_id", "arm", "seed", "job_id", "framework", "mode", "oracle_k")
+            if existing is not None and self._estimator_setting(existing) != estimator:
+                raise RunConflict("Estimator differs from the queued run")
             if existing is not None and self._memory_setting(existing) != use_memory:
                 raise RunConflict("Memory setting differs from the queued run")
             if existing is not None:
@@ -385,13 +401,15 @@ class BenchmarkRunner:
                 previous = self.db.get_run(retry_of_run_id)
                 if previous is None or previous.status in ("queued", "running"):
                     raise ValueError("A retry requires a finished prior attempt")
+                if self._estimator_setting(previous) != estimator:
+                    raise ValueError("Retry mismatch for estimator")
                 if self._memory_setting(previous) != use_memory:
                     raise ValueError("Retry mismatch for use_memory")
                 for key in condition:
                     if getattr(previous, key) != getattr(requested, key):
                         raise ValueError(f"Retry mismatch for {key}")
             run = requested
-            manifest = run_manifest(run, use_memory=use_memory)
+            manifest = run_manifest(run, use_memory=use_memory, estimator=estimator)
             run.manifest_json = manifest
             terminal = TerminalWrites() if arm == "full" else None
             decision_log = DecisionLog(run_id, SQLiteDecisionSink(self.db, run_id, terminal=terminal))
@@ -415,7 +433,7 @@ class BenchmarkRunner:
                     injections=SQLiteInjectionSink(self.db, run_id),
                     memory=SQLiteMemoryStore(self.db, run_id, terminal=terminal),
                     gateway=gateway, backend_type=type(backend), adapter=self.get_adapter(run.framework),
-                    use_memory=use_memory,
+                    use_memory=use_memory, estimator=estimator,
                 )
                 worker = asyncio.create_task(self._execute_run(context))
                 try:
@@ -459,7 +477,7 @@ class BenchmarkRunner:
         observed_models: set[str] = set()
         final_config: dict[str, Any] | None = None
         quality: float | None = None
-        sizing: Estimate | None = None
+        sizing: Estimate | Neighbour | None = None
         gw = context.gateway
         try:
             control.check_dispatch()
@@ -471,8 +489,16 @@ class BenchmarkRunner:
             else:
                 sizing = self._estimate_team(context) if arm in ("tce_only", "tce_rbe", "full") else None
                 library = load_template_library() if arm == "full" else None
+                # A planner call has already consumed part of this run's budget.
+                remaining = run_budget
+                if budget_state.calls:
+                    remaining = Budget.model_validate({
+                        key: max(0, budget_state.remaining(key)) for key in run_budget.model_dump()
+                    })
                 roles, origin, _ = self.prepare_team_roles(
-                    task, arm, run_budget, run_id=run_id, decision_log=decision_log, estimate_result=sizing,
+                    task, arm, remaining, run_id=run_id, decision_log=decision_log,
+                    estimate_result=sizing if isinstance(sizing, Estimate) else None,
+                    memory_hit=sizing if isinstance(sizing, Neighbour) else None,
                     library=library,
                 )
                 control.check_dispatch()
@@ -506,9 +532,10 @@ class BenchmarkRunner:
             )
             status = halt["status"]
             status_detail = halt["halt_reason"]
-        except MemorySeedUnavailable as exc:
+        except IncompatibleEmbeddingError as exc:
             status = "failed"
-            status_detail = str(exc)
+            status_detail = f"incompatible_embedding: {exc}"
+            decision_log.record("CM", "retrieve_incompatible", {"task_id": context.task.task_id}, str(exc))
         except ReplayCacheMissError as exc:
             status = "failed"
             status_detail = f"cache_miss_in_replay: {exc}"
@@ -605,7 +632,7 @@ class BenchmarkRunner:
         return final_run
 
     def _stage_memory(
-        self, ctx: RunContext, sizing: Estimate, config: dict[str, Any],
+        self, ctx: RunContext, sizing: Estimate | Neighbour, config: dict[str, Any],
         quality: float | None, cost: float, compliant: bool,
     ) -> None:
         """Use the run's decision log and CM policy before sealing the terminal transaction."""
@@ -629,7 +656,11 @@ class BenchmarkRunner:
         memory = ConfigMemory(load_cm_config(), ctx.memory, encoder, ctx.decision_log)
         memory.maybe_store(CompletedRun(
             source_run_id=ctx.run.run_id, task_id=task.task_id, domain=task.domain, statement=task.statement,
-            complexity_profile=sizing.model_dump(mode="json"), budget=ctx.budget_state.budget.model_dump(),
+            complexity_profile=(
+                sizing.model_dump(mode="json") if isinstance(sizing, Estimate)
+                else {"origin": "memory", "mem_id": sizing.mem_id, "similarity": sizing.similarity}
+            ),
+            budget=ctx.budget_state.budget.model_dump(),
             config=config, quality=quality, cost_usd=cost,
         ))
 
@@ -643,10 +674,20 @@ class BenchmarkRunner:
         manifest = json.loads(run.manifest_json) if isinstance(run.manifest_json, str) else run.manifest_json
         return bool(manifest.get("use_memory", run.arm == "full"))
 
-    def _estimate_team(self, context: RunContext) -> Estimate:
+    @staticmethod
+    def _estimator_setting(run: RunRecord) -> str:
+        manifest = json.loads(run.manifest_json) if isinstance(run.manifest_json, str) else run.manifest_json
+        return str(manifest.get("estimator", "heuristic"))
+
+    def _estimate_team(self, context: RunContext) -> Estimate | Neighbour:
+        """Return a stored team or the estimate that produced this run's initial roles."""
         task = context.task
+        estimator = (
+            partial(estimate_with_planner, gateway=context.gateway)
+            if context.estimator == "llm_planner" else estimate_complexity
+        )
         if not context.use_memory:
-            return estimate_complexity(task.statement, domain=task.domain, decision_log=context.decision_log)
+            return estimator(task.statement, domain=task.domain, decision_log=context.decision_log)
 
         config = load_complexity_config()
         encoder = MiniLMEmbedder(config.sbert_model)
@@ -656,14 +697,14 @@ class BenchmarkRunner:
             exclude_run_ids={context.run.run_id},
         )
         if retrieval.seed is not None:
-            raise MemorySeedUnavailable("Memory hit requires stored-team execution")
+            return retrieval.neighbours[0]
         context.control.check_dispatch()
-        return estimate_complexity(
+        return estimator(
             task.statement, domain=task.domain, config=config, embedder=encoder, decision_log=context.decision_log,
         )
 
     def _prepare_team(
-        self, context: RunContext, roles: list[dict[str, Any]], origin: str, sizing: Estimate | None,
+        self, context: RunContext, roles: list[dict[str, Any]], origin: str, sizing: Estimate | Neighbour | None,
     ) -> list[AgentInstanceRecord]:
         run_id = context.run.run_id
         arm = context.run.arm
@@ -673,8 +714,10 @@ class BenchmarkRunner:
             origin=origin,
             topology="hub_and_spoke",
             roles_json=roles,
-            mvts_proposed=sizing.mvts if sizing else None,
-            subscores_json=sizing.model_dump(mode="json") if sizing else None,
+            mvts_proposed=sizing.mvts if isinstance(sizing, Estimate) else None,
+            subscores_json=sizing.model_dump(mode="json") if isinstance(sizing, Estimate) else None,
+            memory_mem_id=sizing.mem_id if isinstance(sizing, Neighbour) else None,
+            memory_similarity=sizing.similarity if isinstance(sizing, Neighbour) else None,
         )
         self.db.insert_team_config(team_cfg)
 
@@ -783,8 +826,11 @@ class BenchmarkRunner:
         concurrency: int | None = None,
         budget: Budget | None = None,
         tranche_size: int = 10,
+        estimator: Literal["heuristic", "llm_planner"] = "heuristic",
     ) -> list[RunRecord]:
         """Execute the matrix across tasks, arms, and seeds with bounded concurrency."""
+        if estimator not in ("heuristic", "llm_planner"):
+            raise ValueError(f"Unknown estimator {estimator!r}")
         if tranche_size < 1:
             raise ValueError("tranche_size must be a positive integer")
         if concurrency is not None and concurrency < 1:
@@ -835,6 +881,7 @@ class BenchmarkRunner:
                         job_id=job_id,
                         run_id=run_id,
                         replay_session_id=replay_session_id,
+                        estimator=estimator if arm_name in ("tce_only", "tce_rbe", "full") else "heuristic",
                     )
                 except Exception as exc:  # noqa: BLE001 — each matrix cell must return a terminal record.
                     logger.error("Matrix run %s failed before finalization (%s)", run_id, type(exc).__name__)

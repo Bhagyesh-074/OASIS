@@ -92,6 +92,12 @@ class TestBudgetAndPlanningContract:
         assert data["subscores"].keys() == data["contributions"].keys() == data["weights"].keys()
         assert "justification" in data
 
+    def test_planner_requires_budgeted_run(self, client: TestClient) -> None:
+        response = client.post("/v1/estimate", json={
+            "statement": "Classify a checkout outage.", "domain": "support_triage", "estimator": "llm_planner",
+        }, headers=AUTH_HEADER)
+        assert response.status_code == 422 and "/v1/runs" in response.json()["error"]["message"]
+
     def test_plan_endpoint(self, client: TestClient) -> None:
         """POST /v1/plan returns configured team and enforcement projection."""
         payload = {

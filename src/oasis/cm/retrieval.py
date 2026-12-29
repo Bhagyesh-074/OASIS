@@ -14,6 +14,10 @@ from oasis.cm.store import MemoryEntry, MemoryStore
 from oasis.xai.decision_log import DecisionLog
 
 
+class IncompatibleEmbeddingError(ValueError):
+    """The active encoder cannot compare vectors from this store."""
+
+
 @runtime_checkable
 class NamedEmbedder(Protocol):
     """Structural protocol for embedders exposing a pinned ``model_name`` and ``embed()``.
@@ -434,12 +438,12 @@ class ConfigMemory:
         all_entries = self._store.all()
         for entry in all_entries:
             if entry.embed_model != self._embed_model:
-                raise ValueError(
+                raise IncompatibleEmbeddingError(
                     f"Mixed embedding models during retrieval: stored entry {entry.mem_id!r} "
                     f"uses {entry.embed_model!r}, active embedder uses {self._embed_model!r}"
                 )
             if len(entry.embedding) != len(query_vec):
-                raise ValueError(
+                raise IncompatibleEmbeddingError(
                     f"Embedding dimension mismatch during retrieval: stored entry {entry.mem_id!r} "
                     f"has length {len(entry.embedding)}, query vector has length {len(query_vec)}"
                 )
