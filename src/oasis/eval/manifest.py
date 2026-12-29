@@ -11,6 +11,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from oasis.cm.scope import MemoryScope
 from oasis.db.models import RunRecord
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -75,10 +76,16 @@ def capture_environment(*, strict: bool) -> dict[str, Any]:
 
 def run_manifest(
     run: RunRecord, *, use_memory: bool = False, estimator: str = "heuristic",
+    memory_scope: MemoryScope | None = None,
 ) -> dict[str, Any]:
+    enabled = use_memory or run.arm == "full"
+    scope = memory_scope or MemoryScope(session_id=run.run_id)
+    if scope.task_order and scope.task_order[scope.position] != run.task_id:
+        raise ValueError("Task does not match the declared memory order")
     return {
         "schema_version": 1,
-        "use_memory": use_memory or run.arm == "full",
+        "memory_scope": scope.model_dump(mode="json") if enabled else None,
+        "use_memory": enabled,
         "estimator": estimator,
         "budget_json": json.loads(run.budget_json) if isinstance(run.budget_json, str) else run.budget_json,
         "agent_temperatures": {},

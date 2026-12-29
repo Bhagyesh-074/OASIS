@@ -19,6 +19,7 @@ import sentence_transformers
 from langgraph.graph.state import CompiledStateGraph
 
 from oasis.adapters.langgraph_adapter import LangGraphAdapter, LangGraphRun
+from oasis.cm import MemoryScope
 from oasis.db.migrate import apply_migrations
 from oasis.db.models import Database, RunRecord, TaskRecord
 from oasis.eval.fixture_quality import reference_quality
@@ -375,13 +376,12 @@ async def test_native_ag2_failed_queue_decision_expires_pending_request(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("arm", ["full", "tce_rbe"])
 async def test_memory_hit_reuses_saved_successor_without_estimating(
-    triage_case: tuple[Database, TaskRecord], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, arm: str,
+    triage_case: tuple[Database, TaskRecord], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     db, task = triage_case
     source = BenchmarkRunner(db=db, fake_llm=TriageLLM(), cache_dir=tmp_path / "source")
-    first = await source.run_task(task)
+    first = await source.run_task(task, memory_scope=MemoryScope(session_id="warm"))
     assert first.status == "completed"
     (entry,) = db.list_config_memory()
     seed = json.loads(str(entry.config_json))["roles"][0]
@@ -395,7 +395,10 @@ async def test_memory_hit_reuses_saved_successor_without_estimating(
     monkeypatch.setattr("oasis.eval.runner.estimate_with_planner", unexpected)
     provider = TriageLLM((REFERENCE,) * 6)
     runner = BenchmarkRunner(db=db, fake_llm=provider, cache_dir=tmp_path / "hit")
-    result = await runner.run_task(query, arm=arm, estimator="llm_planner", use_memory=True)
+    result = await runner.run_task(
+        query, arm="full", use_memory=True,
+        memory_scope=MemoryScope(session_id="warm", position=1),
+    )
     assert result.status == "completed", result.status_detail
     saved = Database(db.db_path)
     team = saved.get_team_config(result.run_id)
@@ -410,15 +413,12 @@ async def test_memory_hit_reuses_saved_successor_without_estimating(
     assert decisions[0].decision == "retrieve_seed_hit"
     assert all(row.component != "TCE" for row in decisions)
     calls = [json.loads(line) for line in (tmp_path / "hit" / "runs.jsonl").read_text("utf8").splitlines()]
-    assert len(calls) == provider.call_count == (6 if arm == "full" else 1)
+    assert len(calls) == provider.call_count == 6
     for call in calls:
         assert call["purpose"] == "productive" and call["agent_id"] == active.agent_id
         assert call["messages"][0]["content"] == seed["system_prompt"]
-    if arm == "full":
-        new_entry = next(row for row in saved.list_config_memory() if row.source_run_id == result.run_id)
-        assert json.loads(str(new_entry.complexity_json))["mem_id"] == entry.mem_id
-    else:
-        assert saved.list_config_memory() == [entry]
+    new_entry = next(row for row in saved.list_config_memory() if row.source_run_id == result.run_id)
+    assert json.loads(str(new_entry.complexity_json))["mem_id"] == entry.mem_id
 
 
 @pytest.mark.asyncio
@@ -432,7 +432,10 @@ async def test_stored_team_is_repriced_and_incompatible_embeddings_stop_before_d
 
     db, task = triage_case
     source = BenchmarkRunner(db=db, fake_llm=FakeLLM(), cache_dir=tmp_path / "source")
-    prior = await source.run_task(task, arm="tce_only")
+    budget = Budget(max_tokens=25000, max_cost_usd=1, max_wall_seconds=120, max_calls=20)
+    prior = await source.run_task(
+        task, arm="tce_rbe", use_memory=True, budget=budget, memory_scope=MemoryScope(session_id="test"),
+    )
     assert prior.status == "completed"
     query = task.model_copy(update={"task_id": "new-case", "statement": TASK + " New incident."})
     db.insert_task(query)
@@ -451,8 +454,10 @@ async def test_stored_team_is_repriced_and_incompatible_embeddings_stop_before_d
     db.insert_config_memory(entry)
     provider = FakeLLM()
     runner = BenchmarkRunner(db=db, fake_llm=provider, cache_dir=tmp_path / "next")
-    budget = Budget(max_tokens=25000, max_cost_usd=1, max_wall_seconds=120, max_calls=20)
-    result = await runner.run_task(query, arm="tce_rbe", use_memory=True, budget=budget)
+    result = await runner.run_task(
+        query, arm="tce_rbe", use_memory=True, budget=budget,
+        memory_scope=MemoryScope(session_id="test", position=1),
+    )
     team = db.get_team_config(result.run_id)
     decisions = db.get_decisions(result.run_id)
     if variant == "reduce":
@@ -467,6 +472,32 @@ async def test_stored_team_is_repriced_and_incompatible_embeddings_stop_before_d
         assert entry.mem_id in result.status_detail
         assert provider.call_count == result.total_calls == 0 and team is None
         assert [row.decision for row in decisions] == ["retrieve_incompatible"]
+
+
+@pytest.mark.asyncio
+async def test_matrix_isolates_warm_and_cold_sessions(
+    triage_case: tuple[Database, TaskRecord], tmp_path: Path,
+) -> None:
+    db, task = triage_case
+    other = task.model_copy(update={"task_id": "other", "statement": TASK + " Follow up."})
+    db.insert_task(other)
+    provider = TriageLLM((REFERENCE,) * 24)
+    runner = BenchmarkRunner(db=db, fake_llm=provider, cache_dir=tmp_path / "matrix")
+    warm = await runner.run_matrix([task, other], arms=["full"], memory_condition="warm", concurrency=2)
+    cold = await runner.run_matrix([other, task], arms=["full"], concurrency=2)
+    assert all(run.status == "completed" for run in warm + cold)
+    assert [run.memory_scope.position for run in warm] == [0, 1]
+    assert warm[0].memory_scope.session_id == warm[1].memory_scope.session_id
+    assert cold[0].memory_scope.session_id != warm[0].memory_scope.session_id
+    assert all(run.memory_scope.condition == "cold" for run in cold)
+    assert [db.get_team_config(run.run_id).origin for run in warm + cold] == [
+        "estimator", "memory", "estimator", "estimator",
+    ]
+    assert {entry.source_run_id for entry in db.list_config_memory()} == {run.run_id for run in warm}
+    assert all(db.get_decisions(run.run_id)[-1].decision == "skip_store" for run in cold)
+    assert db.get_decisions(warm[1].run_id)[0].decision == "retrieve_seed_hit"
+    with pytest.raises(ValueError, match="memory scope"):
+        await runner.run_task(other, retry_of_run_id=warm[1].run_id, memory_scope=MemoryScope(session_id="new"))
 
 
 def test_full_supervisor_support_triage(

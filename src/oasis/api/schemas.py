@@ -15,6 +15,8 @@ from typing import Any, Literal
 import ulid
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 
+from oasis.cm.scope import MemoryScope
+
 # =====================================================================
 # Error Envelope
 # =====================================================================
@@ -121,6 +123,7 @@ class PlanRequest(BaseModel):
     ]
     budget: BudgetModel
     use_memory: bool = True
+    memory_run_id: str | None = None
     framework: Literal["langgraph", "autogen", "crewai"] = "langgraph"
     pareto: bool = False
 
@@ -214,10 +217,18 @@ class RunCreateRequest(BaseModel):
     arm: str = "full"
     estimator: Literal["heuristic", "llm_planner"] = "heuristic"
     use_memory: bool = False
+    memory_scope: MemoryScope | None = None
     framework: Literal["langgraph", "autogen", "crewai"] = "langgraph"
     seed: int = 1
     mode: Literal["live", "replay"] = "live"
     injection: InjectionConfigModel = Field(default_factory=InjectionConfigModel)
+
+    @field_validator("memory_scope")
+    @classmethod
+    def check_memory_scope(cls, value: MemoryScope | None, info: ValidationInfo) -> MemoryScope | None:
+        if value is not None and not (info.data.get("use_memory") or info.data.get("arm") == "full"):
+            raise ValueError("A memory scope requires memory lookup")
+        return value
 
     @field_validator("estimator")
     @classmethod
@@ -368,6 +379,7 @@ class BenchmarkJobRequest(BaseModel):
 
     name: str
     task_split: Literal["calibration", "eval"] = "eval"
+    memory_condition: Literal["cold", "warm"] = "cold"
     arms: list[str] = Field(default_factory=lambda: list(VALID_ARMS[:-1]), min_length=1)
     seeds: list[int] = Field(default_factory=lambda: [1, 2, 3], min_length=1)
     budget_profile: Literal["tight", "moderate", "generous"] = "moderate"

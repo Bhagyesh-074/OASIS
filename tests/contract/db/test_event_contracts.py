@@ -331,7 +331,8 @@ def test_run_sinks_preserve_provenance_and_reject_cross_run_writes(db: Database)
     reopened = Database(db.db_path)
     assert [s.composite for s in reopened.get_scores_for_run("r")] == [0.6] * 3
     assert reopened.get_injected_failures("r")[0].output_id == "o"
-    assert SQLiteMemoryStore(reopened, "other").all() == [memory]
+    assert SQLiteMemoryStore(reopened, "other").all() == []
+    assert reopened.list_config_memory()[0].mem_id == memory.mem_id
     with pytest.raises(sqlite3.IntegrityError):
         reopened.insert_agent_output(AgentOutputRecord(
             run_id="other", agent_id="worker", step=4, content="bad", prompt_sha="p", content_sha="c",
@@ -415,7 +416,7 @@ def test_memory_reset_preserves_prior_team_provenance(db: Database) -> None:
         run_id="b", team_size=1, origin="memory", topology="hub_and_spoke",
         roles_json=[], memory_mem_id="ma",
     ))
-    SQLiteMemoryStore(db, "b").clear()
+    db.delete_config_memory()
     reopened = Database(db.db_path)
     assert SQLiteMemoryStore(reopened, "a").all() == []
     assert reopened.delete_config_memory() == 0

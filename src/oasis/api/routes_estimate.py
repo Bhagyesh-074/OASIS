@@ -67,10 +67,20 @@ def plan_team(req: PlanRequest) -> PlanResponse:
     memory_hit: MemoryHitModel | None = None
     seed_config: dict[str, Any] | None = None
     if req.use_memory:
-        memory = ConfigMemory(load_cm_config(), SQLiteMemoryStore(db, config_id), encoder, preview_log)
+        task = None
+        if req.memory_run_id:
+            run = db.get_run(req.memory_run_id)
+            task = db.get_task(run.task_id) if run else None
+            if task is None or (task.statement, task.domain) != (req.statement, req.domain):
+                raise HTTPException(
+                    status_code=422, detail={"code": "validation_error", "message": "Memory run must match the task."},
+                )
+        store = SQLiteMemoryStore(db, req.memory_run_id or config_id)
+        memory = ConfigMemory(load_cm_config(), store, encoder, preview_log)
         try:
             retrieval = memory.retrieve(
                 req.statement, domain=req.domain, exclude_run_ids=set(), exclude_task_ids=set(),
+                task_id=task.task_id if task else None,
             )
         except IncompatibleEmbeddingError as exc:
             raise HTTPException(

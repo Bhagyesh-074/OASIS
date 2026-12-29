@@ -39,6 +39,7 @@ async def _execute_benchmark_job(
         results = await runner.run_matrix(
             tasks=tasks,
             arms=request.arms,
+            memory_condition=request.memory_condition,
             seeds=request.seeds,
             job_id=job_id,
             concurrency=request.concurrency,
