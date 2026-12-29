@@ -150,7 +150,7 @@ Memory and templates
 GET /v1/memory/search?run_id=01J…&statement=…&k=3&exclude_run=01J… returns the recorded run’s eligible neighbours with cosine similarity, prior_quality, prior_cost_usd and the stored config. The statement must match the run’s task. Omit run_id for an empty result. The optional exclude_run narrows the search. DELETE /v1/memory resets retrieval across runs between ablation arms. Retired entries remain in SQLite for historical team references. GET /v1/templates lists the Agent Template Library: fast_cheap, accurate_slow, and the per-domain specialists, each with model, temperature, system-prompt hash and mean historical cost.
 
 Benchmark orchestration
-POST /v1/benchmark/jobs launches a matrix job.
+POST /v1/benchmark/jobs launches an evaluation matrix job. The only accepted split is `eval`. An installed benchmark must match the approved manifest. The job selects its 75 evaluation tasks and excludes ad hoc rows. An incomplete or changed population returns HTTP 422.
 
 ```
 { "name": "ablation-v3",

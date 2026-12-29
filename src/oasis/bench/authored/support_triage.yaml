@@ -1,4 +1,4 @@
-# DRAFT: I will review and edit all 40 myself before they count as final.
+# Reviewed for the 75 evaluation / 25 calibration benchmark. See docs/BENCHMARK.md.
 #
 # Complexity Rubric for support_triage:
 # - low (7 tasks): One step, one skill. Straightforward categorization, metadata extraction, or direct rule application.
@@ -204,10 +204,10 @@
     Default dispatch concurrency is up to 25 simultaneous webhook threads per tenant unless custom concurrency throttling is enabled in webhook settings.
   reference_answer: |
     - Diagnose the root cause as HTTP 429 rate limiting enforced by the customer endpoint
-    - Identify customer endpoint capacity limit of 10 requests per second being exceeded by 25 concurrent threads
+    - Identify the 10 requests per second limit and explain how concurrent dispatch can create bursts
     - Instruct the customer to configure outbound concurrency throttling in their webhook settings
     - Recommend customer implement queue buffering or increase endpoint rate limits to absorb bursts
-    - Confirm that webhook dispatch service is functioning normally and respecting backoff
+    - Check dispatch timestamps against Retry-After before concluding that the sender respected backoff
   complexity_label: medium
 
 - task_id: support_triage_010

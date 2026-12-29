@@ -631,9 +631,8 @@ def test_jsonl_output_and_adapter(tmp_path: Path, fixtures_dir: Path) -> None:
     assert len(read_back) == 4
     assert [r.task_id for r in read_back] == [r.task_id for r in records]
 
-    # Test database adapter directly (returns 0 until models.py implements writer)
-    db_res = write_to_db_adapter(records)
-    assert isinstance(db_res, int)
+    with pytest.raises(ValueError, match="frozen population"):
+        write_to_db_adapter(records)
 
 
 def test_cli_all_with_fixtures(tmp_path: Path, fixtures_dir: Path) -> None:
@@ -693,6 +692,7 @@ def test_humaneval_real_dataset_shape_transformation(fixtures_dir: Path) -> None
     # 1. Record with multi-paragraph docstring and >>> examples
     task1 = transform_raw_to_task(raw_items[0], source="humaneval", domain="code_generation")
     assert task1["task_id"] == "humaneval_116"
+    assert task1["reference_answer"] == raw_items[0]["canonical_solution"].rstrip()
     assert CONTEXT_MARKER in task1["statement"]
     inst1, stub1 = task1["statement"].split(f"\n\n{CONTEXT_MARKER}\n", 1)
     assert "sort_array" in inst1

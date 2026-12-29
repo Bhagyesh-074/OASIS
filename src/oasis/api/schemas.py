@@ -378,7 +378,7 @@ class BenchmarkJobRequest(BaseModel):
     """Launch benchmark matrix job (POST /v1/benchmark/jobs)."""
 
     name: str
-    task_split: Literal["calibration", "eval"] = "eval"
+    task_split: Literal["eval"] = "eval"
     memory_condition: Literal["cold", "warm"] = "cold"
     arms: list[str] = Field(default_factory=lambda: list(VALID_ARMS[:-1]), min_length=1)
     seeds: list[int] = Field(default_factory=lambda: [1, 2, 3], min_length=1)

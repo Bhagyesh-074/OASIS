@@ -592,7 +592,7 @@
       "domain": "code_generation",
       "source": "humaneval",
       "source_ref": "HumanEval/116",
-      "spec_sha256": "5f67263246f2fb32e00341579e1bf10560482753e875c824eea5034ffe16aaeb",
+      "spec_sha256": "0b79e821007de1d4dcdaf9738f69603f033ea5599ec97344d9f85235a5604b6e",
       "split": "calibration",
       "statement_sha256": "f918b74ebfdd0f7bb16f767d0ab5b4875e408de5ce1294e4ff94c49f07eac7e9",
       "task_id": "humaneval_116"
@@ -601,7 +601,7 @@
       "domain": "code_generation",
       "source": "humaneval",
       "source_ref": "HumanEval/139",
-      "spec_sha256": "85d3dfd20b1921414dc65c8db81f6d1a641013ee8b4679d4016e2e8e4a80fa90",
+      "spec_sha256": "98e7d51dc5900561fa6178b8e5fd2ef73a0a4ccb8e0816bbde4eed41ea26d0c3",
       "split": "eval",
       "statement_sha256": "2170df7612d315749d838b8fb7c51206ddeaefaa848ea73add4393bc37b75dc0",
       "task_id": "humaneval_139"
@@ -610,7 +610,7 @@
       "domain": "code_generation",
       "source": "humaneval",
       "source_ref": "HumanEval/21",
-      "spec_sha256": "1f7f5b780edda8d3b8a6dc44a5892166cb8a56567c26aea86b82832114a58cb3",
+      "spec_sha256": "80ed3eb21a2cee49002d75d93a484061c0adaac1c443408ecd1b2eeeccb9194d",
       "split": "eval",
       "statement_sha256": "17c00e40407f5ea998d0fc8cbd73b00e5bc050e63c68ba610928f33a2a43f980",
       "task_id": "humaneval_21"
@@ -619,7 +619,7 @@
       "domain": "code_generation",
       "source": "humaneval",
       "source_ref": "HumanEval/22",
-      "spec_sha256": "8cae29935bb422aa872ecb35892443d0658b4b33f08f7e5ef7b9dd6987379427",
+      "spec_sha256": "c1392e9afab3a827198199406b3941ab5a0fe7332d69419da6a31bbb03578063",
       "split": "calibration",
       "statement_sha256": "0973b899ef4964d814b1de4e1692c8923138c2c29230873121bf2a13c185b6b1",
       "task_id": "humaneval_22"
@@ -628,7 +628,7 @@
       "domain": "code_generation",
       "source": "humaneval",
       "source_ref": "HumanEval/34",
-      "spec_sha256": "c3b6a2fcd4e8e92a25a88cafbaa09c2b954abecfad31fcb1f86c9ffd1489563e",
+      "spec_sha256": "7825930a9c0a61ed50e0b92a0962e6d6eca66400f2823d0ce1ddfe1bc9f559a6",
       "split": "eval",
       "statement_sha256": "53b98efc16ede344e6e1013c935c3cb5a67ca8fcbba76d871e879d78f7d8c485",
       "task_id": "humaneval_34"
@@ -637,7 +637,7 @@
       "domain": "code_generation",
       "source": "humaneval",
       "source_ref": "HumanEval/36",
-      "spec_sha256": "fd53d62247e7b3c2506719cfbe2a2c15a01e5c1ad964f005137ac7c9d1f938f5",
+      "spec_sha256": "c3cc346081638591284ceb32d23018135a9269a399c61b5327c0a635fc1d9cfd",
       "split": "eval",
       "statement_sha256": "3c9409826720fb6ef3ab22c8f7b8443acb4ecce1b8844fbdc29c59fc9bad7163",
       "task_id": "humaneval_36"
@@ -646,7 +646,7 @@
       "domain": "code_generation",
       "source": "humaneval",
       "source_ref": "HumanEval/42",
-      "spec_sha256": "6baf519610fe376f5e5f803a7e94341e6b593878ff6bcbf1cc67068354d318cd",
+      "spec_sha256": "f5d6b90cd7b803345bf135e1d96198cc78abab689d4ca63c15ebbc8fbd1f9848",
       "split": "eval",
       "statement_sha256": "57fc17f473a6a5fc25106eb33ee0b0f494d8b49f0f1faf25bda1c9c61741930f",
       "task_id": "humaneval_42"
@@ -655,7 +655,7 @@
       "domain": "code_generation",
       "source": "humaneval",
       "source_ref": "HumanEval/78",
-      "spec_sha256": "fbe6784e5a828256acc3ae41086c83d5bcc35f58056a8ca9fa0857bbe43fc1b1",
+      "spec_sha256": "a5330e5f06aaf51c7fa2f0ab4e9439c9d7b46c1a9aad1c3078ed016db48941b2",
       "split": "calibration",
       "statement_sha256": "73cf031836fd6b5985f221a27239ce4f4774a0b6f2910e53214f0b299a3f737c",
       "task_id": "humaneval_78"
@@ -664,7 +664,7 @@
       "domain": "code_generation",
       "source": "humaneval",
       "source_ref": "HumanEval/82",
-      "spec_sha256": "3227f69bd9bdabf6c5addfee8065f6aff4a7c243794a48a9ed59fb3a02374d0c",
+      "spec_sha256": "f62dd10b61e373d7165e46af94441b69d87424c7865b640479e469461ef86fe0",
       "split": "eval",
       "statement_sha256": "f1da5aaadaee4d99ec71ddf40cef23ba9bcf742bdd96df8288d4c6f7bedc7dfe",
       "task_id": "humaneval_82"
@@ -673,7 +673,7 @@
       "domain": "code_generation",
       "source": "humaneval",
       "source_ref": "HumanEval/9",
-      "spec_sha256": "ca9331c8a0ed013028ad18dc605bbf6fcbe0fa72a41a94a385ae9bdc9606867e",
+      "spec_sha256": "b18603d75b7f1895625a7c62073e06062a2b3315ae57d0bc4267786ad2aa6cca",
       "split": "eval",
       "statement_sha256": "935595c3dbcf281f9b7b91adc2b5ce196a2aa620755af424411b0826c291b72f",
       "task_id": "humaneval_9"
@@ -844,7 +844,7 @@
       "domain": "support_triage",
       "source": "authored",
       "source_ref": null,
-      "spec_sha256": "7fddb5cfb21ecd96358ce4d1c862e29336afeb5f209b68eab186e405f5c1c76e",
+      "spec_sha256": "b98c0f4af1f28008a54a770f62c2639bf644d743a57c9ec342f405f1dc3b9601",
       "split": "eval",
       "statement_sha256": "e79bfdf4eb059bd432f7ed2be03dff24e4614e90020c12556f32dd2965a8e64b",
       "task_id": "support_triage_009"
@@ -949,5 +949,5 @@
       "task_id": "support_triage_020"
     }
   ],
-  "tasks_sha256": "efbe8266896f3733092a2f2e6375c553ae2a812130489de0f0a3460a3e5c55c9"
+  "tasks_sha256": "59636ad2677f727c8b151e3b351fce31cc4b1c9cf841d0aa33c525344417777c"
 }

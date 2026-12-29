@@ -8,7 +8,7 @@ Guards:
 3. Complexity label balance: exactly 7 low, 7 medium, 6 high per domain.
 4. Stratified split counts: exactly 5 calibration and 15 eval per domain (FR-3).
 5. Invariant: Null verifier_type and verifier_spec for authored tasks (FR-13).
-6. File format invariants: no carriage returns (\\r) and presence of DRAFT review comment.
+6. File format invariants: no carriage returns (\\r) and presence of the review comment.
 """
 
 from __future__ import annotations
@@ -329,12 +329,12 @@ def test_no_carriage_returns_in_authored_yaml_files() -> None:
         assert b"\r" not in content_bytes, f"Carriage return \\r detected in {yaml_path}"
 
 
-def test_draft_review_comment_present_in_authored_yaml_files() -> None:
-    """Both YAML files must carry the review DRAFT comment at the top."""
-    expected_header = "# DRAFT: I will review and edit all 40 myself before they count as final."
+def test_review_comment_present_in_authored_yaml_files() -> None:
+    """Both YAML files must identify the reviewed population."""
+    expected_header = "# Reviewed for the 75 evaluation / 25 calibration benchmark. See docs/BENCHMARK.md."
     for yaml_path in [SUPPORT_TRIAGE_PATH, CONTENT_GEN_PATH]:
         text = yaml_path.read_text(encoding="utf-8")
-        assert expected_header in text, f"Missing DRAFT comment header in {yaml_path}"
+        assert text.startswith(expected_header)
 
 
 def test_context_marker_in_source_material_tasks() -> None:

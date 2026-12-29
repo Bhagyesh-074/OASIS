@@ -39,6 +39,7 @@ from oasis.adapters.base import AdapterBase
 from oasis.adapters.crewai_stub import CrewAIStub
 from oasis.adapters.langgraph_adapter import LangGraphAdapter
 from oasis.api.routes_runs import ReplacementEventWriter, broadcast_run_event
+from oasis.bench.population import evaluation_tasks
 from oasis.cm import (
     CompletedRun,
     ConfigMemory,
@@ -337,6 +338,8 @@ class BenchmarkRunner:
             stored = self.db.get_task(task.task_id)
             if stored is None or (stored.statement, stored.domain) != (task.statement, task.domain):
                 raise ValueError("Task does not match the stored task")
+            if job_id is not None:
+                evaluation_tasks(self.db, [task])
             if existing is not None:
                 reserved = (
                     Budget.model_validate_json(existing.budget_json)
@@ -846,6 +849,7 @@ class BenchmarkRunner:
             raise RuntimeError("Global spend limit reached")
         if self.mode == "live" and self.fake_llm is None:
             LiveSettings.load()
+        tasks = evaluation_tasks(self.db, tasks)
         limit = concurrency if concurrency is not None else self.concurrency
         semaphore = asyncio.Semaphore(limit)
         all_results: list[RunRecord] = []

@@ -321,6 +321,21 @@ def compute_manifest_counts(records: list[TaskRecord]) -> ManifestCounts:
     )
 
 
+def task_entry(record: TaskRecord) -> TaskManifestEntry:
+    """Use the same identity and content checks for JSONL and SQLite records."""
+    return TaskManifestEntry(
+        task_id=record.task_id,
+        domain=record.domain,
+        split=record.split,
+        source=record.source,
+        source_ref=record.source_ref,
+        statement_sha256=compute_statement_sha256(record.statement),
+        spec_sha256=compute_spec_sha256(
+            record.reference_answer, record.verifier_type, record.verifier_spec, record.complexity_label
+        ),
+    )
+
+
 def build_manifest(
     tasks_path: Path | str,
     config_path: Path | str,
@@ -359,28 +374,7 @@ def build_manifest(
     datasets = extract_dataset_manifest_entries(cfg)
     counts = compute_manifest_counts(records)
 
-    # Build per-task manifest entries sorted by task_id
-    task_entries: list[TaskManifestEntry] = []
-    for r in records:
-        stmt_sha = compute_statement_sha256(r.statement)
-        spec_sha = compute_spec_sha256(
-            r.reference_answer,
-            r.verifier_type,
-            r.verifier_spec,
-            r.complexity_label,
-        )
-        task_entries.append(
-            TaskManifestEntry(
-                task_id=r.task_id,
-                domain=r.domain,
-                split=r.split,
-                source=r.source,
-                source_ref=r.source_ref,
-                statement_sha256=stmt_sha,
-                spec_sha256=spec_sha,
-            )
-        )
-    task_entries.sort(key=lambda t: t.task_id)
+    task_entries = sorted((task_entry(record) for record in records), key=lambda t: t.task_id)
 
     return BenchmarkManifest(
         manifest_version=MANIFEST_VERSION,
@@ -470,6 +464,11 @@ def verify_manifest(
         manifest = BenchmarkManifest.model_validate(manifest_data)
     except (json.JSONDecodeError, OSError, ValueError, TypeError) as exc:
         return [f"Failed to parse manifest at {m_path}: {exc}"]
+
+    if len({entry.task_id for entry in manifest.tasks}) != len(manifest.tasks):
+        differences.append("duplicate task ID in manifest")
+    if manifest.manifest_version != MANIFEST_VERSION:
+        differences.append("changed: manifest version")
 
     # 2. Check configuration and revisions
     recomputed_config_sha = compute_file_sha256_lf(c_path)
