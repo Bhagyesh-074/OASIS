@@ -80,13 +80,11 @@ class TestAdapterIsolationNFR7:
         # 2. Instantiate and exercise the new dummy adapter
         dummy = DummyIsolatedAdapter()
         assert isinstance(dummy, AdapterBase)
-        runnable = dummy.build({"roles": ["custom_agent"]})
-        events = list(dummy.run(runnable, "Execute isolated task"))
-        assert len(events) == 1
-        assert events[0]["agent"] == "dummy_agent"
-
-        swap_success = dummy.swap(runnable, "custom_agent", "replacement_agent")
-        assert swap_success is True
+        runnable = dummy.build({"roles": ["custom_agent"], "turns_per_role": 2})
+        events = dummy.run(runnable, "Execute isolated task")
+        assert next(events)["agent"] == "custom_agent"
+        assert dummy.swap(runnable, "custom_agent", "replacement_agent") is True
+        assert [event["agent"] for event in events] == ["replacement_agent"]
 
         caps = dummy.capabilities()
         assert caps.mid_run_swap is True

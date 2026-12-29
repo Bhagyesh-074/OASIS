@@ -143,8 +143,10 @@ class AdapterBase(abc.ABC):
 
         Returns
         -------
-        ``True`` if the swap succeeded, or ``False`` (NOT_SUPPORTED_SIGNAL) if not supported.
-        Must never raise an exception when mid-run swap is not supported.
+        ``True`` means the adapter accepted the request. With mid-run support the
+        successor takes the next turn. With boundary-only support the request
+        stays queued until a ``boundary_swap`` event confirms application.
+        Return ``False`` (NOT_SUPPORTED_SIGNAL) for an unsupported request.
         """
         ...
 

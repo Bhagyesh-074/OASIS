@@ -129,27 +129,63 @@ class BaseAdapterConformanceSuite:
         assert caps.mid_run_swap == caps.supports_mid_run_swap
         assert caps.boundary_swap == caps.supports_boundary_swap
 
-    def test_capabilities_truthfulness_when_mid_run_unsupported(
-        self, adapter: AdapterBase
-    ) -> None:
-        """Contract enforcement (TESTING.md, FR-19):
-        When an adapter declares mid_run_swap=False, swap() MUST return not-supported (False),
-        must NEVER return True (pretend to succeed), and must NEVER raise an exception.
-        """
+    def test_swap_without_runnable_is_unsupported(self, adapter: AdapterBase) -> None:
+        assert adapter.swap(None, "worker", "successor") is NOT_SUPPORTED_SIGNAL
+
+    @pytest.mark.parametrize("request_turn", [1, 2], ids=["within-phase", "at-boundary"])
+    def test_swap_capabilities_match_observed_turns(self, adapter: AdapterBase, request_turn: int) -> None:
+        """Observe the next speaker and handoff on the same stream across two phases."""
         caps = adapter.capabilities()
-        if not caps.mid_run_swap:
-            # Calling swap should cleanly return False / NOT_SUPPORTED_SIGNAL without raising
-            result = adapter.swap(
-                runnable=None,
-                out_agent="agent_out",
-                in_agent="agent_in",
-                handoff={"context": "handoff_data"},
-            )
-            assert result is False, (
-                f"{adapter.__class__.__name__} declares mid_run_swap=False but swap() returned "
-                f"{result!r} instead of False (not-supported signal)."
-            )
-            assert result is NOT_SUPPORTED_SIGNAL
+        config = {"roles": ["worker"], "turns_per_role": 4, "boundary_interval": 2}
+        if not (caps.mid_run_swap or caps.boundary_swap):
+            with pytest.raises(NotImplementedError):
+                adapter.build(config)
+            with pytest.raises(NotImplementedError):
+                list(adapter.run(object(), "task"))
+            assert adapter.swap(object(), "worker", "successor") is NOT_SUPPORTED_SIGNAL
+            adapter.teardown()
+            return
+
+        handoff = {"summary": "Continue the review"}
+        calls = []
+
+        def complete_turn(
+            agent_id: str, subtask: str | None = None, *, handoff: dict[str, Any] | None = None,
+        ) -> dict[str, str]:
+            calls.append((agent_id, handoff))
+            return {"content": f"Output {len(calls)}"}
+
+        runnable = adapter.build({**config, "complete_turn": complete_turn})
+        events = adapter.run(runnable, "task")
+        speakers = []
+        boundaries = []
+        try:
+            for event in events:
+                if event.get("type") == "boundary_swap":
+                    assert event["out_agent"] == "worker" and event["in_agent"] == "successor"
+                    assert event["handoff"] == handoff
+                    assert len(calls) == len(speakers)
+                    boundaries.append(len(speakers))
+                    continue
+                if event["agent"] == "supervisor":
+                    continue
+                speakers.append(event["agent"])
+                assert event["content"] == f"Output {len(speakers)}"
+                if len(speakers) == request_turn:
+                    assert adapter.swap(runnable, "worker", "successor", handoff) is True
+
+            # A boundary-only adapter must finish the first phase before switching.
+            old_turns = request_turn if caps.mid_run_swap else 2
+            assert speakers == ["worker"] * old_turns + ["successor"] * (4 - old_turns)
+            assert boundaries == ([] if caps.mid_run_swap else [2])
+            assert calls == [("worker", None)] * old_turns + [("successor", handoff)] * (4 - old_turns)
+            assert adapter.swap(runnable, "worker", "stale") is False
+        finally:
+            events.close()
+            adapter.teardown()
+        assert adapter.swap(runnable, "successor", "after_teardown") is False
+        with pytest.raises(RuntimeError):
+            list(adapter.run(runnable, "task"))
 
 
 # ======================================================================

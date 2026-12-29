@@ -1,9 +1,4 @@
-"""Dummy framework adapter fixture for NFR-7 isolation testing.
-
-NFR-7 (M):
-  "Adding a new framework adapter shall require no changes to TCE, RBE,
-   RTPM, RE or CM."
-"""
+"""Minimal extension for the shared adapter contract and NFR-7 isolation check."""
 
 from __future__ import annotations
 
@@ -14,38 +9,37 @@ from oasis.adapters.base import AdapterBase, AdapterCapabilities
 
 
 class DummyIsolatedAdapter(AdapterBase):
-    """A fourth dummy adapter proving that adding an adapter requires zero changes to core modules."""
+    """Route turns through a mutable speaker slot owned by each runnable."""
 
     def __init__(self) -> None:
-        self.is_torn_down: bool = False
-        self.swapped_agents: list[tuple[str, str]] = []
+        self.is_torn_down = False
 
-    def build(self, config: dict[str, Any]) -> Any:
-        """Construct a minimal dummy runnable."""
-        return {"runnable": "dummy_runnable", "config": config}
+    def build(self, config: dict[str, Any]) -> dict[str, Any]:
+        return {"agent": config["roles"][0], "config": config, "handoff": None}
 
     def run(self, runnable: Any, task: str) -> Generator[dict[str, Any], None, None]:
-        """Yield a dummy output event."""
-        yield {
-            "agent": "dummy_agent",
-            "content": f"Dummy output for task: {task}",
-        }
+        config = runnable["config"]
+        for _ in range(config.get("turns_per_role", 1)):
+            if self.is_torn_down:
+                raise RuntimeError("Adapter has been torn down")
+            agent = runnable["agent"]
+            complete_turn = config.get("complete_turn")
+            output = (
+                complete_turn(agent, handoff=runnable["handoff"])
+                if complete_turn else {"content": f"Dummy output for task: {task}"}
+            )
+            yield {"agent": agent, **output}
 
     def swap(
-        self,
-        runnable: Any,
-        out_agent: str,
-        in_agent: str,
-        handoff: dict[str, Any] | None = None,
+        self, runnable: Any, out_agent: str, in_agent: str, handoff: dict[str, Any] | None = None,
     ) -> bool:
-        """Record swap and return success."""
-        self.swapped_agents.append((out_agent, in_agent))
+        if self.is_torn_down or runnable is None or runnable["agent"] != out_agent:
+            return False
+        runnable.update(agent=in_agent, handoff=handoff)
         return True
 
     def capabilities(self) -> AdapterCapabilities:
-        """Report mid-run and boundary swap capability."""
         return AdapterCapabilities(mid_run_swap=True, boundary_swap=True)
 
     def teardown(self) -> None:
-        """Clean up dummy adapter resources."""
         self.is_torn_down = True
