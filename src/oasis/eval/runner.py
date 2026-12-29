@@ -82,6 +82,7 @@ from oasis.replacement.engine import ReplacementEngine
 from oasis.replacement.events import ReplacementEvent
 from oasis.replacement.templates import TemplateLibrary, load_template_library
 from oasis.rtpm.embedder import MiniLMEmbedder
+from oasis.rtpm.l3_verifiers.numeric_consistency import verify_numeric_consistency
 from oasis.tce import Estimate, estimate_with_planner, load_complexity_config
 from oasis.tce import estimate as estimate_complexity
 from oasis.tce.roles import roles_for_size, roles_from_memory
@@ -198,7 +199,7 @@ class BenchmarkRunner:
         self.cache_dir = Path(cache_dir or os.environ.get("OASIS_CACHE_DIR", "./artifacts/llm_calls"))
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.fake_llm = fake_llm
-        self.verifiers = dict(verifiers or {})
+        self.verifiers = {"numeric_consistency": verify_numeric_consistency, **(verifiers or {})}
 
     def _backend_and_sink(
         self, run: RunRecord

@@ -238,3 +238,50 @@ async def test_invalid_l3_cannot_enter_window(db: Database, tmp_path: Path, resu
     history = db.get_decisions(run.run_id)
     assert history[-1].decision == "verifier_invalid"
     assert all(row.decision not in ("monitor_scored", "flag_agent") for row in history)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("value", "outcome", "score"), [(0.8, "correct", 1.0), (0.9, "wrong", 0.0)])
+async def test_numeric_verifier_stores_independent_evidence(
+    db: Database, tmp_path: Path, value: float, outcome: str, score: float,
+) -> None:
+    task = TaskRecord(
+        task_id="numeric", domain="quant_analysis", split="eval", source="gsm8k",
+        statement="Triage the checkout outage", verifier_type="numeric_consistency",
+        verifier_spec={"expected_value": 0.8, "tolerance": 0.0001}, reference_answer="#### 0.8",
+    )
+    db.insert_task(task)
+    runner = BenchmarkRunner(db=db, fake_llm=Script([value] * 3), cache_dir=tmp_path)
+    run = await runner.run_task(task, arm="monitor_only", seed=1)
+    assert run.status == "completed"
+    saved = Database(db.db_path)
+    outputs = saved.get_agent_outputs(run.run_id)
+    assert outputs
+    for output in outputs:
+        scores = {r.layer: r for r in saved.get_scores_for_output(output.output_id)}
+        assert "l1_embed" in scores
+        verified = scores["l3_verifier"]
+        assert verified.composite == score and verified.cost_usd == 0
+        assert verified.details_json is not None and verified.details_json["outcome"] == outcome
+        assert verified.details_json["version"] == verified.rubric_version
+        assert verified.details_json["reason"]
+
+
+@pytest.mark.asyncio
+async def test_numeric_abstention_is_persisted_without_advancing_window(db: Database, tmp_path: Path) -> None:
+    task = TaskRecord(
+        task_id="numeric", domain="quant_analysis", split="eval", source="gsm8k",
+        statement="Triage the checkout outage", verifier_type="numeric_consistency",
+        verifier_spec={"expected_value": 0.8, "tolerance": 0.0001, "unit": "unknown"},
+    )
+    db.insert_task(task)
+    runner = BenchmarkRunner(db=db, fake_llm=Script([0.8]), cache_dir=tmp_path)
+    run = await runner.run_task(task, arm="monitor_only", seed=1)
+    assert run.status == "failed"
+    saved = Database(db.db_path)
+    (verified,) = [r for r in saved.get_scores_for_run(run.run_id) if r.layer == "l3_verifier"]
+    assert verified.composite is None and verified.details_json is not None
+    assert verified.details_json["outcome"] == "invalid_reference"
+    decisions = [r.decision for r in saved.get_decisions(run.run_id)]
+    assert "verifier_abstained" in decisions
+    assert "monitor_scored" not in decisions and "flag_agent" not in decisions

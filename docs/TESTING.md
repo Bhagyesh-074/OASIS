@@ -66,7 +66,17 @@ The Gateway settles supervision usage before parsing. An empty response raises `
 
 Run `uv run --offline --frozen python -m pytest -q tests/integration/eval/test_output_monitoring.py` to exercise the public runner with the LangGraph adapter. The sustained breach test configures three turns per role using the adapter's existing schedule option. The fixed baseline normally schedules one turn per role in LangGraph. The test checks three weak turns, a single dip on another agent and a third agent with strong scores. It verifies persisted scores before publication and links each flag to its triggering output.
 
-The runner accepts a verifier mapping keyed by the stored task's verifier type. Each callable receives the task and output and returns an L3 record. The test registers a synthetic verifier. The built-in domain verifiers are scheduled for Steps 32–35. Missing or invalid required evidence stops the run before a composite can enter the window.
+The runner accepts a verifier mapping keyed by the stored task's verifier type. Each callable receives the task and output and returns an L3 record. The test registers a synthetic verifier. The runner registers numeric consistency by default. Code and citation verifiers follow in Steps 33 and 34. Missing or invalid required evidence stops the run before a composite can enter the window.
+
+## Quantitative verification
+
+`numeric-consistency-v1` reads a single final number, decimal or fraction. Use a standalone answer, a final equation, or an explicit `Answer:`, `Final answer:` or `####` marker. A bare number uses the target unit. An explicit unit must match a supported alias. Percentages use percentage points. The verifier does not convert between units. The frozen GSM8K IDs have a reviewed unit mapping. Other tasks may specify a canonical unit in `verifier_spec`.
+
+The verifier compares exact rational values using the inclusive absolute tolerance in the task specification. It checks the stored reference against the target when available. It inspects basic arithmetic equalities using a bounded syntax tree with addition, subtraction, multiplication, division, unary signs and parentheses. It never executes output text. The final answer must agree with the last checked calculation. A bare answer leaves arithmetic consistency unknown. This check cannot establish whether the chosen operations model the question correctly.
+
+The L3 row stores the version, outcome, reason, units, values, tolerance, absolute error, target agreement and individual calculation results. A correct answer earns 1. A wrong answer or inconsistent calculation earns 0. Malformed, ambiguous, unsupported, explicitly abstained or invalid-reference results retain evidence with a null composite. The monitor records `verifier_abstained` and stops before advancing the window.
+
+The frozen population check matched all 20 final answers. Sixteen complete worked references passed. The verifier abstained on algebra in `gsm8k_a57606634e` and `gsm8k_e2efd4ff76`, a chained expression in `gsm8k_db22fa8e24` and an unrecognized operator in `gsm8k_75cbd45b2c`. The reference comparisons use the final GSM8K target in all four cases. The manifest and dataset remain unchanged.
 
 ### Replacement at the next turn
 

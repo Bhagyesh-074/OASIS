@@ -77,6 +77,15 @@ class OutputMonitor:
             verified = await asyncio.to_thread(self.verifier, ctx.task, output)
             if verified.output_id != output.output_id or verified.layer != "l3_verifier":
                 raise ValueError("Verifier returned the wrong output or layer")
+            if verified.composite is None and verified.details_json is not None:
+                self._store(verified)
+                ctx.decision_log.record(
+                    "RTPM", "verifier_abstained",
+                    {"output_id": output.output_id, "verifier_type": ctx.task.verifier_type,
+                     "score_id": verified.score_id, "outcome": verified.details_json.get("outcome")},
+                    "The verifier recorded an unscorable result. The agent window was not updated.",
+                )
+                raise ValueError("Required L3 verifier abstained")
             if verified.composite is None or not 0 <= verified.composite <= 1:
                 ctx.decision_log.record(
                     "RTPM", "verifier_invalid",
