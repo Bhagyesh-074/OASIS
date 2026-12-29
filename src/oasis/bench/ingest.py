@@ -15,6 +15,7 @@ import logging
 import random
 import re
 import sys
+import unicodedata
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
@@ -309,7 +310,7 @@ def transform_raw_to_task(
             num_part = raw_id
         task_id = f"humaneval_{num_part}"
         prompt = str(raw.get("prompt", ""))
-        canonical_solution = str(raw.get("canonical_solution", "")).strip()
+        canonical_solution = str(raw.get("canonical_solution", "")).rstrip()
         test = str(raw.get("test", "")).strip()
         entry_point = str(raw.get("entry_point", "")).strip()
         statement = extract_humaneval_statement(prompt=prompt, entry_point=entry_point)
@@ -745,46 +746,26 @@ def assign_splits(
 # 5. Leakage Guard (FR-3) & TCE Calibration Isolation
 # ---------------------------------------------------------------------------
 def assert_no_leakage(records: list[TaskRecord] | Iterable[TaskRecord]) -> None:
-    """Assert zero leakage between calibration and evaluation sets (FR-3).
-
-    Verifies:
-    1. The calibration split and evaluation split are strictly disjoint (FR-3).
-    2. No task_id appears with both split='calibration' and split='eval'.
-    3. Every task carries a valid split ('calibration' or 'eval').
-
-    Parameters
-    ----------
-    records:
-        Collection of TaskRecord instances.
-
-    Raises
-    ------
-    AssertionError
-        If any calibration task_id appears in the evaluation split or vice-versa.
-    """
-    calib_ids: set[str] = set()
-    eval_ids: set[str] = set()
+    """Reject invalid splits, repeated identities and duplicate normalized prompts."""
+    seen: set[str] = set()
+    prompts: set[str] = set()
+    sources: set[tuple[str, str]] = set()
 
     for r in records:
-        if r.split == "calibration":
-            if r.task_id in eval_ids:
-                raise AssertionError(
-                    f"FR-3 leakage violation: task '{r.task_id}' appears in both "
-                    "calibration and evaluation splits."
-                )
-            calib_ids.add(r.task_id)
-        elif r.split == "eval":
-            if r.task_id in calib_ids:
-                raise AssertionError(
-                    f"FR-3 leakage violation: task '{r.task_id}' appears in both "
-                    "calibration and evaluation splits."
-                )
-            eval_ids.add(r.task_id)
-        else:
-            raise AssertionError(
-                f"FR-3 violation: task '{r.task_id}' has invalid split '{r.split}'. "
-                "Must be 'calibration' or 'eval'."
-            )
+        if r.task_id in seen:
+            raise AssertionError(f"FR-3 leakage violation: duplicate task ID or split overlap: {r.task_id}")
+        seen.add(r.task_id)
+        prompt = unicodedata.normalize("NFKC", " ".join(r.statement.split())).casefold()
+        if not prompt or prompt in prompts:
+            raise AssertionError(f"FR-3 empty or duplicate statement: {r.task_id}")
+        prompts.add(prompt)
+        if r.source_ref:
+            source = (r.source, r.source_ref)
+            if source in sources:
+                raise AssertionError(f"FR-3 duplicate source reference: {source}")
+            sources.add(source)
+        if r.split not in ("eval", "calibration"):
+            raise AssertionError(f"FR-3 invalid split for {r.task_id}: {r.split}")
 
 
 def get_calibration_tasks(records: list[TaskRecord]) -> list[TaskRecord]:
@@ -831,40 +812,11 @@ def get_eval_tasks(records: list[TaskRecord]) -> list[TaskRecord]:
 # 6. Database Adapter & JSONL Persistence
 # ---------------------------------------------------------------------------
 def write_to_db_adapter(records: list[TaskRecord]) -> int:
-    """Adapter to write TaskRecords to database via src/oasis/db/models.py.
+    """Install only the verified population in a single SQLite transaction."""
+    from oasis.bench.population import install_records
+    from oasis.db.models import Database
 
-    Currently, src/oasis/db/models.py is a placeholder owned by Vidish.
-    When db/models.py exposes task persistence (e.g. save_task or insert_tasks),
-    this adapter function can be swapped in to persist records directly to SQLite.
-
-    Parameters
-    ----------
-    records:
-        List of TaskRecord instances.
-
-    Returns
-    -------
-    int
-        Number of records written to DB (0 if models.py does not yet implement writer).
-    """
-    try:
-        from oasis.db import models
-
-        if hasattr(models, "insert_tasks"):
-            insert_fn = models.insert_tasks
-            return int(insert_fn(records))
-        elif hasattr(models, "save_task"):
-            save_fn = models.save_task
-            count = 0
-            for r in records:
-                save_fn(r)
-                count += 1
-            return count
-    except (ImportError, AttributeError, TypeError, ValueError):
-        return 0
-
-    # When db/models.py writer is not yet implemented, return 0
-    return 0
+    return install_records(Database(), records)
 
 
 def read_task_records(path: Path | str) -> list[TaskRecord]:
@@ -896,7 +848,7 @@ def read_task_records(path: Path | str) -> list[TaskRecord]:
 def save_task_records(
     records: list[TaskRecord],
     output_path: Path | str | None = None,
-    write_db: bool = True,
+    write_db: bool = False,
 ) -> Path:
     """Save TaskRecords to JSONL and invoke the database adapter function.
 
@@ -914,14 +866,13 @@ def save_task_records(
     Path
         Path to the saved JSONL file.
     """
-    if write_db:
-        write_to_db_adapter(records)
-
     out = Path(output_path or "data/tasks.jsonl")
     out.parent.mkdir(parents=True, exist_ok=True)
     with out.open("w", encoding="utf-8", newline="\n") as f:
         for r in records:
             f.write(r.model_dump_json() + "\n")
+    if write_db:
+        write_to_db_adapter(records)
     return out
 
 
@@ -936,7 +887,7 @@ def ingest_benchmarks(
     fixtures_dir: Path | None = None,
     use_fixtures: bool = False,
     output_path: Path | str | None = None,
-    write_db: bool = True,
+    write_db: bool = False,
     created_at: str = DEFAULT_CREATED_AT,
 ) -> list[TaskRecord]:
     """Execute end-to-end benchmark ingestion across configured domains.
@@ -994,6 +945,7 @@ def ingest_benchmarks(
     # Load existing records to preserve prior split assignments (immutability invariant)
     out_file = Path(output_path or cfg.output_path)
     existing_records = read_task_records(out_file)
+    assert_no_leakage(existing_records)
     existing_splits = {r.task_id: r.split for r in existing_records}
 
     raw_task_dicts: list[dict[str, Any]] = []
@@ -1112,7 +1064,9 @@ def ingest_benchmarks(
     # Invariant guard: assert zero leakage between calibration and eval (FR-3)
     assert_no_leakage(all_records)
 
-    # Save to JSONL and attempt database write via adapter
+    if existing_records and set(existing_splits) != {row.task_id for row in all_records}:
+        raise ValueError("The destination contains different tasks. Choose a fresh output path.")
+    # Database installation is opt-in and requires the full frozen population.
     save_task_records(all_records, output_path=out_file, write_db=write_db)
 
     return all_records
@@ -1207,7 +1161,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"\n[oasis.bench.ingest] {exc}")
         print("Tip: Run with --use-fixtures or install datasets via 'uv add datasets'.")
         return 1
-    except (RuntimeError, ValueError, OSError, KeyError) as exc:
+    except (RuntimeError, ValueError, OSError, KeyError, AssertionError) as exc:
         print(f"\n[oasis.bench.ingest] Error during ingestion: {exc}", file=sys.stderr)
         return 2
 

@@ -11,6 +11,7 @@ from fastapi import APIRouter, BackgroundTasks, HTTPException, Query
 
 from oasis.api.schemas import BenchmarkJobRequest, BenchmarkJobResponse
 from oasis.api.spend import require_capacity
+from oasis.bench.population import evaluation_tasks
 from oasis.db.models import Database
 from oasis.eval.stats import compute_metrics_summary
 
@@ -81,7 +82,10 @@ def submit_benchmark_job(
     """Submit a benchmark ablation matrix job (API_SPEC.md)."""
     db = Database()
     require_capacity(db, req.mode)
-    tasks = db.list_tasks(split=req.task_split)
+    try:
+        tasks = evaluation_tasks(db)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail={"code": "validation_error", "message": str(exc)}) from exc
     if not tasks:
         raise HTTPException(
             status_code=422,

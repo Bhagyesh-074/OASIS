@@ -424,27 +424,45 @@ class Database:
     def insert_task(self, task: TaskRecord) -> None:
         """Insert a benchmark task without replacing its history."""
         with self._write_lock, self.get_connection() as conn:
-            conn.execute(
-                """
-                INSERT INTO task (
-                    task_id, domain, source, source_ref, statement, reference_answer,
-                    verifier_type, verifier_spec, complexity_label, split, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-                """,
-                (
-                    task.task_id,
-                    task.domain,
-                    task.source,
-                    task.source_ref,
-                    task.statement,
-                    task.reference_answer,
-                    task.verifier_type,
-                    _to_json_str(task.verifier_spec) if task.verifier_spec else None,
-                    task.complexity_label,
-                    task.split,
-                    task.created_at,
-                ),
-            )
+            self._insert_task(conn, task)
+
+    def insert_tasks(self, tasks: list[TaskRecord]) -> int:
+        """Install a batch atomically. Identical rows may be imported again."""
+        inserted = 0
+        with self._write_lock, self.get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for task in tasks:
+                row = conn.execute("SELECT * FROM task WHERE task_id = ?", (task.task_id,)).fetchone()
+                if row is None:
+                    self._insert_task(conn, task)
+                    inserted += 1
+                elif TaskRecord(**dict(row)) != task:
+                    raise ValueError(f"Stored task conflicts with import: {task.task_id}")
+        return inserted
+
+    @staticmethod
+    def _insert_task(conn: sqlite3.Connection, task: TaskRecord) -> None:
+        conn.execute(
+            """
+            INSERT INTO task (
+                task_id, domain, source, source_ref, statement, reference_answer,
+                verifier_type, verifier_spec, complexity_label, split, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                task.task_id,
+                task.domain,
+                task.source,
+                task.source_ref,
+                task.statement,
+                task.reference_answer,
+                task.verifier_type,
+                _to_json_str(task.verifier_spec) if task.verifier_spec else None,
+                task.complexity_label,
+                task.split,
+                task.created_at,
+            ),
+        )
 
     def get_task(self, task_id: str) -> TaskRecord | None:
         """Fetch task by ID."""
