@@ -2,6 +2,7 @@
 
 import json
 import math
+import os
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -36,7 +37,7 @@ class Encoder:
 
 
 class Script(FakeLLM):
-    def __init__(self, answers: list[float], judgment: str = JUDGE) -> None:
+    def __init__(self, answers: list[float] | list[str], judgment: str = JUDGE) -> None:
         super().__init__(default_fallback=False)
         self.answers = iter(answers)
         self.judgment = judgment
@@ -285,3 +286,36 @@ async def test_numeric_abstention_is_persisted_without_advancing_window(db: Data
     decisions = [r.decision for r in saved.get_decisions(run.run_id)]
     assert "verifier_abstained" in decisions
     assert "monitor_scored" not in decisions and "flag_agent" not in decisions
+
+
+@pytest.mark.asyncio
+async def test_code_verification_in_runner(
+    db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from oasis.rtpm.l3_verifiers import docker_sandbox
+
+    task = TaskRecord(
+        task_id="code", domain="code_generation", split="eval", source="mbpp",
+        statement="Write an identity function", verifier_type="pytest",
+        verifier_spec={"test_code": "assert identity(2) == 2"},
+    )
+    db.insert_task(task)
+    monkeypatch.setattr("oasis.eval.monitor.score_l1", lambda *args: 0.8)
+    if os.environ.get("OASIS_TEST_CODE_SANDBOX") != "1":
+        monkeypatch.setattr(
+            docker_sandbox, "execute", lambda _: docker_sandbox.Result("passed", "fixture", "fixture"),
+        )
+    source = "def identity(x):\n    return x"
+    runner = BenchmarkRunner(db=db, fake_llm=Script([source] * 3), cache_dir=tmp_path)
+    run = await runner.run_task(task, arm="monitor_only", seed=1)
+    assert run.status == "completed", run.status_detail
+    saved = Database(db.db_path)
+    outputs = saved.get_agent_outputs(run.run_id)
+    assert outputs
+    for output in outputs:
+        layers = {r.layer: r for r in saved.get_scores_for_output(output.output_id)}
+        assert layers["l1_embed"].composite == 0.8
+        verified = layers["l3_verifier"]
+        assert verified.composite == 1 and verified.details_json is not None
+        assert verified.details_json["outcome"] == "passed"
+        assert verified.details_json["request_sha256"]
