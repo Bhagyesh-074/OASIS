@@ -17,7 +17,7 @@ Performance tests measure orchestration compute overhead against NFR-1 on the re
 Evaluation validity procedures
 These are not unit tests but scheduled procedures whose outputs go into the paper.
 
-Judge validation (October, gate). 150 outputs stratified across five domains and across score ranges. Bhagyesh and Netra label independently against rubric r3 without seeing judge scores. Reported: human–human raw agreement and Cohen's κ, judge–human κ per domain, and disagreement examples. Interpretation is fixed in advance — κ ≥ 0.6 supports judge-based quality claims, 0.4–0.6 requires hedged claims plus verifier corroboration, below 0.4 means judge scores become descriptive only and H1/H4 rest on verifiers. Fixing the interpretation before seeing the number is what prevents post-hoc rationalisation.
+Judge validation uses the [frozen r3 protocol](JUDGE_VALIDATION.md). Netra Alle and Vedha Bhalerao label independently. Vidish Bajpai reviews disagreements. The protocol fixes the 150-output sample, blinded forms, per-domain agreement and gate before collection. Run `uv run --offline --frozen python -m pytest -q tests/unit/eval/test_judge_validation.py` for the synthetic rehearsal.
 
 Detection-recall validity. Recall is always reported per failure type and severity, never aggregated alone, and the three-layer breakdown shows which layer caught what. The expected and honest finding is that topical drift is caught almost perfectly by L1 while subtle numeric perturbation and fabricated citations are caught only by L2 or L3 — which is precisely the argument for why the original cosine-only design was insufficient. A drift-only detector and a random-flag detector are run as reference points so the reader can see how much the layered design actually adds.
 

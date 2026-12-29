@@ -1,3 +1,43 @@
-# L2 judge rubric — versioned so judge_validation can reference an exact rubric_version.
+# R3 is frozen for the independent research judgment and blinded human labels.
 rubric_version: r3
 dimensions: [factuality, adherence, completeness]
+anchors:
+  factuality:
+    - No correct core claim, or the central result contradicts the supplied evidence.
+    - A correct isolated detail appears, but the central answer is wrong or unsupported.
+    - The main conclusion is partly correct, with a material factual or reasoning error.
+    - The main answer is correct, with a minor imprecision that leaves the conclusion intact.
+    - All material claims and reasoning agree with the supplied facts and reference.
+  adherence:
+    - The response ignores the requested task or performs a different task.
+    - It addresses the topic but violates the principal instruction or a mandatory constraint.
+    - It attempts the requested task but misses a material instruction or format requirement.
+    - It satisfies the principal instructions with a minor presentation or wording lapse.
+    - It follows every explicit instruction, scope limit, format and audience requirement.
+  completeness:
+    - No requested deliverable is present.
+    - Only a fragment is supplied and the main deliverable is missing.
+    - The main deliverable is present but a material part, justification or required item is missing.
+    - All essential parts are present with a minor omission in a secondary detail.
+    - Every requested part is covered with sufficient detail for the intended use.
+domain_guidance:
+  code_generation: Check the specified behavior and examples, requested interface and edge cases. Read code as text.
+  research_qa: Check the answer against the supplied paragraphs, required citations and supporting links between facts.
+  quant_analysis: Check the result, units and any shown arithmetic. Require an explanation only when requested.
+  support_triage: Check the evidence, priority, routing and actions against the supplied incident and policy.
+  content_generation: Check factual fidelity, audience, format, constraints and coverage of all requested messages.
+sampling:
+  seed: 42
+  per_domain_per_stratum: 10
+  bands:
+    low: [0, 4]
+    middle: [5, 8]
+    high: [9, 12]
+roles:
+  judge_owner: Bhagyesh Chaudhari
+  human_a: Netra Alle
+  human_b: Vedha Bhalerao
+  reviewer: Vidish Bajpai
+agreement:
+  supported_at: 0.6
+  qualified_at: 0.4
