@@ -56,6 +56,10 @@ Before a larger live experiment, run one evaluation task through an implemented 
 Docker
 docker compose up brings up two services — api (FastAPI plus all components, models baked into the image so first start is fast) and dashboard (nginx serving the built React bundle). The dashboard build receives the configured OASIS_API_KEY as VITE_OASIS_API_KEY so its authenticated API requests use the same local key. Volumes mount ./data for SQLite and ./artifacts for the JSONL cache and results. There is no Redis service and no database service; both were removed with the single-process decision. The image builds in two stages, with the model download in the builder layer so it is cached.
 
+Isolated code verification
+
+Build the code verifier image on a trusted local Linux Docker engine before running monitored code tasks. The [testing guide](TESTING.md#isolated-code-verification) describes the pinned image and verification command. The host runner needs local Docker access. Never expose the Docker socket or host credentials to the submission. If the image or engine is unavailable, the verifier reports an infrastructure error and records no numeric grade.
+
 Cost controls
 Three independent guards, because a runaway agent loop is the documented failure mode this project exists partly to address and it would be embarrassing to reproduce it.
 

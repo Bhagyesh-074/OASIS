@@ -56,6 +56,16 @@ jobs:
       - name: Install dependencies
         run: uv sync --frozen
 
+      - name: Build isolated code verifier
+        run: docker build --tag oasis-code-verifier:1 src/oasis/rtpm/l3_verifiers/sandbox
+
+      - name: Exercise code verifier in disposable containers
+        env:
+          OASIS_TEST_CODE_SANDBOX: "1"
+        run: >-
+          uv run --frozen python -m pytest -q tests/integration/eval/test_code_sandbox.py
+          tests/integration/eval/test_output_monitoring.py::test_code_verification_in_runner
+
       - name: Cache pinned MiniLM fixture
         uses: actions/cache@v4
         with:

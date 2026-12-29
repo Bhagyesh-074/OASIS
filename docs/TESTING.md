@@ -66,7 +66,23 @@ The Gateway settles supervision usage before parsing. An empty response raises `
 
 Run `uv run --offline --frozen python -m pytest -q tests/integration/eval/test_output_monitoring.py` to exercise the public runner with the LangGraph adapter. The sustained breach test configures three turns per role using the adapter's existing schedule option. The fixed baseline normally schedules one turn per role in LangGraph. The test checks three weak turns, a single dip on another agent and a third agent with strong scores. It verifies persisted scores before publication and links each flag to its triggering output.
 
-The runner accepts a verifier mapping keyed by the stored task's verifier type. Each callable receives the task and output and returns an L3 record. The test registers a synthetic verifier. The runner registers numeric consistency by default. Code and citation verifiers follow in Steps 33 and 34. Missing or invalid required evidence stops the run before a composite can enter the window.
+The runner accepts a verifier mapping keyed by the stored task's verifier type. Each callable receives the task and output and returns an L3 record. The test registers a synthetic verifier. The runner registers numeric consistency by default. The code verifier uses the isolated image described below. Citation verification follows in Step 34. Missing or invalid required evidence stops the run before a composite can enter the window.
+
+## Isolated code verification
+
+The runner registers `pytest-verifier-v1` for MBPP and HumanEval. MBPP uses the stored setup and assertions. HumanEval accepts a complete function or an indented completion appended to the task stub, then invokes the stored `check` function with the entry point. A single Python code fence is optional. The host sends the request over stdin and never imports or executes the submission.
+
+Build the trusted image separately on a local Linux Docker engine. The build uses a pinned Python base and hash-checked pytest wheels. The runtime uses the existing local image ID and never pulls an image. To exercise the real sandbox in PowerShell, run the following commands from the repository root.
+
+```powershell
+docker build --tag oasis-code-verifier:1 src/oasis/rtpm/l3_verifiers/sandbox
+$env:OASIS_TEST_CODE_SANDBOX = "1"
+uv run --offline --frozen python -m pytest -q tests/integration/eval/test_code_sandbox.py tests/integration/eval/test_output_monitoring.py::test_code_verification_in_runner
+```
+
+Each check uses a fresh non-root container with no host mounts or forwarded credentials. The network namespace has only loopback. The root filesystem is read-only and the writable temporary filesystem is limited to 16 MiB. The container has one CPU, 256 MiB of memory with no additional swap, 16 processes, eight seconds of execution time and a 16 KiB combined output limit. The host removes the container after each check. The L3 evidence stores the image ID, request hash and outcome without copying candidate logs into SQLite.
+
+A completed pytest pass earns 1. A failed test or invalid Python earns 0. A timeout, excessive output, invalid request, missing runtime or incomplete report leaves the composite null. The monitor records the reason and stops before updating the window. The test harness shares a Python interpreter with the submitted code. These checks measure functional correctness and do not establish resistance to deliberate manipulation of the test harness.
 
 ## Quantitative verification
 
