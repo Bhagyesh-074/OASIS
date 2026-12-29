@@ -319,3 +319,41 @@ async def test_code_verification_in_runner(
         assert verified.composite == 1 and verified.details_json is not None
         assert verified.details_json["outcome"] == "passed"
         assert verified.details_json["request_sha256"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("response", "outcome", "grade"), [
+    ("Yes [City] [Country]", "supported", 1.0),
+    ("Yes [City] [Unknown]", "fabricated", 0.0),
+    ("Yes [City] [Country] https://example.org/unrecorded", "offline_miss", None),
+])
+async def test_citation_verification_in_runner(
+    db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    response: str, outcome: str, grade: float | None,
+) -> None:
+    task = TaskRecord(
+        task_id="research", domain="research_qa", source="hotpotqa", split="eval",
+        statement="Is the city in the country?\n\n### CONTEXT\n\n[City] City details.\n\n[Country] Country details.",
+        reference_answer="yes", verifier_type="citation_resolve",
+        verifier_spec={"expected_answer": "yes", "context_titles": ["City", "Country"],
+                       "supporting_titles": ["City", "Country"]},
+    )
+    db.insert_task(task)
+    monkeypatch.setattr("oasis.eval.monitor.score_l1", lambda *args: 0.8)
+    runner = BenchmarkRunner(db=db, fake_llm=Script([response] * 3), cache_dir=tmp_path)
+    run = await runner.run_task(task, arm="monitor_only", seed=1)
+    assert run.status == ("failed" if grade is None else "completed")
+    saved = Database(db.db_path)
+    outputs = saved.get_agent_outputs(run.run_id)
+    assert outputs
+    for output in outputs:
+        layers = {r.layer: r for r in saved.get_scores_for_output(output.output_id)}
+        assert layers["l1_embed"].composite == 0.8
+        verified = layers["l3_verifier"]
+        assert verified.composite == grade and verified.details_json is not None
+        assert verified.details_json["outcome"] == outcome
+        assert verified.details_json["version"] == verified.rubric_version
+        assert verified.details_json["required_ids"] == ["research#p01", "research#p02"]
+    decisions = [r.decision for r in saved.get_decisions(run.run_id)]
+    assert ("monitor_scored" in decisions) is (grade is not None)
+    assert ("verifier_abstained" in decisions) is (grade is None)
