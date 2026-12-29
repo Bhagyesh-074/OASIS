@@ -13,6 +13,7 @@ from oasis.bench.config import BenchmarkConfig, load_benchmark_config
 from oasis.bench.ingest import (
     assign_splits,
     extract_gsm8k_numeric,
+    extract_humaneval_statement,
     ingest_benchmarks,
     load_raw_from_fixture,
     main,
@@ -21,7 +22,7 @@ from oasis.bench.ingest import (
     transform_raw_to_task,
     write_to_db_adapter,
 )
-from oasis.bench.models import CONTEXT_MARKER, TaskRecord
+from oasis.bench.models import CONTEXT_MARKER, CitationResolveSpec, TaskRecord
 
 
 # ---------------------------------------------------------------------------
@@ -109,7 +110,7 @@ def test_mbpp_transformation(fixtures_dir: Path) -> None:
 
 
 def test_humaneval_transformation(fixtures_dir: Path) -> None:
-    """HumanEval raw records map to code_generation domain with pytest verifier."""
+    """HumanEval raw records map to code_generation domain with formatted instruction and pytest verifier."""
     raw_items = load_raw_from_fixture(fixtures_dir / "humaneval_sample.jsonl")
     assert len(raw_items) >= 2
 
@@ -124,11 +125,22 @@ def test_humaneval_transformation(fixtures_dir: Path) -> None:
     assert spec["entry_point"] == "has_close_elements"
     assert "def check(candidate):" in spec["test_code"]
 
+    # Check statement structure: plain-text instruction + CONTEXT_MARKER + unchanged prompt stub
+    assert CONTEXT_MARKER in task_dict["statement"]
+    instruction, stub = task_dict["statement"].split(f"\n\n{CONTEXT_MARKER}\n", 1)
+    assert "has_close_elements" in instruction
+    assert "def " not in instruction
+    assert ">>>" not in instruction
+    assert stub == raw_items[0]["prompt"]
+
 
 def test_hotpotqa_transformation(fixtures_dir: Path) -> None:
-    """HotpotQA raw records map to research_qa domain with citation_resolve verifier."""
+    """HotpotQA raw records map to research_qa domain with distractor statement and citation_resolve verifier (FR-13, FR-3)."""
     raw_items = load_raw_from_fixture(fixtures_dir / "hotpotqa_sample.jsonl")
     assert len(raw_items) >= 2
+    context = raw_items[0]["context"]
+    context["title"].append("Doctor Strange (film)")
+    context["sentences"].append(["A distractor paragraph."])
 
     task_dict = transform_raw_to_task(
         raw_items[0], source="hotpotqa", domain="research_qa"
@@ -138,9 +150,173 @@ def test_hotpotqa_transformation(fixtures_dir: Path) -> None:
     assert task_dict["source"] == "hotpotqa"
     assert task_dict["source_ref"] == "5a7a0b3e5542990178904833"
     assert task_dict["verifier_type"] == "citation_resolve"
-    spec = json.loads(task_dict["verifier_spec"])
-    assert spec["expected_answer"] == "yes"
-    assert "supporting_facts" in spec
+
+    # Statement must contain instruction line, question, CONTEXT_MARKER, and all context paragraphs
+    instruction = "Answer using only the context below and cite the titles of the paragraphs you used."
+    assert task_dict["statement"].startswith(instruction)
+    assert raw_items[0]["question"] in task_dict["statement"]
+    assert CONTEXT_MARKER in task_dict["statement"]
+
+    # Validate verifier_spec with CitationResolveSpec
+    spec_dict = json.loads(task_dict["verifier_spec"])
+    assert spec_dict["expected_answer"] == "yes"
+    assert spec_dict["supporting_titles"] == ["Scott Derrickson", "Ed Wood"]
+    assert spec_dict["context_titles"] == [
+        "Scott Derrickson",
+        "Ed Wood",
+        "Doctor Strange (film)",
+    ]
+
+    spec_obj = CitationResolveSpec.model_validate_json(task_dict["verifier_spec"])
+    assert spec_obj.expected_answer == "yes"
+    assert spec_obj.supporting_titles == ["Scott Derrickson", "Ed Wood"]
+    assert spec_obj.context_titles == [
+        "Scott Derrickson",
+        "Ed Wood",
+        "Doctor Strange (film)",
+    ]
+
+    # Every context title must appear in statement as "[Title]"
+    for title in spec_obj.context_titles:
+        assert f"[{title}]" in task_dict["statement"]
+
+    # Paragraphs appear in dataset's own order
+    pos_marker = task_dict["statement"].index(CONTEXT_MARKER)
+    pos1 = task_dict["statement"].index("[Scott Derrickson]")
+    pos2 = task_dict["statement"].index("[Ed Wood]")
+    pos3 = task_dict["statement"].index("[Doctor Strange (film)]")
+    assert pos_marker < pos1 < pos2 < pos3
+
+
+def test_hotpotqa_validation_and_rejection() -> None:
+    """CitationResolveSpec and HotpotQA loader reject records with empty answer or no supporting titles (FR-13, FR-3)."""
+    # 1. Pydantic CitationResolveSpec model direct validations
+    with pytest.raises(ValidationError):
+        CitationResolveSpec(
+            expected_answer="",
+            context_titles=["T1"],
+            supporting_titles=["T1"],
+        )
+
+    with pytest.raises(ValidationError):
+        CitationResolveSpec(
+            expected_answer="   ",
+            context_titles=["T1"],
+            supporting_titles=["T1"],
+        )
+
+    with pytest.raises(ValidationError):
+        CitationResolveSpec(
+            expected_answer="valid answer",
+            context_titles=["T1"],
+            supporting_titles=[],
+        )
+
+    with pytest.raises(ValidationError):
+        CitationResolveSpec(
+            expected_answer="valid answer",
+            context_titles=["T1"],
+            supporting_titles=["", "  "],
+        )
+
+    # 2. transform_raw_to_task rejection of empty expected_answer
+    with pytest.raises(ValueError, match="Invalid citation_resolve spec"):
+        transform_raw_to_task(
+            {
+                "_id": "empty_ans",
+                "question": "Some question?",
+                "answer": "",
+                "supporting_facts": {"title": ["Doc 1"], "sent_id": [0]},
+                "context": {"title": ["Doc 1"], "sentences": [["Some text."]]},
+            },
+            source="hotpotqa",
+            domain="research_qa",
+        )
+
+    # 3. transform_raw_to_task rejection of whitespace expected_answer
+    with pytest.raises(ValueError, match="Invalid citation_resolve spec"):
+        transform_raw_to_task(
+            {
+                "_id": "space_ans",
+                "question": "Some question?",
+                "answer": "   \n\t  ",
+                "supporting_facts": {"title": ["Doc 1"], "sent_id": [0]},
+                "context": {"title": ["Doc 1"], "sentences": [["Some text."]]},
+            },
+            source="hotpotqa",
+            domain="research_qa",
+        )
+
+    # 4. transform_raw_to_task rejection of missing supporting_facts / no supporting titles
+    with pytest.raises(ValueError, match="Invalid citation_resolve spec"):
+        transform_raw_to_task(
+            {
+                "_id": "no_supp",
+                "question": "Some question?",
+                "answer": "valid answer",
+                "supporting_facts": {"title": [], "sent_id": []},
+                "context": {"title": ["Doc 1"], "sentences": [["Some text."]]},
+            },
+            source="hotpotqa",
+            domain="research_qa",
+        )
+
+    # 5. transform_raw_to_task rejection of missing question
+    with pytest.raises(ValueError, match="missing 'question'"):
+        transform_raw_to_task(
+            {
+                "_id": "no_q",
+                "question": "",
+                "answer": "valid answer",
+                "supporting_facts": {"title": ["Doc 1"], "sent_id": [0]},
+                "context": {"title": ["Doc 1"], "sentences": [["Some text."]]},
+            },
+            source="hotpotqa",
+            domain="research_qa",
+        )
+
+
+def test_hotpotqa_ids_and_splits_unchanged(fixtures_dir: Path, tmp_path: Path) -> None:
+    """HotpotQA distractor ingestion preserves exact task IDs and split assignments (FR-13, FR-3)."""
+    tasks = ingest_benchmarks(
+        domains=["research_qa"],
+        fixtures_dir=fixtures_dir,
+        use_fixtures=True,
+        write_db=False,
+        output_path=tmp_path / "tasks.jsonl",
+    )
+    assert len(tasks) == 6
+
+    expected_ids = [
+        "hotpotqa_5a7a0b3e5542990178904833",
+        "hotpotqa_5a8b57f25542995d1e6f1371",
+        "hotpotqa_5a8c25345542995d1e6f1402",
+        "hotpotqa_5a8d46215542995d1e6f1450",
+        "hotpotqa_5a8e73455542995d1e6f1512",
+        "hotpotqa_5a8f98105542995d1e6f1590",
+    ]
+    assert [t.task_id for t in tasks] == expected_ids
+
+    expected_splits = {
+        "hotpotqa_5a7a0b3e5542990178904833": "calibration",
+        "hotpotqa_5a8b57f25542995d1e6f1371": "eval",
+        "hotpotqa_5a8c25345542995d1e6f1402": "eval",
+        "hotpotqa_5a8d46215542995d1e6f1450": "eval",
+        "hotpotqa_5a8e73455542995d1e6f1512": "eval",
+        "hotpotqa_5a8f98105542995d1e6f1590": "calibration",
+    }
+    actual_splits = {t.task_id: t.split for t in tasks}
+    assert actual_splits == expected_splits
+
+    # Every task statement must contain CONTEXT_MARKER and every context title
+    for t in tasks:
+        assert t.verifier_type == "citation_resolve"
+        assert CONTEXT_MARKER in t.statement
+        spec = CitationResolveSpec.model_validate_json(t.verifier_spec or "{}")
+        assert len(spec.supporting_titles) >= 1
+        assert len(spec.context_titles) >= 1
+        for title in spec.context_titles:
+            assert f"[{title}]" in t.statement
 
 
 def test_gsm8k_transformation_and_numeric_extraction(fixtures_dir: Path) -> None:
@@ -186,8 +362,8 @@ def test_gsm8k_filtering_and_null_value_rejection(
             count_override=10,
             fixtures_dir=fixtures_dir,
             use_fixtures=True,
-            output_path=tmp_path / "tasks.jsonl",
             write_db=False,
+            output_path=tmp_path / "tasks.jsonl",
         )
 
     # Ingested records must all have valid numeric consistency specs
@@ -231,7 +407,13 @@ def test_different_sources_never_produce_same_id(fixtures_dir: Path) -> None:
         domain="code_generation",
     )
     hotpotqa_task = transform_raw_to_task(
-        {"_id": "1", "question": "hotpot problem", "answer": "yes"},
+        {
+            "_id": "1",
+            "question": "hotpot problem",
+            "answer": "yes",
+            "supporting_facts": {"title": ["Doc 1"], "sent_id": [0]},
+            "context": {"title": ["Doc 1"], "sentences": [["Context text."]]},
+        },
         source="hotpotqa",
         domain="research_qa",
     )
@@ -439,7 +621,6 @@ def test_jsonl_output_and_adapter(tmp_path: Path, fixtures_dir: Path) -> None:
         fixtures_dir=fixtures_dir,
         use_fixtures=True,
         output_path=out_file,
-        write_db=False,
     )
 
     assert len(records) == 4
@@ -475,8 +656,118 @@ def test_cli_all_with_fixtures(tmp_path: Path, fixtures_dir: Path) -> None:
     assert len(records) > 0
 
 
+
 # ---------------------------------------------------------------------------
-# 5. Marker for real download (skipped by default)
+# 5. Real dataset shape parsing & pool validation (offline)
+# ---------------------------------------------------------------------------
+def test_mbpp_real_dataset_shape_transformation(fixtures_dir: Path) -> None:
+    """Parse MBPP records in the real HuggingFace sanitized shape (prompt, test_imports)."""
+    fixture_path = fixtures_dir / "mbpp_real_shape_sample.jsonl"
+    raw_items = load_raw_from_fixture(fixture_path)
+    assert len(raw_items) == 2
+
+    # First record has non-empty test_imports
+    task1 = transform_raw_to_task(raw_items[0], source="mbpp", domain="code_generation")
+    assert task1["task_id"] == "mbpp_0011"
+    assert "Write a python function to remove first and last occurrence" in task1["statement"]
+    assert CONTEXT_MARKER in task1["statement"]
+    spec1 = json.loads(task1["verifier_spec"])
+    assert spec1["test_setup_code"] == "import math"
+    assert "assert remove_Occ" in spec1["test_code"]
+
+    # Second record has empty test_imports
+    task2 = transform_raw_to_task(raw_items[1], source="mbpp", domain="code_generation")
+    assert task2["task_id"] == "mbpp_0012"
+    assert "Write a function to sort a given matrix" in task2["statement"]
+    spec2 = json.loads(task2["verifier_spec"])
+    assert spec2["test_setup_code"] == ""
+    assert "assert sort_matrix" in spec2["test_code"]
+
+
+def test_humaneval_real_dataset_shape_transformation(fixtures_dir: Path) -> None:
+    """Parse HumanEval records in real shape, verifying docstring extraction and no-docstring fallback."""
+    fixture_path = fixtures_dir / "humaneval_real_shape_sample.jsonl"
+    raw_items = load_raw_from_fixture(fixture_path)
+    assert len(raw_items) == 2
+
+    # 1. Record with multi-paragraph docstring and >>> examples
+    task1 = transform_raw_to_task(raw_items[0], source="humaneval", domain="code_generation")
+    assert task1["task_id"] == "humaneval_116"
+    assert CONTEXT_MARKER in task1["statement"]
+    inst1, stub1 = task1["statement"].split(f"\n\n{CONTEXT_MARKER}\n", 1)
+    assert "sort_array" in inst1
+    assert "def " not in inst1
+    assert ">>>" not in inst1
+    assert "In this Kata, you have to sort an array" in inst1
+    # Check stub is unchanged after the marker
+    assert stub1 == raw_items[0]["prompt"]
+
+    # 2. Record with no docstring (bare function signature) gets generic instruction
+    task2 = transform_raw_to_task(raw_items[1], source="humaneval", domain="code_generation")
+    assert task2["task_id"] == "humaneval_999"
+    assert CONTEXT_MARKER in task2["statement"]
+    inst2, stub2 = task2["statement"].split(f"\n\n{CONTEXT_MARKER}\n", 1)
+    assert inst2 == "Complete the Python function `add_numbers` so that it satisfies the specification and examples in its docstring."
+    assert "def " not in inst2
+    assert ">>>" not in inst2
+    assert stub2 == raw_items[1]["prompt"]
+
+
+def test_extract_humaneval_statement_direct() -> None:
+    """Test extract_humaneval_statement edge cases directly."""
+    # Stub with Example header
+    prompt_with_example_header = (
+        "def foo(x):\n"
+        '    """\n'
+        "    First paragraph of specification.\n"
+        "\n"
+        "    Example:\n"
+        "    foo(1) == 2\n"
+        '    """\n'
+        "    pass\n"
+    )
+    stmt = extract_humaneval_statement(prompt_with_example_header, "foo")
+    inst, stub = stmt.split(f"\n\n{CONTEXT_MARKER}\n", 1)
+    assert inst == (
+        "Complete the Python function `foo` so that it satisfies the specification and examples in its docstring. "
+        "First paragraph of specification."
+    )
+    assert stub == prompt_with_example_header
+
+    # Stub with no docstring
+    prompt_bare = "def bar(): pass\n"
+    stmt_bare = extract_humaneval_statement(prompt_bare, "bar")
+    inst_bare, stub_bare = stmt_bare.split(f"\n\n{CONTEXT_MARKER}\n", 1)
+    assert inst_bare == (
+        "Complete the Python function `bar` so that it satisfies the specification and examples in its docstring."
+    )
+    assert stub_bare == prompt_bare
+
+
+def test_insufficient_pool_raises_value_error() -> None:
+    """sample_raw_data with fail_if_insufficient=True raises ValueError on undersized pool."""
+    pool = [{"task_id": 1, "prompt": "p1"}, {"task_id": 2, "prompt": "p2"}]
+    with pytest.raises(ValueError, match="pool is too small|contains 2 items"):
+        sample_raw_data(pool, count=5, seed=42, fail_if_insufficient=True)
+
+    # With fail_if_insufficient=False (default/fixtures mode), returns available pool without raising
+    sampled = sample_raw_data(pool, count=5, seed=42, fail_if_insufficient=False)
+    assert len(sampled) == 2
+
+
+def test_config_dataset_revisions_pinned() -> None:
+    """Every dataset in config/benchmark.yaml must pin an explicit 40-character commit SHA revision."""
+    cfg = load_benchmark_config()
+    for ds_key in ["mbpp", "humaneval", "hotpotqa", "gsm8k"]:
+        assert ds_key in cfg.datasets, f"Missing dataset {ds_key} in benchmark.yaml"
+        ds_info = cfg.datasets[ds_key]
+        assert "revision" in ds_info, f"Dataset {ds_key} must pin revision SHA"
+        rev = ds_info["revision"]
+        assert isinstance(rev, str) and len(rev) == 40, f"Dataset {ds_key} revision must be 40-char SHA: {rev}"
+
+
+# ---------------------------------------------------------------------------
+# 6. Marker for real download (skipped by default)
 # ---------------------------------------------------------------------------
 @pytest.mark.real_download
 def test_real_download_from_huggingface(tmp_path: Path) -> None:
@@ -487,7 +778,7 @@ def test_real_download_from_huggingface(tmp_path: Path) -> None:
         config=config,
         count_override=2,
         use_fixtures=False,
-        output_path=tmp_path / "tasks.jsonl",
+        output_path=tmp_path / "download.jsonl",
         write_db=False,
     )
     assert len(records) == 2
