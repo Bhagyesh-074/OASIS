@@ -465,6 +465,44 @@ def split_statement(statement: str, marker: str) -> tuple[str, str]:
     return prefix.strip(), suffix.strip()
 
 
+def score_subtasks(
+    cfg: ComplexityConfig, subtask_count: int, skill_clusters: int, dep_density: float,
+) -> tuple[SubScores, WeightedContribution]:
+    """Apply the same normalization and weights to both estimators."""
+    # Normalize using the configured bounds (FR-3)
+    norm_cfg = cfg.normalization
+    subtask_range = max(1, norm_cfg.max_subtasks - norm_cfg.min_subtasks)
+    norm_subtasks = max(
+        0.0, min(1.0, (float(subtask_count) - norm_cfg.min_subtasks) / subtask_range)
+    )
+
+    cluster_range = max(1, norm_cfg.max_skill_clusters - norm_cfg.min_skill_clusters)
+    norm_clusters = max(
+        0.0,
+        min(1.0, (float(skill_clusters) - norm_cfg.min_skill_clusters) / cluster_range),
+    )
+
+    norm_density = max(0.0, min(1.0, dep_density))
+
+    # Compute weighted contributions (FR-2)
+    contrib_subtasks = round(cfg.weights.subtask_count * norm_subtasks, 6)
+    contrib_clusters = round(cfg.weights.skill_clusters * norm_clusters, 6)
+    contrib_density = round(cfg.weights.dep_density * norm_density, 6)
+
+    subscores = SubScores(
+        subtask_count=subtask_count,
+        skill_clusters=skill_clusters,
+        dep_density=dep_density,
+    )
+    contributions = WeightedContribution(
+        subtask_count=contrib_subtasks,
+        skill_clusters=contrib_clusters,
+        dep_density=contrib_density,
+    )
+
+    return subscores, contributions
+
+
 def estimate(
     statement: str,
     domain: str | None = None,
@@ -529,42 +567,9 @@ def estimate(
         subtasks, nlp=pipeline, ordering_indices=ordering_indices
     )
 
-    # 4. Documented normalization using constants loaded from config (FR-3)
-    norm_cfg = cfg.normalization
-    subtask_range = max(1, norm_cfg.max_subtasks - norm_cfg.min_subtasks)
-    norm_subtasks = max(
-        0.0, min(1.0, (float(subtask_count) - norm_cfg.min_subtasks) / subtask_range)
-    )
-
-    cluster_range = max(1, norm_cfg.max_skill_clusters - norm_cfg.min_skill_clusters)
-    norm_clusters = max(
-        0.0,
-        min(1.0, (float(skill_clusters) - norm_cfg.min_skill_clusters) / cluster_range),
-    )
-
-    norm_density = max(0.0, min(1.0, dep_density))
-
-    # Compute weighted contributions (FR-2)
-    contrib_subtasks = round(cfg.weights.subtask_count * norm_subtasks, 6)
-    contrib_clusters = round(cfg.weights.skill_clusters * norm_clusters, 6)
-    contrib_density = round(cfg.weights.dep_density * norm_density, 6)
-
-    # Weighted sum
-    composite_score = contrib_subtasks + contrib_clusters + contrib_density
-
-    # Map to integer MVTS in range [min, max] (FR-1, FR-3)
+    subscores, contributions = score_subtasks(cfg, subtask_count, skill_clusters, dep_density)
+    composite_score = sum(contributions.model_dump().values())
     mvts = cfg.score_to_mvts(composite_score)
-
-    subscores = SubScores(
-        subtask_count=subtask_count,
-        skill_clusters=skill_clusters,
-        dep_density=dep_density,
-    )
-    contributions = WeightedContribution(
-        subtask_count=contrib_subtasks,
-        skill_clusters=contrib_clusters,
-        dep_density=contrib_density,
-    )
 
     # 5. Justification string and audit logging (FR-24)
     justification = (

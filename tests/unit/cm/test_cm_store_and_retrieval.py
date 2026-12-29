@@ -238,6 +238,19 @@ class TestRetrieveFR22AndFR23AndH5:
         assert empty_res.seed is None
         assert empty_sink.records[-1].decision == "retrieve_miss"
 
+    @pytest.mark.parametrize("floor, expected_hit", [(0.75, True), (0.750001, False)])
+    def test_exact_top_three_and_inclusive_threshold(self, floor: float, expected_hit: bool) -> None:
+        vectors = {"query": [2.0, 0.0], "a": [3.0, 7.0 ** 0.5], "b": [6.0, 8.0],
+                   "c": [0.0, 3.0], "d": [-10.0, 0.0]}
+        cm, _, sink, _ = _make_cm(vectors, floor=floor)
+        for key in ("d", "b", "c", "a"):
+            cm.maybe_store(_run(f"run-{key}", key, key, 0.9, mem_id=key))
+        result = cm.retrieve("query", exclude_run_ids=set(), exclude_task_ids=set())
+        assert [item.mem_id for item in result.neighbours] == ["a", "b", "c"]
+        assert [item.similarity for item in result.neighbours] == pytest.approx([0.75, 0.6, 0.0])
+        assert (result.seed is not None) == expected_hit
+        assert sink.records[-1].decision == ("retrieve_seed_hit" if expected_hit else "retrieve_miss")
+
     def test_exclusions_required_keyword_args_clear_and_h5_leakage_prevention(self) -> None:
         cm, store, _, _ = _make_cm(
             {

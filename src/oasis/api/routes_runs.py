@@ -76,7 +76,7 @@ async def _execute_single_run(run_id: str, request: RunCreateRequest) -> None:
             await runner.run_task(
                 task,
                 arm=request.arm,
-                use_memory=request.use_memory,
+                use_memory=request.use_memory, estimator=request.estimator,
                 seed=request.seed,
                 budget=Budget(**request.budget.model_dump()),
                 framework=request.framework,
@@ -171,7 +171,7 @@ def create_run(
         status="queued",
         started_at=datetime.datetime.now(datetime.UTC).isoformat(),
     )
-    run_rec.manifest_json = run_manifest(run_rec, use_memory=req.use_memory)
+    run_rec.manifest_json = run_manifest(run_rec, use_memory=req.use_memory, estimator=req.estimator)
     db.create_run(run_rec)
     background_tasks.add_task(_execute_single_run, run_id, req)
 

@@ -6,6 +6,7 @@ from oasis.cm.config import CMConfig, compute_cm_config_hash, load_cm_config
 from oasis.cm.retrieval import (
     CompletedRun,
     ConfigMemory,
+    IncompatibleEmbeddingError,
     NamedEmbedder,
     Neighbour,
     RetrievalResult,
@@ -26,6 +27,7 @@ __all__ = [
     "CompletedRun",
     "ConfigMemory",
     "InMemoryMemoryStore",
+    "IncompatibleEmbeddingError",
     "MemoryEntry",
     "MemoryStore",
     "NamedEmbedder",
