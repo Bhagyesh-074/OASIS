@@ -94,6 +94,11 @@ class TriageLLM(FakeLLM):
         self.responses = script
         self.costs = costs
 
+    def quoted_cost(self, request: dict[str, Any]) -> float:
+        if self.costs is not None:
+            return self.costs[self.call_count]
+        return super().quoted_cost(request)
+
     def complete(
         self, model: str, messages: list[dict[str, Any]], temperature: float = 0.0,
         tool_schema: list[dict[str, Any]] | None = None,

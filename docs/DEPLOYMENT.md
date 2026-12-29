@@ -24,7 +24,9 @@ OASIS_SPEND_KILL_MULTIPLIER=1.2
 OASIS_PER_RUN_MAX_COST_USD=2.00
 
 # Execution
-OASIS_MODE=live                  # live | replay
+OASIS_MODE=replay                # live | replay
+OASIS_LIVE_MAX_OUTPUT_TOKENS=<approved output limit>
+OASIS_LIVE_MAX_USD_PER_MILLION_TOKENS=<approved upper rate>
 OASIS_CONCURRENCY=8
 OASIS_CACHE_ENABLED=true
 OASIS_CACHE_DIR=./artifacts/llm_calls
@@ -56,6 +58,10 @@ docker compose up brings up two services — api (FastAPI plus all components, m
 
 Cost controls
 Three independent guards, because a runaway agent loop is the documented failure mode this project exists partly to address and it would be embarrassing to reproduce it.
+
+Before starting workers, back up the database and apply migration 006 with `python -m oasis.db.migrate`. Point all workers at the same persistent SQLite file. Start with replay. Live calls require explicit live mode, the OpenAI provider, a key, the global and per-run ceilings, an output limit and an approved price bound covering both input and output tokens for every enabled model. Verify that bound before authorizing live work. The live backend supports pinned GPT-4o text models and disables automatic retries.
+
+The Gateway reserves a conservative cost before dispatch and sets the provider output limit. SQLite releases a cancelled pre-dispatch hold and settles returned charges before cache writes. A timeout with unknown billing or a crash leaves capacity reserved until the provider charge can be reconciled. Never reset the ledger to recover capacity. The lowest global ceiling recorded in the database applies across restarts. A provider charge above its approved bound can exceed the ceiling. Further calls stop at the ceiling and the worker exits with status 70 at the emergency threshold.
 
 A per-call admission check via the RBE pre-call hook enforces the run's declared budget. A per-run hard ceiling (OASIS_PER_RUN_MAX_COST_USD) terminates a run regardless of its declared budget, catching bugs where the budget itself is wrong. A global cumulative spend counter persisted in SQLite blocks all run-creating endpoints once the ceiling is reached and hard-exits the process at the kill multiplier. Every tranche of the main experiment reports spend before the next tranche launches, and the Friday note to the guide includes cumulative spend.
 

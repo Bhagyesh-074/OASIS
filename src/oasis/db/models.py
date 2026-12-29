@@ -1404,12 +1404,10 @@ class Database:
     # -----------------------------------------------------------------
 
     def get_cumulative_spend(self) -> float:
-        """Sum total_cost_usd across all completed or halted runs."""
-        with self.get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute("SELECT COALESCE(SUM(total_cost_usd), 0.0) FROM run;")
-            row = cursor.fetchone()
-            return float(row[0]) if row else 0.0
+        """Read actual live charges, including calls on unfinished runs."""
+        from oasis.db.spend import SCALE, SpendLedger
+
+        return SpendLedger(self).snapshot().actual / SCALE
 
     def get_detection_recall(self) -> dict[tuple[str, str], float]:
         """Compute detection recall disaggregated by failure_type and severity.

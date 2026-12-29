@@ -256,7 +256,7 @@ def test_exhaustion_upgrade_preserves_history_and_distinguishes_denials(tmp_path
         outcome="denied_cap", trigger_dimension="efficiency", justification="Historical denial",
     )
     legacy.insert_replacement_event(historical)
-    assert apply_migrations(path) == ["005_template_exhaustion.sql"]
+    assert apply_migrations(path) == ["005_template_exhaustion.sql", "006_spend_reservations.sql"]
     assert not apply_migrations(path)
     saved = Database(path)
     assert saved.get_replacement_event("old") == historical
@@ -297,6 +297,7 @@ def test_upgrade_preserves_v1_parents_and_children(tmp_path: Path) -> None:
         conn.execute("INSERT INTO oracle_sweep VALUES ('t',1,1,0.8,0.1,10,5)")
     assert apply_migrations(path) == [
         "002_event_contracts.sql", "003_run_integrity.sql", "004_memory_reset.sql", "005_template_exhaustion.sql",
+        "006_spend_reservations.sql",
     ]
     assert apply_migrations(path) == []
     assert db.list_config_memory()[0].task_id == "t"
@@ -380,7 +381,9 @@ def test_failed_upgrade_rolls_back_schema_data_and_version(tmp_path: Path) -> No
     )
     with pytest.raises(sqlite3.OperationalError, match="missing_table"):
         apply_migrations(path, scripts)
-    assert apply_migrations(path) == ["003_run_integrity.sql", "004_memory_reset.sql", "005_template_exhaustion.sql"]
+    assert apply_migrations(path) == [
+        "003_run_integrity.sql", "004_memory_reset.sql", "005_template_exhaustion.sql", "006_spend_reservations.sql",
+    ]
     with repo.get_connection() as conn:
         assert "extra" not in {row[1] for row in conn.execute("PRAGMA table_info(task)")}
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []

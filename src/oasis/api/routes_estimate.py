@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from typing import Any, Literal
 
 import ulid
@@ -21,6 +20,7 @@ from oasis.api.schemas import (
     RoleConfigModel,
     TeamConfigModel,
 )
+from oasis.api.spend import require_capacity
 from oasis.cm import ConfigMemory, IncompatibleEmbeddingError, load_cm_config
 from oasis.db.models import Database
 from oasis.db.sinks import SQLiteMemoryStore
@@ -51,13 +51,7 @@ def plan_team(req: PlanRequest) -> PlanResponse:
     """Memory lookup, estimation, and pre-execution budget reduction (FR-6, API_SPEC.md)."""
     db = Database()
 
-    # Global spend ceiling check (NFR-3)
-    ceiling = float(os.environ.get("OASIS_SPEND_CEILING_USD", "250.0"))
-    if db.get_cumulative_spend() >= ceiling:
-        raise HTTPException(
-            status_code=429,
-            detail={"code": "global_spend_limit", "message": "Global API spend ceiling reached"},
-        )
+    require_capacity(db)
 
     config_id = str(ulid.ULID())
     history = InMemorySink()

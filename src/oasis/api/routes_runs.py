@@ -6,7 +6,6 @@ import asyncio
 import datetime
 import json
 import logging
-import os
 from collections import defaultdict
 from collections.abc import AsyncGenerator, Callable
 from dataclasses import replace
@@ -30,6 +29,7 @@ from oasis.api.schemas import (
     RunTotalsModel,
     TeamConfigModel,
 )
+from oasis.api.spend import require_capacity
 from oasis.db.models import Database, ReplacementEventRecord, RunRecord, TaskRecord
 from oasis.eval.lifecycle import RunConflict
 from oasis.eval.manifest import run_manifest
@@ -104,13 +104,7 @@ def create_run(
     """Start or enqueue a run. Returns immediately with 202 Accepted (API_SPEC.md)."""
     db = Database()
 
-    # Check global spend ceiling (NFR-3)
-    ceiling = float(os.environ.get("OASIS_SPEND_CEILING_USD", "250.0"))
-    if db.get_cumulative_spend() >= ceiling:
-        raise HTTPException(
-            status_code=429,
-            detail={"code": "global_spend_limit", "message": "Global API spend ceiling reached"},
-        )
+    require_capacity(db, req.mode)
 
     # Resolve or create task record
     task_id = req.task_id

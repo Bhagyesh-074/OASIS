@@ -241,6 +241,24 @@ class FakeLLM:
     # Completion
     # ------------------------------------------------------------------
 
+    def quoted_cost(self, request: dict[str, Any]) -> float:
+        """Expose the scripted charge before dispatch without consuming the response."""
+        key = self.prompt_hash(request["model"], request["messages"], request["temperature"], request["tool_schema"])
+        scripted = self._responses.get(key)
+        if isinstance(scripted, dict) and "cost_usd" in scripted:
+            return float(scripted["cost_usd"])
+        if isinstance(scripted, FakeLLMError):
+            return 0.0
+        prompt = _estimate_tokens("".join(m.get("content", "") or "" for m in request["messages"]))
+        if isinstance(scripted, dict):
+            usage = scripted.get("usage", {})
+            content = scripted.get("content", "")
+            output = _estimate_tokens(content) if content else 1
+            total = usage.get("total_tokens", usage.get("prompt_tokens", prompt) + usage.get("completion_tokens", output))
+        else:
+            total = prompt + _estimate_tokens(f"[FakeLLM fallback] hash={key[:16]}")
+        return round(float(total) * 0.00001, 8)
+
     def complete(
         self,
         model: str,
