@@ -124,6 +124,10 @@ class Neighbour:
     prior_quality: float
     prior_cost_usd: float
     config: dict[str, Any]
+    source_run_id: str
+    task_id: str
+    statement: str
+    domain: str
 
 
 @dataclass(frozen=True)
@@ -196,7 +200,7 @@ class ConfigMemory:
         ``prior_quality``, then lexicographically smaller ``mem_id``.
       - ``retrieve()`` applies no domain filter when ``domain=None``.
       - ``MemoryEntry.task_id`` is added beyond ``docs/DATABASE.md`` to enforce
-        H5 same-task leakage exclusion via ``exclude_task_ids``.
+        H5 same-task exclusion. Run-bound stores enforce it before returning candidates.
 
     Parameters
     ----------
@@ -405,12 +409,14 @@ class ConfigMemory:
         exclude_run_ids: AbstractSet[str],
         exclude_task_ids: AbstractSet[str],
         domain: str | None = None,
+        task_id: str | None = None,
     ) -> RetrievalResult:
         """Run exact cosine k-NN over stored entries after explicit exclusions (FR-22, FR-23).
 
         ``exclude_run_ids`` and ``exclude_task_ids`` are **required** keyword-only
         arguments so cold-start ablation and H5 leave-one-task-out callers cannot
-        omit leakage exclusions silently. Pass ``frozenset()`` to exclude nothing.
+        omit leakage exclusions silently. These exclusions only narrow the eligible store.
+        The current run is always excluded, even for an empty caller set.
         """
         self._decision_log.require_open()
         if not isinstance(exclude_run_ids, AbstractSet):
@@ -436,7 +442,15 @@ class ConfigMemory:
         query_vec = self._validate_vector(q_vecs[0])
 
         all_entries = self._store.all()
-        for entry in all_entries:
+        after_exclusions = [
+            entry for entry in all_entries
+            if entry.source_run_id != self._decision_log.run_id
+            and entry.source_run_id not in exclude_run_ids
+            and entry.task_id != task_id and entry.task_id not in exclude_task_ids
+        ]
+        excluded_count = len(all_entries) - len(after_exclusions)
+        candidates = [entry for entry in after_exclusions if domain is None or entry.domain == domain]
+        for entry in candidates:
             if entry.embed_model != self._embed_model:
                 raise IncompatibleEmbeddingError(
                     f"Mixed embedding models during retrieval: stored entry {entry.mem_id!r} "
@@ -447,20 +461,6 @@ class ConfigMemory:
                     f"Embedding dimension mismatch during retrieval: stored entry {entry.mem_id!r} "
                     f"has length {len(entry.embedding)}, query vector has length {len(query_vec)}"
                 )
-
-        # Apply FR-23 / H5 exclusions strictly BEFORE ranking.
-        after_exclusions = [
-            entry
-            for entry in all_entries
-            if entry.source_run_id not in exclude_run_ids
-            and entry.task_id not in exclude_task_ids
-        ]
-        excluded_count = len(all_entries) - len(after_exclusions)
-
-        if domain is not None:
-            candidates = [entry for entry in after_exclusions if entry.domain == domain]
-        else:
-            candidates = after_exclusions
 
         scored: list[tuple[float, MemoryEntry]] = [
             (cosine_similarity(query_vec, entry.embedding), entry)
@@ -475,7 +475,8 @@ class ConfigMemory:
                 similarity=sim,
                 prior_quality=entry.quality,
                 prior_cost_usd=entry.cost_usd,
-                config=dict(entry.config),
+                config=dict(entry.config), source_run_id=entry.source_run_id,
+                task_id=entry.task_id, statement=entry.statement, domain=entry.domain,
             )
             for sim, entry in top_pairs
         ]
@@ -521,6 +522,14 @@ class ConfigMemory:
                 "store_size": len(all_entries),
                 "candidate_count": len(candidates),
                 "neighbour_count": len(neighbours),
+                "task_id": task_id,
+                "excluded_task_ids": sorted(exclude_task_ids | ({task_id} if task_id else set())),
+                "excluded_run_ids": sorted(exclude_run_ids | {self._decision_log.run_id}),
+                "neighbours": [
+                    {"mem_id": n.mem_id, "source_run_id": n.source_run_id,
+                     "task_id": n.task_id, "similarity": n.similarity} for n in neighbours
+                ],
+                "selected_mem_id": neighbours[0].mem_id if seed is not None else None,
             },
             justification=justification,
         )

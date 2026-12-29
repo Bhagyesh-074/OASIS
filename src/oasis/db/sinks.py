@@ -71,7 +71,7 @@ class SQLiteInjectionSink(_RunSink):
 
 
 class SQLiteMemoryStore(_RunSink):
-    """Scope additions to the source run. Retrieval and explicit resets cover the shared store."""
+    """Bind memory reads to the current run and writes to the source run."""
 
     def add(self, entry: MemoryEntry) -> None:
         self.check_run(entry.source_run_id)
@@ -99,8 +99,9 @@ class SQLiteMemoryStore(_RunSink):
                 budget=json.loads(str(row.budget_json)), config=json.loads(str(row.config_json)),
                 quality=row.quality, cost_usd=row.cost_usd, created_at=row.created_at,
             )
-            for row in self.db.list_config_memory()
+            for row in self.db.memory_candidates(self.run_id)
         ]
 
     def clear(self) -> None:
-        self.db.delete_config_memory()
+        for row in self.db.memory_candidates(self.run_id):
+            self.db.delete_config_memory(source_run_id=row.source_run_id)

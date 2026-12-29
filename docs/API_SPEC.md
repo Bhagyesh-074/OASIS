@@ -86,6 +86,8 @@ For a single `tce_rbe` run, set `use_memory` to true to request a lookup before 
 
 Select `monitor_only` explicitly to score productive outputs on the fixed team. The run stores each layer independently and records the combined observation in `monitor_scored`. A sustained breach records `flag_agent`. The arm keeps the original agents and schedule. A declared L3 verifier requires a registered implementation. Missing required evidence stops monitoring before the window advances.
 
+A memory-enabled run can supply `memory_scope` with a `session_id`, zero-based `position` and `condition` of `warm` or `cold`. The optional `task_order` fixes the entire permutation. `forbidden_task_ids` and `forbidden_run_ids` exclude further sources. Standalone runs default to a private session at position zero. A preview can set `memory_run_id` to use an existing run’s scope for the same task. Benchmark jobs default to `memory_condition: cold`. Warm jobs process positions in order and isolate each seed and arm.
+
 For a budgeted run with TCE, set `estimator` to `llm_planner` to request a supervised planning call on a miss. The default is `heuristic`. The standalone estimate endpoint supports the heuristic and directs planner requests to `/v1/runs` for budget enforcement. A run manifest records the estimator and retries preserve it.
 
 Valid arm values are the eight ablation configurations: vanilla_fixed, single_agent, captainagent, tce_only, rbe_only, monitor_only, tce_rbe, full.
@@ -145,7 +147,7 @@ GET /v1/runs/{run_id}/decisions — the full XAI trail.
 POST /v1/runs/{run_id}/cancel — 200 with the committed `run_id` and final `status`. An accepted cancellation stops new calls and waits for in-flight accounting and cleanup. Repeated requests return the stored result. If the run has already finished, the endpoint preserves `completed`, `failed` or `halted_budget`. An unknown run returns 404. See [ADR-018](INTEGRATION_CONTRACT.md).
 
 Memory and templates
-GET /v1/memory/search?statement=…&k=3&exclude_run=01J… returns neighbours with similarity, prior_quality, prior_cost_usd and the stored config. DELETE /v1/memory resets retrieval across runs between ablation arms. Retired entries remain in SQLite for historical team references. GET /v1/templates lists the Agent Template Library: fast_cheap, accurate_slow, and the per-domain specialists, each with model, temperature, system-prompt hash and mean historical cost.
+GET /v1/memory/search?run_id=01J…&statement=…&k=3&exclude_run=01J… returns the recorded run’s eligible neighbours with cosine similarity, prior_quality, prior_cost_usd and the stored config. The statement must match the run’s task. Omit run_id for an empty result. The optional exclude_run narrows the search. DELETE /v1/memory resets retrieval across runs between ablation arms. Retired entries remain in SQLite for historical team references. GET /v1/templates lists the Agent Template Library: fast_cheap, accurate_slow, and the per-domain specialists, each with model, temperature, system-prompt hash and mean historical cost.
 
 Benchmark orchestration
 POST /v1/benchmark/jobs launches a matrix job.

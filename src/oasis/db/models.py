@@ -34,6 +34,7 @@ from pydantic import (
     model_validator,
 )
 
+from oasis.cm.scope import MemoryScope
 from oasis.db.migrate import get_db_path, init_connection
 
 # =====================================================================
@@ -93,6 +94,17 @@ class RunRecord(BaseModel):
     quality_composite: float | None = None
     compliant_all: int | None = None
     manifest_json: str | dict[str, Any] = "{}"
+
+    @property
+    def manifest(self) -> dict[str, Any]:
+        if isinstance(self.manifest_json, str):
+            return dict(json.loads(self.manifest_json))
+        return self.manifest_json
+
+    @property
+    def memory_scope(self) -> MemoryScope | None:
+        scope = self.manifest.get("memory_scope")
+        return MemoryScope.model_validate(scope) if scope is not None else None
 
     @model_validator(mode="after")
     def check_identity(self) -> RunRecord:
@@ -1117,12 +1129,10 @@ class Database:
     @staticmethod
     def _insert_config_memory(conn: sqlite3.Connection, memory: ConfigMemoryRecord, *, validate_embedding: bool) -> None:
         if validate_embedding:
-            mismatch = conn.execute(
-                "SELECT 1 FROM config_memory WHERE retired = 0 AND (embed_model != ? OR length(embedding) != ?)",
-                (memory.embed_model, len(memory.embedding)),
-            ).fetchone()
-            if mismatch:
-                raise ValueError("Memory embedding model and dimension must match the store")
+            # Validate against the same visible history inside the write transaction.
+            for prior in Database._memory_candidates(conn, memory.source_run_id):
+                if prior.embed_model != memory.embed_model or len(prior.embedding) != len(memory.embedding):
+                    raise ValueError("Memory embedding model and dimension must match the store")
         source = conn.execute(
             "SELECT r.task_id, t.domain FROM run r JOIN task t ON t.task_id = r.task_id WHERE r.run_id = ?",
             (memory.source_run_id,),
@@ -1156,6 +1166,63 @@ class Database:
                 memory.task_id,
             ),
         )
+
+    def memory_candidates(self, run_id: str) -> list[ConfigMemoryRecord]:
+        """Read eligible sources for the persisted run before decoding any vectors."""
+        with self.get_connection() as conn:
+            return self._memory_candidates(conn, run_id)
+
+    @staticmethod
+    def _memory_candidates(conn: sqlite3.Connection, run_id: str) -> list[ConfigMemoryRecord]:
+        current = conn.execute(
+            """SELECT r.*, t.domain AS task_domain FROM run r JOIN task t ON t.task_id = r.task_id
+               WHERE r.run_id = ? AND t.split = 'eval' AND r.mode = 'live'""",
+            (run_id,),
+        ).fetchone()
+        if current is None:
+            return []
+        run = RunRecord(**dict(current))
+        scope = run.memory_scope
+        manifest = run.manifest
+        if (
+            scope is None or scope.condition != "warm" or not scope.permits_task(run.task_id, run_id)
+            or not manifest.get("use_memory") or scope.position == 0 or not run.started_at
+        ):
+            return []
+        started = datetime.datetime.fromisoformat(run.started_at)
+        budget = json.loads(_to_json_str(run.budget_json))
+        candidates = conn.execute(
+            """SELECT m.*, r.manifest_json AS source_manifest, r.budget_json AS source_budget,
+                      r.ended_at AS source_end
+               FROM config_memory m
+               JOIN run r ON r.run_id = m.source_run_id AND r.task_id = m.task_id
+               JOIN task t ON t.task_id = m.task_id AND t.domain = m.domain
+               WHERE m.retired = 0 AND r.status = 'completed' AND r.compliant_all = 1
+                 AND r.mode = 'live' AND t.split = 'eval' AND r.arm = ? AND r.framework = ?
+                 AND r.ended_at IS NOT NULL AND m.statement = t.statement AND m.domain = ?
+                 AND r.seed = ? AND r.job_id IS ? AND r.run_id != ? AND m.task_id != ?
+                 AND json_extract(r.manifest_json, '$.memory_scope.session_id') = ?
+                 AND json_extract(r.manifest_json, '$.memory_scope.condition') = 'warm'
+                 AND json_extract(r.manifest_json, '$.memory_scope.position') < ?
+                 AND NOT EXISTS (SELECT 1 FROM injected_failure i WHERE i.run_id = r.run_id)""",
+            (run.arm, run.framework, current["task_domain"], run.seed, run.job_id, run_id, run.task_id,
+             scope.session_id, scope.position),
+        )
+        eligible = []
+        for row in candidates:
+            if datetime.datetime.fromisoformat(row["source_end"]) > started:
+                continue
+            prior = json.loads(row["source_manifest"])
+            source = MemoryScope.model_validate(prior["memory_scope"])
+            if not scope.permits_source(source, row["task_id"], row["source_run_id"]):
+                continue
+            if not prior.get("use_memory") or prior.get("estimator") != manifest.get("estimator"):
+                continue
+            if json.loads(row["source_budget"]) != budget:
+                continue
+            eligible.append(ConfigMemoryRecord(**dict(row)))
+        return eligible
+
 
     def list_config_memory(
         self, domain: str | None = None, exclude_run_id: str | None = None

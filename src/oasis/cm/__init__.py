@@ -12,6 +12,7 @@ from oasis.cm.retrieval import (
     RetrievalResult,
     cosine_similarity,
 )
+from oasis.cm.scope import MemoryScope
 from oasis.cm.serialization import (
     EMBEDDING_BYTE_SIZE,
     EMBEDDING_DIM,
@@ -29,6 +30,7 @@ __all__ = [
     "InMemoryMemoryStore",
     "IncompatibleEmbeddingError",
     "MemoryEntry",
+    "MemoryScope",
     "MemoryStore",
     "NamedEmbedder",
     "Neighbour",

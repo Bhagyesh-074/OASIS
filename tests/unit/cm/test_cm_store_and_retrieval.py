@@ -277,6 +277,11 @@ class TestRetrieveFR22AndFR23AndH5:
         with pytest.raises(TypeError):
             cm.retrieve("task_T_stmt", exclude_task_ids=frozenset())  # type: ignore[call-arg]
 
+        scoped = cm.retrieve(
+            "task_T_stmt", task_id="task-T", exclude_run_ids=set(), exclude_task_ids=set(),
+        )
+        assert [n.mem_id for n in scoped.neighbours] == ["m-o1"] and scoped.seed is None
+
         # H5 explicit leakage check:
         # 1) Without task exclusion, same-task memory returns seed
         unexcluded = cm.retrieve(

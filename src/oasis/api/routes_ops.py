@@ -6,6 +6,7 @@ import hashlib
 import os
 import sqlite3
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -19,7 +20,12 @@ from oasis.api.schemas import (
     TemplateItem,
     VersionResponse,
 )
+from oasis.cm import ConfigMemory, IncompatibleEmbeddingError, load_cm_config
 from oasis.db.models import Database
+from oasis.db.sinks import SQLiteMemoryStore
+from oasis.rtpm.embedder import MiniLMEmbedder
+from oasis.tce import load_complexity_config
+from oasis.xai.decision_log import DecisionLog, InMemorySink
 
 router = APIRouter(tags=["Operations"])
 
@@ -157,26 +163,38 @@ def search_memory(
     statement: str = Query(..., description="Query statement"),
     k: int = Query(3, ge=1, le=10),
     exclude_run: str | None = Query(None, description="Exclude run from search"),
+    run_id: str | None = Query(None, description="Use this run's recorded memory scope"),
 ) -> list[MemorySearchItem]:
     """Retrieve semantically similar stored configurations (FR-22, FR-23)."""
     db = Database()
-    records = db.list_config_memory(exclude_run_id=exclude_run)
-    # Simple placeholder similarity if SBERT model not loaded, or exact cosine
-    results: list[MemorySearchItem] = []
-    for r in records[:k]:
-        config_dict = yaml.safe_load(r.config_json) if isinstance(r.config_json, str) else r.config_json
-        results.append(
-            MemorySearchItem(
-                mem_id=r.mem_id,
-                domain=r.domain,
-                statement=r.statement,
-                similarity=0.88,  # Default fallback similarity
-                prior_quality=r.quality,
-                prior_cost_usd=r.cost_usd,
-                config=config_dict if isinstance(config_dict, dict) else {},
-            )
+    if not run_id:
+        return []
+    run = db.get_run(run_id)
+    task = db.get_task(run.task_id) if run else None
+    if task is None:
+        raise HTTPException(status_code=404, detail={"code": "unknown_run", "message": "Unknown memory run."})
+    if statement != task.statement:
+        raise HTTPException(
+            status_code=422, detail={"code": "validation_error", "message": "Memory query must match the run task."},
         )
-    return results
+    cfg = replace(load_cm_config(), k=k)
+    encoder = MiniLMEmbedder(load_complexity_config().sbert_model)
+    log = DecisionLog(run_id, InMemorySink())
+    memory = ConfigMemory(cfg, SQLiteMemoryStore(db, run_id), encoder, log)
+    try:
+        result = memory.retrieve(
+            statement, domain=task.domain, exclude_run_ids={exclude_run} if exclude_run else set(),
+            exclude_task_ids=set(), task_id=task.task_id,
+        )
+    except IncompatibleEmbeddingError as exc:
+        raise HTTPException(status_code=422, detail={"code": "incompatible_embedding", "message": str(exc)}) from exc
+    return [
+        MemorySearchItem(
+            mem_id=n.mem_id, domain=n.domain, statement=n.statement, similarity=n.similarity,
+            prior_quality=n.prior_quality, prior_cost_usd=n.prior_cost_usd, config=n.config,
+        )
+        for n in result.neighbours
+    ]
 
 
 @router.delete("/v1/memory")

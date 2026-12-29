@@ -252,6 +252,7 @@ CREATE TABLE judge_validation (
 
 | Source | SQLite record | API or event |
 | --- | --- | --- |
+| Memory scope | The run manifest stores the session ID, condition, position, optional task order and forbidden IDs. Retrieval joins each source to its run and task. Only earlier completed, compliant live evaluation sources in the same warm session, order, domain, job, seed, framework, estimator, budget and arm qualify. The source must have finished before the query started. The current task, injected runs and forbidden sources are excluded before vector validation. Legacy entries retain provenance. |
 | Runner | Each execution has its own run and attempt. A retry links to the preceding run. The job, task, arm, seed, framework, oracle size and replay session describe the condition. | Run detail exposes those IDs. A replay matrix shares one session ID. A standalone replay defaults to its run ID. |
 | Gateway and RBE | The call ID links accounting, admission, raw JSONL and the productive output. The role slot stays stable across agent instances. | `budget_event` carries the admission record. |
 | RTPM | One score per output and layer. L3 details hold verifier-specific JSON. | `score_computed` carries a single layer, its output ID and optional details. |

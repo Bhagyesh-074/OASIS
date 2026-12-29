@@ -70,6 +70,8 @@ The runner accepts a verifier mapping keyed by the stored task's verifier type. 
 
 ### Replacement at the next turn
 
+Run `uv run --offline --frozen python -m pytest -q tests/integration/cm/test_session_isolation.py tests/integration/eval/test_supervisor_acceptance.py` for memory isolation. The mixed store contains two runs of the current task, future entries and forbidden sources. Empty caller exclusions still leave only the eligible source. The matrix fixture verifies ordered warm reuse and cold isolation across a reversed task order.
+
 Run `uv run --offline --frozen python -m pytest -q tests/integration/tce tests/unit/tce/test_llm_planner.py tests/unit/cm/test_cm_store_and_retrieval.py tests/integration/eval/test_supervisor_acceptance.py` for planner and memory coverage. The shared task checks instruction-only planning, supervision accounting, remaining budget and the three weighted subscores. Memory tests cover the exact top three, the inclusive similarity floor, incompatible embeddings and fresh agent IDs on a hit. The full runner reuses the saved successor without calling either estimator.
 
 Run `uv run --offline --frozen python -m pytest -q tests/integration/eval/test_supervisor_acceptance.py -k native_ag2` to verify FR-19 through the full runner. The scripted fixture checks the native AG2 roster, the Gateway requests and the saved event. It covers application after turn three, a delayed boundary after turn four and expiry after the last turn. Only confirmed swaps count. The rollback test in test_turn_replacement.py checks that a failed confirmation leaves the predecessor active and the request pending.

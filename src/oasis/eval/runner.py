@@ -20,12 +20,12 @@ Operational constraints:
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from threading import Lock
@@ -43,6 +43,7 @@ from oasis.cm import (
     CompletedRun,
     ConfigMemory,
     IncompatibleEmbeddingError,
+    MemoryScope,
     Neighbour,
     load_cm_config,
 )
@@ -339,6 +340,7 @@ class BenchmarkRunner:
         replay_session_id: str | None = None,
         use_memory: bool = False,
         estimator: Literal["heuristic", "llm_planner"] = "heuristic",
+        memory_scope: MemoryScope | None = None,
     ) -> RunRecord:
         """Execute one run. Memory lookup is opt-in for tce_rbe and required for full."""
         if arm not in _EXECUTABLE_ARMS and arm not in _UNAVAILABLE_ARMS:
@@ -357,6 +359,8 @@ class BenchmarkRunner:
         if estimator == "llm_planner" and arm not in ("tce_only", "tce_rbe", "full"):
             raise ValueError("The planner requires a TCE arm")
         use_memory = use_memory or arm == "full"
+        if memory_scope is not None and not use_memory:
+            raise ValueError("A memory scope requires memory lookup")
         run_id = str(ulid.ULID()) if run_id is None else run_id
         if not run_id.strip():
             raise ValueError("Run ID must not be blank")
@@ -385,9 +389,14 @@ class BenchmarkRunner:
                 run_id=run_id, task_id=stored.task_id, job_id=job_id, arm=arm, seed=seed,
                 framework=framework, mode=self.mode, budget_json=run_budget.model_dump(),
                 retry_of_run_id=retry_of_run_id, replay_session_id=replay_session_id,
-                status="running", started_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                status="running", started_at=datetime.now(UTC).isoformat(),
             )
             condition = ("task_id", "arm", "seed", "job_id", "framework", "mode", "oracle_k")
+            if existing is not None and use_memory:
+                if memory_scope is None:
+                    memory_scope = existing.memory_scope
+                if existing.memory_scope != memory_scope:
+                    raise RunConflict("Memory scope differs from the queued run")
             if existing is not None and self._estimator_setting(existing) != estimator:
                 raise RunConflict("Estimator differs from the queued run")
             if existing is not None and self._memory_setting(existing) != use_memory:
@@ -401,6 +410,11 @@ class BenchmarkRunner:
                 previous = self.db.get_run(retry_of_run_id)
                 if previous is None or previous.status in ("queued", "running"):
                     raise ValueError("A retry requires a finished prior attempt")
+                if use_memory:
+                    if memory_scope is None:
+                        memory_scope = previous.memory_scope
+                    if memory_scope != previous.memory_scope:
+                        raise ValueError("Retry mismatch for memory scope")
                 if self._estimator_setting(previous) != estimator:
                     raise ValueError("Retry mismatch for estimator")
                 if self._memory_setting(previous) != use_memory:
@@ -409,7 +423,7 @@ class BenchmarkRunner:
                     if getattr(previous, key) != getattr(requested, key):
                         raise ValueError(f"Retry mismatch for {key}")
             run = requested
-            manifest = run_manifest(run, use_memory=use_memory, estimator=estimator)
+            manifest = run_manifest(run, use_memory=use_memory, estimator=estimator, memory_scope=memory_scope)
             run.manifest_json = manifest
             terminal = TerminalWrites() if arm == "full" else None
             decision_log = DecisionLog(run_id, SQLiteDecisionSink(self.db, run_id, terminal=terminal))
@@ -639,8 +653,15 @@ class BenchmarkRunner:
         task = ctx.task
         if ctx.memory.terminal is None:
             raise RuntimeError("Missing terminal write buffer")
-        if quality is None or not compliant or ctx.run.mode == "replay":
-            if quality is None:
+        scope = ctx.run.memory_scope
+        forbidden = (
+            scope is None or scope.condition == "cold" or task.split != "eval"
+            or not scope.permits_task(task.task_id, ctx.run.run_id)
+        )
+        if quality is None or not compliant or ctx.run.mode == "replay" or forbidden:
+            if forbidden:
+                reason = "The memory scope excludes this run from the warm evaluation store."
+            elif quality is None:
                 reason = "No independent final quality is available."
             elif not compliant:
                 reason = "The run exceeded its budget."
@@ -671,13 +692,11 @@ class BenchmarkRunner:
 
     @staticmethod
     def _memory_setting(run: RunRecord) -> bool:
-        manifest = json.loads(run.manifest_json) if isinstance(run.manifest_json, str) else run.manifest_json
-        return bool(manifest.get("use_memory", run.arm == "full"))
+        return bool(run.manifest.get("use_memory", run.arm == "full"))
 
     @staticmethod
     def _estimator_setting(run: RunRecord) -> str:
-        manifest = json.loads(run.manifest_json) if isinstance(run.manifest_json, str) else run.manifest_json
-        return str(manifest.get("estimator", "heuristic"))
+        return str(run.manifest.get("estimator", "heuristic"))
 
     def _estimate_team(self, context: RunContext) -> Estimate | Neighbour:
         """Return a stored team or the estimate that produced this run's initial roles."""
@@ -693,8 +712,8 @@ class BenchmarkRunner:
         encoder = MiniLMEmbedder(config.sbert_model)
         memory = ConfigMemory(load_cm_config(), context.memory, encoder, context.decision_log)
         retrieval = memory.retrieve(
-            task.statement, domain=task.domain, exclude_task_ids={task.task_id},
-            exclude_run_ids={context.run.run_id},
+            task.statement, domain=task.domain, task_id=task.task_id, exclude_task_ids=set(),
+            exclude_run_ids=set(),
         )
         if retrieval.seed is not None:
             return retrieval.neighbours[0]
@@ -827,10 +846,13 @@ class BenchmarkRunner:
         budget: Budget | None = None,
         tranche_size: int = 10,
         estimator: Literal["heuristic", "llm_planner"] = "heuristic",
+        memory_condition: Literal["cold", "warm"] = "cold",
     ) -> list[RunRecord]:
         """Execute the matrix across tasks, arms, and seeds with bounded concurrency."""
         if estimator not in ("heuristic", "llm_planner"):
             raise ValueError(f"Unknown estimator {estimator!r}")
+        if memory_condition not in ("cold", "warm"):
+            raise ValueError("Unknown matrix memory condition")
         if tranche_size < 1:
             raise ValueError("tranche_size must be a positive integer")
         if concurrency is not None and concurrency < 1:
@@ -862,6 +884,9 @@ class BenchmarkRunner:
 
         replay_session_id = str(ulid.ULID()) if self.mode == "replay" else None
 
+        session_id = str(ulid.ULID())
+        task_order = tuple(task.task_id for task in tasks)
+        positions = {task_id: index for index, task_id in enumerate(task_order)}
         # Build grid
         grid: list[tuple[TaskRecord, str, int]] = []
         for task in tasks:
@@ -882,6 +907,10 @@ class BenchmarkRunner:
                         run_id=run_id,
                         replay_session_id=replay_session_id,
                         estimator=estimator if arm_name in ("tce_only", "tce_rbe", "full") else "heuristic",
+                        memory_scope=MemoryScope(
+                            session_id=session_id, task_order=task_order,
+                            position=positions[task_item.task_id], condition=memory_condition,
+                        ) if arm_name == "full" else None,
                     )
                 except Exception as exc:  # noqa: BLE001 — each matrix cell must return a terminal record.
                     logger.error("Matrix run %s failed before finalization (%s)", run_id, type(exc).__name__)
@@ -929,8 +958,15 @@ class BenchmarkRunner:
                 break
 
             tranche = grid[i : i + tranche_size]
-            tasks_coros = [worker(t, a, s) for t, a, s in tranche]
-            tranche_results = await asyncio.gather(*tasks_coros)
+            if memory_condition == "warm" and "full" in arms:
+                # Wait for all earlier positions to settle before the next task can read memory.
+                tranche_results = []
+                for task_id in dict.fromkeys(t.task_id for t, _, _ in tranche):
+                    tranche_results.extend(await asyncio.gather(*(
+                        worker(t, a, s) for t, a, s in tranche if t.task_id == task_id
+                    )))
+            else:
+                tranche_results = await asyncio.gather(*(worker(t, a, s) for t, a, s in tranche))
             all_results.extend(tranche_results)
 
         return all_results
