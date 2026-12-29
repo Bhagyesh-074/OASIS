@@ -70,6 +70,8 @@ The runner accepts a verifier mapping keyed by the stored task's verifier type. 
 
 ### Replacement at the next turn
 
+Run `uv run --offline --frozen python -m pytest -q tests/integration/eval/test_supervisor_acceptance.py -k native_ag2` to verify FR-19 through the full runner. The scripted fixture checks the native AG2 roster, the Gateway requests and the saved event. It covers application after turn three, a delayed boundary after turn four and expiry after the last turn. Only confirmed swaps count. The rollback test in test_turn_replacement.py checks that a failed confirmation leaves the predecessor active and the request pending.
+
 Run `uv run --offline --frozen python -m pytest -q tests/integration/eval/test_turn_replacement.py` to check the adapter and Gateway together. The test supplies a flag after turn three of a six-turn LangGraph session. The replacement engine selects the template and requests the handoff reservation. The turn session applies the confirmed event. The fourth request must match the scripted hash for the incoming model, system prompt, prior outputs and handoff. The test also checks that stale agents cannot dispatch and that a failed successor insert rolls back both database changes.
 
 ### Native LangGraph verification

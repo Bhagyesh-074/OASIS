@@ -338,8 +338,8 @@ class BenchmarkRunner:
                 f"Cannot execute arm {arm!r}: {_UNAVAILABLE_ARMS[arm]}"
             )
 
-        if arm == "full" and framework != "langgraph":
-            raise NotImplementedError("The full supervisor currently requires LangGraph")
+        if arm == "full" and framework not in ("langgraph", "autogen"):
+            raise NotImplementedError("The full supervisor requires LangGraph or AutoGen")
         if use_memory and arm not in ("tce_rbe", "full"):
             raise ValueError("Memory lookup requires the tce_rbe or full arm")
         use_memory = use_memory or arm == "full"
@@ -730,13 +730,21 @@ class BenchmarkRunner:
                 assert library is not None
                 replacement = self._replacement_engine(turns, monitor, library)
 
-        runnable = turns.build(turns_per_role=6 if context.run.arm == "full" else 1)
+        runnable = turns.build(
+            turns_per_role=6 if context.run.arm == "full" else 1,
+            boundary_interval=monitor.cfg.window_size if monitor is not None else 1,
+        )
         events = adapter.run(runnable, task_prompt)
         try:
             while not control.cancelled.is_set():
                 event = await asyncio.to_thread(next, events, None)
                 if event is None:
                     break
+                if event.get("type") == "boundary_swap":
+                    if replacement is None:
+                        raise RuntimeError("Unexpected boundary replacement")
+                    replacement.confirm_boundary_swap(event["out_agent"], event["in_agent"])
+                    continue
                 if event["agent"] == "supervisor":
                     continue
                 output_rec = turns.persist(event)
@@ -758,8 +766,12 @@ class BenchmarkRunner:
 
         finally:
             close = getattr(events, "close", None)
-            if close is not None:
-                close()
+            try:
+                if close is not None:
+                    close()
+            finally:
+                if replacement is not None:
+                    replacement.expire_pending_swaps()
         return turns.final_config()
 
     async def run_matrix(

@@ -763,7 +763,8 @@ class Database:
         if event is not None and (
             event.outcome != "executed" or event.run_id != successor.run_id
             or event.out_agent_id != successor.replaces_agent_id or event.in_agent_id != successor.agent_id
-            or event.step + 1 != successor.active_from_step or event.template_id != successor.template_id
+            or event.step >= successor.active_from_step or event.template_id != successor.template_id
+            or (event.swap_mode != "boundary" and event.step + 1 != successor.active_from_step)
             or not event.justification.strip()
         ):
             raise ValueError("Replacement event does not match the successor")
@@ -782,7 +783,17 @@ class Database:
             if updated.rowcount != 1:
                 raise ValueError("No matching active predecessor for replacement")
             self._insert_agent(conn, successor)
-            if event is not None:
+            if event is not None and event.swap_mode == "boundary":
+                confirmed = conn.execute(
+                    """UPDATE replacement_event SET outcome = 'executed', in_agent_id = candidate_agent_id,
+                        justification = justification || ' Confirmed at the task boundary.'
+                        WHERE event_id = ? AND run_id = ? AND outcome = 'pending' AND swap_mode = 'boundary'
+                        AND out_agent_id = ? AND candidate_agent_id = ? AND template_id = ? AND step = ?""",
+                    (event.event_id, event.run_id, event.out_agent_id, event.in_agent_id, event.template_id, event.step),
+                )
+                if confirmed.rowcount != 1:
+                    raise ValueError("Expected the matching pending boundary request")
+            elif event is not None:
                 self._insert_replacement_event(conn, event)
 
     def deactivate_agent_instance(self, agent_id: str, active_to_step: int) -> None:
@@ -1021,13 +1032,15 @@ class Database:
         with self._write_lock, self.get_connection() as conn:
             cursor = conn.execute(
                 """UPDATE replacement_event SET outcome = ?,
+                    justification = justification || CASE WHEN ? THEN ' Confirmed at the task boundary.'
+                        ELSE ' The run ended before the queued replacement was confirmed.' END,
                     in_agent_id = CASE WHEN ? THEN candidate_agent_id END
                     WHERE event_id = ? AND outcome = 'pending'
                     AND (NOT ? OR EXISTS (
                         SELECT 1 FROM agent_instance a
                         WHERE a.agent_id = candidate_agent_id AND a.run_id = replacement_event.run_id
                     ))""",
-                ("executed" if applied else "cancelled", applied, event_id, applied),
+                ("executed" if applied else "cancelled", applied, applied, event_id, applied),
             )
             if cursor.rowcount != 1:
                 raise ValueError("Expected a pending replacement and a registered successor")

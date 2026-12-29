@@ -8,12 +8,12 @@ from datetime import UTC, datetime
 from typing import Literal, Protocol, runtime_checkable
 
 Outcome = Literal[
-    "executed", "pending", "denied_budget", "denied_cap", "denied_exhausted", "unsupported_adapter",
+    "executed", "pending", "cancelled", "denied_budget", "denied_cap", "denied_exhausted", "unsupported_adapter",
 ]
 SwapMode = Literal["immediate", "boundary"]
 
 VALID_OUTCOMES: frozenset[str] = frozenset(
-    {"executed", "pending", "denied_budget", "denied_cap", "denied_exhausted", "unsupported_adapter"}
+    {"executed", "pending", "cancelled", "denied_budget", "denied_cap", "denied_exhausted", "unsupported_adapter"}
 )
 VALID_SWAP_MODES: frozenset[str] = frozenset({"immediate", "boundary"})
 
@@ -54,7 +54,7 @@ class ReplacementEvent:
     in_agent_id:
         Identifier of the replacement agent, or ``None`` on denial/unsupported.
     outcome:
-        One of ``pending``, ``executed``, ``denied_budget``, ``denied_cap``, ``denied_exhausted``, ``unsupported_adapter``.
+        One of ``pending``, ``executed``, ``cancelled``, ``denied_budget``, ``denied_cap``, ``denied_exhausted``, ``unsupported_adapter``.
     trigger_dimension:
         Breached score dimension that triggered the flag (FR-16).
     trigger_value:
@@ -79,7 +79,7 @@ class ReplacementEvent:
         selection occurred (FR-16), or ``None`` when the cap or template history prevents selection.
     swap_mode:
         ``"immediate"`` or ``"boundary"`` for an applied swap. Pending swaps use
-        boundary mode. Denials use None.
+        boundary mode, including requests cancelled at teardown. Denials use None.
     created_at:
         ISO-8601 UTC timestamp of event creation.
     """
@@ -131,7 +131,10 @@ class ReplacementEvent:
         if not isinstance(self.created_at, str) or not self.created_at.strip():
             raise ValueError("created_at must not be blank")
 
-        if self.outcome in ("executed", "pending"):
+        if self.outcome == "cancelled":
+            if self.swap_mode != "boundary" or self.in_agent_id is not None:
+                raise ValueError("Cancelled requests require boundary mode and no active successor")
+        elif self.outcome in ("executed", "pending"):
             if self.outcome == "pending" and self.swap_mode != "boundary":
                 raise ValueError("Pending swaps require boundary mode")
             if not isinstance(self.in_agent_id, str) or not self.in_agent_id.strip():
@@ -192,6 +195,10 @@ class ReplacementEventSink(Protocol):
         """Mark a pending boundary swap as executed."""
         ...
 
+    def cancel(self, event_id: str) -> None:
+        """Expire an unapplied boundary request."""
+        ...
+
     def set_quality_after(self, event_id: str, value: float) -> None:
         """Populate ``quality_after`` for a previously written event (H4)."""
         ...  # pragma: no cover
@@ -216,6 +223,15 @@ class InMemoryReplacementEventSink:
         if event.outcome != "pending":
             raise ValueError("Expected a pending replacement")
         self._events[self._index_by_id[event_id]] = replace(event, outcome="executed")
+
+    def cancel(self, event_id: str) -> None:
+        event = self.get(event_id)
+        if event.outcome != "pending":
+            raise ValueError("Expected a pending replacement")
+        self._events[self._index_by_id[event_id]] = replace(
+            event, outcome="cancelled", in_agent_id=None,
+            justification="The run ended before the queued replacement was confirmed.",
+        )
 
     def set_quality_after(self, event_id: str, value: float) -> None:
         """Set ``quality_after`` on the stored event identified by *event_id*."""

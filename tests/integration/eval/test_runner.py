@@ -292,7 +292,7 @@ async def test_unimplemented_arms_are_rejected_before_run_creation(
     with pytest.raises(NotImplementedError, match="CaptainAgent"):
         await runner.run_matrix([task], arms=["vanilla_fixed", "captainagent"])
     with pytest.raises(NotImplementedError, match="requires LangGraph"):
-        await runner.run_task(task, arm="full", framework="autogen")
+        await runner.run_task(task, arm="full", framework="crewai")
 
     assert db.list_runs() == []
     assert runner.fake_llm is not None

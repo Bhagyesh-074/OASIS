@@ -173,3 +173,17 @@ def test_failed_successor_insert_rolls_back_predecessor(tmp_path: Path) -> None:
         db.replace_agent_instance(successor, event=event)
     assert Database(path).get_agent_instances("r") == [old]
     assert not db.get_replacement_events("r")
+
+    pending = event.model_copy(update={
+        "output_id": None, "outcome": "pending", "swap_mode": "boundary",
+        "in_agent_id": None, "candidate_agent_id": "new",
+    })
+    db.insert_replacement_event(pending)
+    confirmation = pending.model_copy(update={"outcome": "executed", "in_agent_id": "new"})
+    with db.get_connection() as conn:
+        conn.execute("""CREATE TRIGGER reject_confirmation BEFORE UPDATE ON replacement_event
+            BEGIN SELECT RAISE(ABORT, 'reject confirmation'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match="reject confirmation"):
+        db.replace_agent_instance(successor, event=confirmation)
+    assert Database(path).get_agent_instances("r") == [old]
+    assert db.get_replacement_events("r") == [pending]

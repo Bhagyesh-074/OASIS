@@ -79,6 +79,8 @@ class TestAutoGenBoundarySwapIntegration:
 
         # Turn 3: transition to subtask 2 (task boundary crossed)!
         # CRITICAL ASSERTION: The NEW agent ("lead_researcher") only appears after the boundary!
+        applied = next(gen)
+        assert applied["type"] == "boundary_swap" and applied["in_agent"] == "lead_researcher"
         turn3 = next(gen)
         assert turn3["agent"] == "lead_researcher", (
             f"Expected replacement agent 'lead_researcher' to produce output after task boundary, "
@@ -125,6 +127,7 @@ class TestAutoGenBoundarySwapIntegration:
         assert t2["agent"] == "analyst"
 
         # Turn 3: Phase 2 (after boundary), replacement agent must speak
+        assert next(gen)["type"] == "boundary_swap"
         t3 = next(gen)
         assert t3["agent"] == "senior_analyst"
 
@@ -145,6 +148,7 @@ class TestAutoGenBoundarySwapIntegration:
         # Next turn in step 1
         next(gen)
         # Next turn in step 2 (boundary crossed)
+        assert next(gen)["type"] == "boundary_swap"
         next(gen)
 
         assert runnable.handoffs["agent_replacement"] == handoff_payload

@@ -610,13 +610,19 @@ class ReplacementEngine:
             )
             return event
 
-        # e. Invoke framework adapter swap.
+        # Boundary adapters need the selected settings when they construct the next speaker.
+        payload = handoff.payload
+        if swap_mode == "boundary":
+            payload = {
+                **payload, "template_id": choice.template_id, "model": choice.template.model,
+                "system_prompt": choice.template.system_prompt,
+            }
         try:
             swapped = self._adapter.swap(
                 runnable,
                 out_agent_id,
                 candidate_in_agent,
-                handoff.payload,
+                payload,
             )
         finally:
             self._admission.release_handoff(event_id)
@@ -744,10 +750,6 @@ class ReplacementEngine:
     def confirm_boundary_swap(self, out_agent_id: str, in_agent_id: str) -> None:
         """Finalize a boundary-deferred swap once the adapter applies it at a task boundary.
 
-        UNOWNED GLUE: Nothing in the repository calls this hook yet; the future
-        supervisor loop (eval/runner / API runtime) must invoke this method when
-        an adapter like AutoGen crosses a task boundary and activates *in_agent_id*.
-
         Clears ``PENDING`` for the role slot, calls
         ``rolling_window.reset(out_agent_id)``, and starts H4 post-swap score
         accumulation for *in_agent_id*.
@@ -787,6 +789,18 @@ class ReplacementEngine:
             event_id=matched_pending.event_id,
             window_size=matched_pending.window_size,
         )
+
+    def expire_pending_swaps(self) -> None:
+        """Release unapplied requests when execution ends, including cancellation and failure."""
+        for slot, pending in list(self._pending_by_slot.items()):
+            self._event_sink.cancel(pending.event_id)
+            del self._pending_by_slot[slot]
+            self._decision_log.record(
+                "RE", "replacement_cancelled",
+                {"event_id": pending.event_id, "role_slot": slot, "out_agent_id": pending.out_agent_id,
+                 "in_agent_id": pending.in_agent_id},
+                "The run ended before the adapter confirmed the queued replacement.",
+            )
 
     def record_post_swap_score(
         self, agent_id: str, composite: float

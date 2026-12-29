@@ -9,6 +9,7 @@ import logging
 import os
 from collections import defaultdict
 from collections.abc import AsyncGenerator, Callable
+from dataclasses import replace
 from typing import Any
 
 import ulid
@@ -370,6 +371,7 @@ class ReplacementEventWriter:
     def __init__(self, db: Database, *, apply: Callable[[ReplacementEvent], None] | None = None) -> None:
         self.db = db
         self.apply = apply
+        self._pending: dict[str, ReplacementEvent] = {}
 
     def _publish(self, event_id: str) -> None:
         record = self.db.get_replacement_event(event_id)
@@ -381,10 +383,21 @@ class ReplacementEventWriter:
             self.apply(event)
         else:
             self.db.insert_replacement_event(ReplacementEventRecord.model_validate(event))
+            if event.outcome == "pending":
+                self._pending[event.event_id] = event
         self._publish(event.event_id)
 
     def confirm(self, event_id: str) -> None:
-        self.db.resolve_pending_replacement(event_id, applied=True)
+        if self.apply is None:
+            self.db.resolve_pending_replacement(event_id, applied=True)
+        else:
+            self.apply(replace(self._pending[event_id], outcome="executed"))
+        self._pending.pop(event_id, None)
+        self._publish(event_id)
+
+    def cancel(self, event_id: str) -> None:
+        self.db.resolve_pending_replacement(event_id, applied=False)
+        self._pending.pop(event_id, None)
         self._publish(event_id)
 
     def set_quality_after(self, event_id: str, value: float) -> None:
