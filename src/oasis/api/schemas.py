@@ -220,7 +220,7 @@ class RunCreateRequest(BaseModel):
     memory_scope: MemoryScope | None = None
     framework: Literal["langgraph", "autogen", "crewai"] = "langgraph"
     seed: int = 1
-    mode: Literal["live", "replay"] = "live"
+    mode: Literal["live", "replay"] = "replay"
     injection: InjectionConfigModel = Field(default_factory=InjectionConfigModel)
 
     @field_validator("memory_scope")
@@ -384,7 +384,7 @@ class BenchmarkJobRequest(BaseModel):
     seeds: list[int] = Field(default_factory=lambda: [1, 2, 3], min_length=1)
     budget_profile: Literal["tight", "moderate", "generous"] = "moderate"
     concurrency: int = Field(default=8, ge=1)
-    mode: Literal["live", "replay"] = "live"
+    mode: Literal["live", "replay"] = "replay"
 
     @field_validator("arms")
     @classmethod
@@ -435,6 +435,7 @@ class SpendResponse(BaseModel):
     """Cumulative spend against global ceiling (/v1/spend)."""
 
     cumulative_spend_usd: float
+    reserved_usd: float = 0.0
     ceiling_usd: float
     kill_multiplier: float
     kill_ceiling_usd: float

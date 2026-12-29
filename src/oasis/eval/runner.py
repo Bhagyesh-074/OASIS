@@ -62,6 +62,7 @@ from oasis.db.sinks import (
     SQLiteMemoryStore,
     SQLiteScoreSink,
 )
+from oasis.db.spend import SCALE, SpendLedger
 from oasis.eval.fixture_quality import reference_quality
 from oasis.eval.lifecycle import RunCancelled, RunConflict, RunControl, own_run
 from oasis.eval.manifest import run_manifest
@@ -71,6 +72,8 @@ from oasis.gateway._hash import hash_request
 from oasis.gateway.fake_llm import FakeLLM
 from oasis.gateway.jsonl_sink import JSONLSink
 from oasis.gateway.litellm_hooks import Gateway, GatewayHaltError
+from oasis.gateway.live import LiveBackend as _LiteLLMBackend
+from oasis.gateway.live import LiveSettings
 from oasis.rbe.budget import Budget, BudgetState
 from oasis.rbe.reducer import BudgetInfeasibleError, TeamReducer
 from oasis.replacement.config import load_replacement_config
@@ -115,48 +118,6 @@ class _SynchronizedJSONLSink(JSONLSink):
     def write(self, **kwargs: Any) -> None:
         with _CACHE_WRITE_LOCK:
             super().write(**kwargs)
-
-
-class _LiteLLMBackend:
-    """Adapt LiteLLM's response object to the gateway response contract."""
-
-    def complete(
-        self,
-        model: str,
-        messages: list[dict[str, Any]],
-        temperature: float = 0.0,
-        tool_schema: list[dict[str, Any]] | None = None,
-    ) -> dict[str, Any]:
-        import litellm
-
-        started = time.perf_counter()
-        response = litellm.completion(
-            model=model,
-            messages=messages,
-            temperature=temperature,
-            tools=tool_schema,
-            num_retries=0,
-        )
-        elapsed_ms = (time.perf_counter() - started) * 1000.0
-        choice = response.choices[0]
-        content = choice.message.content
-        if not isinstance(content, str):
-            raise TypeError("LiteLLM returned a non-text response; OASIS expects text output")
-
-        usage = response.usage
-        prompt_tokens = int(usage.prompt_tokens or 0)
-        completion_tokens = int(usage.completion_tokens or 0)
-        return {
-            "content": content,
-            "model": response.model or model,
-            "usage": {
-                "prompt_tokens": prompt_tokens,
-                "completion_tokens": completion_tokens,
-                "total_tokens": int(usage.total_tokens or prompt_tokens + completion_tokens),
-            },
-            "cost_usd": float(litellm.completion_cost(completion_response=response)),
-            "latency_ms": elapsed_ms,
-        }
 
 
 class _ReplayLLMBackend:
@@ -232,7 +193,7 @@ class BenchmarkRunner:
         self.db = db or Database()
         self.concurrency = concurrency
         self.mode = mode
-        self.spend_ceiling_usd = float(os.environ.get("OASIS_SPEND_CEILING_USD", spend_ceiling_usd))
+        self.spend = SpendLedger(self.db, spend_ceiling_usd)
         self.cache_dir = Path(cache_dir or os.environ.get("OASIS_CACHE_DIR", "./artifacts/llm_calls"))
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.fake_llm = fake_llm
@@ -246,7 +207,7 @@ class BenchmarkRunner:
         if self.fake_llm is not None:
             return self.fake_llm, _SynchronizedJSONLSink(cache_path)
         if run.mode == "live":
-            return _LiteLLMBackend(), _SynchronizedJSONLSink(cache_path)
+            return _LiteLLMBackend(self.spend), _SynchronizedJSONLSink(cache_path)
 
         replay_output = self.cache_dir / "replay" / f"{job_id or 'runs'}.jsonl"
         return _ReplayLLMBackend(JSONLSink(cache_path)), _SynchronizedJSONLSink(replay_output)
@@ -371,6 +332,8 @@ class BenchmarkRunner:
             if existing is not None and existing.status != "queued":
                 raise ValueError(f"Run {run_id!r} cannot start from status {existing.status!r}")
 
+            if existing is None and self.spend.snapshot().blocked:
+                raise RuntimeError("Global spend limit reached")
             stored = self.db.get_task(task.task_id)
             if stored is None or (stored.statement, stored.domain) != (task.statement, task.domain):
                 raise ValueError("Task does not match the stored task")
@@ -439,7 +402,7 @@ class BenchmarkRunner:
                 gateway = Gateway(
                     sink=call_sink, llm=backend, decision_log=decision_log, budget_state=state,
                     check_dispatch=control.check_dispatch, on_admission=self._persist_admission,
-                    run_id=run_id,
+                    run_id=run_id, spend=self.spend if run.mode == "live" else None,
                 )
                 context = RunContext(
                     run=run, task=stored, control=control, budget_state=state,
@@ -495,8 +458,9 @@ class BenchmarkRunner:
         gw = context.gateway
         try:
             control.check_dispatch()
+            spend = self.spend.snapshot()
             if check_spend_ceiling(
-                self.db.get_cumulative_spend(), self.spend_ceiling_usd, decision_log=decision_log,
+                (spend.actual + spend.held) / SCALE, spend.ceiling / SCALE, decision_log=decision_log,
             ):
                 status = "failed"
                 status_detail = "global_spend_limit"
@@ -878,6 +842,10 @@ class BenchmarkRunner:
                 f"Cannot execute matrix arm {arm!r}: {_UNAVAILABLE_ARMS[arm]}"
             )
 
+        if self.spend.snapshot().blocked:
+            raise RuntimeError("Global spend limit reached")
+        if self.mode == "live" and self.fake_llm is None:
+            LiveSettings.load()
         limit = concurrency if concurrency is not None else self.concurrency
         semaphore = asyncio.Semaphore(limit)
         all_results: list[RunRecord] = []
@@ -954,7 +922,7 @@ class BenchmarkRunner:
         # Process in tranches
         for i in range(0, len(grid), tranche_size):
             # Check spend ceiling between tranches (NFR-3)
-            if self.db.get_cumulative_spend() >= self.spend_ceiling_usd:
+            if self.spend.snapshot().blocked:
                 break
 
             tranche = grid[i : i + tranche_size]

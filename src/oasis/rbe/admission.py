@@ -447,12 +447,14 @@ class AdmissionController:
             return self._per_run_max_cost_usd
         try:
             return float(os.environ["OASIS_PER_RUN_MAX_COST_USD"])
-        except (KeyError, ValueError):
+        except KeyError:
             return None
 
     def check(
         self,
         call_data: dict[str, Any],
+        *,
+        reserve: Callable[[dict[str, Any], float], str | None] | None = None,
     ) -> AdmissionVerdict:
         """Return an admission verdict for the proposed call and record a budget event.
 
@@ -497,6 +499,13 @@ class AdmissionController:
                 justification = f"No pinned downgrade is available for {model_before} within the cost limit."
             else:
                 model_after = target
+
+        if verdict != AdmissionVerdict.HALT and reserve is not None:
+            effective = project_call_cost({**call_data, "model": model_after})
+            refusal = reserve(call_data, effective["cost"])
+            if refusal is not None:
+                verdict, dim, justification = AdmissionVerdict.HALT, "cost", refusal
+                projected = effective
 
         run_id = self._decision_log.require_run(call_data.get("run_id"))
         step = call_data.get("step", self._step)

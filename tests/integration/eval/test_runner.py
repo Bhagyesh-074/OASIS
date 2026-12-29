@@ -131,6 +131,11 @@ async def test_cancellation_closes_dispatch_and_waits_for_accounting(
     assert result.total_tokens == sum(row.tokens_in + row.tokens_out for row in outputs)
     assert (await cancel_run("running")).status == "cancelled"
     assert terminal == ["cancelled"]
+    assert runner.spend.snapshot().held == 0
+    assert runner.spend.snapshot().actual / 1_000_000_000 == pytest.approx(result.total_cost_usd)
+    with db.get_connection() as conn:
+        (reservation,) = conn.execute("SELECT status FROM spend_reservation WHERE run_id = 'running'").fetchall()
+    assert reservation[0] == ("settled" if phase == "in_flight" else "cancelled")
     assert db.get_run("running") == result
 
 
@@ -479,7 +484,9 @@ async def test_matrix_calls_are_concurrent_but_bounded(
     assert fake_llm.max_active_calls == 2
 
 
-def test_litellm_backend_normalizes_provider_response(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_litellm_backend_normalizes_provider_response(
+    monkeypatch: pytest.MonkeyPatch, runner_env: tuple[Database, BenchmarkRunner],
+) -> None:
     """Live provider responses are adapted to the gateway accounting shape."""
     response = SimpleNamespace(
         choices=[SimpleNamespace(message=SimpleNamespace(content="answer"))],
@@ -493,10 +500,27 @@ def test_litellm_backend_normalizes_provider_response(monkeypatch: pytest.Monkey
     provider = SimpleNamespace(completion=completion, completion_cost=lambda *, completion_response: 0.001)
     monkeypatch.setitem(sys.modules, "litellm", provider)
 
-    result = _LiteLLMBackend().complete(
-        model="gpt-4o-mini-2024-07-18",
-        messages=[{"role": "user", "content": "hello"}],
+    db, runner = runner_env
+    db.insert_task(TaskRecord(task_id="t", domain="code_generation", source="mbpp", statement="hello", split="eval"))
+    budget = Budget(max_tokens=10000, max_cost_usd=1, max_wall_seconds=60, max_calls=2)
+    db.create_run(RunRecord(
+        run_id="r", task_id="t", arm="single_agent", seed=1, framework="langgraph", mode="live",
+        status="running", budget_json=budget.model_dump(),
+    ))
+    for key, value in {
+        "OASIS_MODE": "live", "OASIS_LLM_PROVIDER": "openai", "OPENAI_API_KEY": "fake",
+        "OASIS_SPEND_CEILING_USD": "250", "OASIS_PER_RUN_MAX_COST_USD": "2",
+        "OASIS_LIVE_MAX_OUTPUT_TOKENS": "100", "OASIS_LIVE_MAX_USD_PER_MILLION_TOKENS": "10",
+    }.items():
+        monkeypatch.setenv(key, value)
+    from oasis.rbe.budget import BudgetState
+    from oasis.xai.decision_log import InMemorySink
+
+    gateway = Gateway(
+        JSONLSink(runner.cache_dir / "stub.jsonl"), _LiteLLMBackend(runner.spend),
+        decision_log=DecisionLog("r", InMemorySink()), budget_state=BudgetState(budget), spend=runner.spend,
     )
+    result = gateway.call(model="gpt-4o-mini-2024-07-18", messages=[{"role": "user", "content": "hello"}])
 
     assert result["content"] == "answer"
     assert result["usage"] == {

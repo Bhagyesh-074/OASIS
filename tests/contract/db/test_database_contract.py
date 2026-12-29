@@ -1,7 +1,7 @@
 """Contract tests for SQLite schema, migrations, and database invariants (DATABASE.md).
 
 Guards:
-- 13 tables created per docs/DATABASE.md.
+- Required tables created per docs/DATABASE.md.
 - WAL mode and foreign_keys=ON enabled.
 - FR-15: Score layers stored separately, never collapsed.
 - FR-24: Decision log requires non-empty justification.
@@ -43,6 +43,8 @@ EXPECTED_TABLES = {
     "oracle_sweep",
     "judge_validation",
     "schema_migrations",
+    "spend_limit",
+    "spend_reservation",
 }
 
 
@@ -57,7 +59,7 @@ def temp_db(tmp_path: Path) -> Database:
 class TestDatabaseContract:
     """Validate schema compliance and database constraints."""
 
-    def test_all_13_tables_created(self, temp_db: Database) -> None:
+    def test_all_required_tables_created(self, temp_db: Database) -> None:
         """Every table defined in DATABASE.md must exist in the schema."""
         with temp_db.get_connection() as conn:
             cursor = conn.cursor()

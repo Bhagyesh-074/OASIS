@@ -23,6 +23,7 @@ from oasis.api.schemas import (
 from oasis.cm import ConfigMemory, IncompatibleEmbeddingError, load_cm_config
 from oasis.db.models import Database
 from oasis.db.sinks import SQLiteMemoryStore
+from oasis.db.spend import SCALE, SpendLedger
 from oasis.rtpm.embedder import MiniLMEmbedder
 from oasis.tce import load_complexity_config
 from oasis.xai.decision_log import DecisionLog, InMemorySink
@@ -139,17 +140,19 @@ def get_version() -> VersionResponse:
 def get_spend() -> SpendResponse:
     """Cumulative spend against global ceiling and kill-switch (NFR-3)."""
     db = Database()
-    cumulative = db.get_cumulative_spend()
-    ceiling = float(os.environ.get("OASIS_SPEND_CEILING_USD", "250.0"))
-    kill_mult = float(os.environ.get("OASIS_SPEND_KILL_MULTIPLIER", "1.2"))
+    ledger = SpendLedger(db)
+    spend = ledger.snapshot()
+    ceiling = spend.ceiling / SCALE
+    kill_mult = float(ledger.multiplier)
     kill_ceiling = ceiling * kill_mult
 
     return SpendResponse(
-        cumulative_spend_usd=round(cumulative, 4),
+        cumulative_spend_usd=spend.actual / SCALE,
+        reserved_usd=spend.held / SCALE,
         ceiling_usd=ceiling,
         kill_multiplier=kill_mult,
         kill_ceiling_usd=kill_ceiling,
-        ceiling_exceeded=cumulative >= ceiling,
+        ceiling_exceeded=spend.blocked,
     )
 
 

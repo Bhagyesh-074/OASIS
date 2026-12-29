@@ -24,15 +24,18 @@ controller owns the verdict record and must share the Gateway's log.
 
 from __future__ import annotations
 
+import math
 import re
 import uuid
 from collections.abc import Callable
 from datetime import date
 from typing import Any, Literal
 
+from oasis.db.spend import SpendLedger
 from oasis.gateway._hash import hash_request
-from oasis.gateway.fake_llm import FakeLLM
+from oasis.gateway.fake_llm import FakeLLM, FakeLLMCallError
 from oasis.gateway.jsonl_sink import JSONLSink
+from oasis.gateway.live import LiveBackend
 from oasis.rbe.admission import AdmissionController, handle_halt
 from oasis.rbe.budget import BudgetState
 from oasis.xai.decision_log import DecisionLog
@@ -166,6 +169,7 @@ def pre_call_hook(
     admission_fn: Callable[[dict[str, Any]], Any] | None = None,
     admission_controller: AdmissionController | None = None,
     decision_log: DecisionLog | None = None,
+    reserve: Callable[[dict[str, Any], float], str | None] | None = None,
 ) -> Verdict:
     """Validate the request and admit it through the run's RBE controller."""
     req = request if request is not None else (call_data or {})
@@ -177,7 +181,7 @@ def pre_call_hook(
     controller.decision_log.require_run(req.get("run_id"))
     if not req.get("call_id"):
         req["call_id"] = str(uuid.uuid4())
-    result = controller.check(req)
+    result = controller.check(req, reserve=reserve)
     event = controller.events[-1]
     global _CALL_COUNTER
     _CALL_COUNTER += 1
@@ -364,6 +368,7 @@ class Gateway:
         return_on_halt: bool = False,
         check_dispatch: Callable[[], None] | None = None,
         on_admission: Callable[[dict[str, Any]], None] | None = None,
+        spend: SpendLedger | None = None,
     ) -> None:
         self._sink = sink
         self._llm = llm
@@ -376,12 +381,15 @@ class Gateway:
         self._return_on_halt = return_on_halt
         self._check_dispatch = check_dispatch
         self._on_admission = on_admission
+        self._spend = spend
+        if isinstance(llm, LiveBackend) and (spend is None or llm.spend is not spend):
+            raise ValueError("Live backend requires the Gateway spend ledger")
         self._admission_controller = _controller(budget_state, admission_controller, decision_log)
         self._budget_state = self._admission_controller.budget_state
         self._failed_calls: set[str] = set()
         self._pending_call: str | None = None
 
-        # The admission count includes refusals. Only settled calls consume usage.
+        # Admissions include refusals. Dispatched failures consume an attempt on the durable path.
         self._call_count: int = 0
 
         # Records every call's accounting for inspection/reconciliation.
@@ -426,11 +434,24 @@ class Gateway:
         """
         verdict = pre_call_hook(
             request, admission_controller=self._admission_controller, decision_log=self._decision_log,
+            reserve=self._reserve if self._spend is not None else None,
         )
         self._call_count += 1
         if self._on_admission is not None:
             self._on_admission(self._admission_controller.events[-1].copy())
         return verdict
+
+    def _reserve(self, request: dict[str, Any], cost: float) -> str | None:
+        assert self._spend is not None
+        if isinstance(self._llm, FakeLLM):
+            quote = self._llm.quoted_cost(request)
+            if quote < 0 or not math.isfinite(quote):
+                raise ValueError("Invalid scripted charge")
+            cost = max(cost, quote)
+        refusal = self._spend.reserve(request, cost, self._budget_state.budget.max_cost_usd)
+        if refusal is None:
+            request["_reserved"] = True
+        return refusal
 
     def _execute(
         self,
@@ -451,6 +472,8 @@ class Gateway:
         if self._llm is None:
             raise RuntimeError("No LLM backend configured on this Gateway")
 
+        if isinstance(self._llm, LiveBackend):
+            return self._llm.complete(request=call_data)
         return self._llm.complete(
             model=call_data["model"],
             messages=call_data["messages"],
@@ -618,6 +641,8 @@ class Gateway:
             "agent_id": agent_id or self._agent_id,
         }
 
+        if isinstance(self._llm, LiveBackend):
+            self._llm.live_settings.project(call_data)
         with self._budget_state.dispatch_lock:
             # Recheck the actual request under the same lock that protects settlement.
             if operation == "handoff" and purpose == "supervision" and trigger_id:
@@ -629,7 +654,12 @@ class Gateway:
     ) -> dict[str, Any]:
         self._decision_log.require_open()
         call_id = call_data["call_id"]
-        verdict = self.pre_call_hook(call_data)
+        try:
+            verdict = self.pre_call_hook(call_data)
+        except BaseException:
+            if self._spend and call_data.get("_reserved"):
+                self._spend.resolve(call_id, "cancelled")
+            raise
 
         verdict_str = verdict.verdict
 
@@ -664,17 +694,23 @@ class Gateway:
                 call_data["messages"] = truncated_msgs
 
         # ---- EXECUTE ----
-        prompt_sha = hash_request(
-            call_data["model"],
-            call_data["messages"],
-            call_data.get("temperature", 0.0),
-            call_data.get("tool_schema"),
-        )
-        if self._check_dispatch is not None:
-            self._check_dispatch()
+        try:
+            prompt_sha = hash_request(
+                call_data["model"], call_data["messages"],
+                call_data.get("temperature", 0.0), call_data.get("tool_schema"),
+            )
+            if self._check_dispatch is not None:
+                self._check_dispatch()
+        except BaseException:
+            if self._spend:
+                self._spend.resolve(call_id, "cancelled")
+            raise
         try:
             response = self._execute(call_data)
-        except Exception as exc:
+        except BaseException as exc:
+            if self._spend:
+                self._spend.resolve(call_id, "released" if isinstance(exc, FakeLLMCallError) else "uncertain")
+                self._budget_state.record(calls=1, purpose=call_data["purpose"])
             self._failed_calls.add(call_id)
             self._decision_log.record(
                 "RBE", "call_failed",
@@ -683,6 +719,14 @@ class Gateway:
             )
             raise
 
+        # Commit the charge before a cache or output write can fail.
+        if self._spend:
+            try:
+                self._spend.resolve(call_id, "settled", response["cost_usd"])
+            except (KeyError, ValueError, TypeError, OverflowError):
+                self._spend.resolve(call_id, "uncertain")
+                self._budget_state.record(calls=1, purpose=call_data["purpose"])
+                raise
         # ---- POST-CALL HOOK ----
         self._pending_call = call_id
         accounting = self.post_call_hook(call_data, response, prompt_sha=prompt_sha)

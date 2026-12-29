@@ -10,6 +10,7 @@ import ulid
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query
 
 from oasis.api.schemas import BenchmarkJobRequest, BenchmarkJobResponse
+from oasis.api.spend import require_capacity
 from oasis.db.models import Database
 from oasis.eval.stats import compute_metrics_summary
 
@@ -79,6 +80,7 @@ def submit_benchmark_job(
 ) -> BenchmarkJobResponse:
     """Submit a benchmark ablation matrix job (API_SPEC.md)."""
     db = Database()
+    require_capacity(db, req.mode)
     tasks = db.list_tasks(split=req.task_split)
     if not tasks:
         raise HTTPException(

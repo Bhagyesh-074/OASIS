@@ -70,6 +70,8 @@ The runner accepts a verifier mapping keyed by the stored task's verifier type. 
 
 ### Replacement at the next turn
 
+Run `uv run --offline --frozen python -m pytest -q tests/integration/eval/test_spend_safety.py tests/integration/eval/test_runner.py` for spend safety. The tests race independent SQLite connections, reopen the ledger, exercise failure and retry accounting, and verify cancellation before and after dispatch. A subprocess with scripted charges checks the emergency exit and confirms the charge survived.
+
 Run `uv run --offline --frozen python -m pytest -q tests/integration/cm/test_session_isolation.py tests/integration/eval/test_supervisor_acceptance.py` for memory isolation. The mixed store contains two runs of the current task, future entries and forbidden sources. Empty caller exclusions still leave only the eligible source. The matrix fixture verifies ordered warm reuse and cold isolation across a reversed task order.
 
 Run `uv run --offline --frozen python -m pytest -q tests/integration/tce tests/unit/tce/test_llm_planner.py tests/unit/cm/test_cm_store_and_retrieval.py tests/integration/eval/test_supervisor_acceptance.py` for planner and memory coverage. The shared task checks instruction-only planning, supervision accounting, remaining budget and the three weighted subscores. Memory tests cover the exact top three, the inclusive similarity floor, incompatible embeddings and fresh agent IDs on a hit. The full runner reuses the saved successor without calling either estimator.
