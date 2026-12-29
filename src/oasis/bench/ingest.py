@@ -22,6 +22,7 @@ from typing import Any
 from oasis.bench.config import BenchmarkConfig, load_benchmark_config
 from oasis.bench.models import (
     CONTEXT_MARKER,
+    CitationResolveSpec,
     TaskDomain,
     TaskRecord,
 )
@@ -80,6 +81,147 @@ def extract_gsm8k_numeric(answer: str) -> float | None:
     return None
 
 
+def extract_hotpotqa_context(
+    raw_context: Any,
+) -> tuple[list[str], list[str]]:
+    """Extract context titles and formatted paragraphs in dataset order (FR-13, FR-3).
+
+    Handles both HuggingFace dict format ({"title": [...], "sentences": [[...], ...]})
+    and raw JSON list format ([[title, sentences], ...]).
+
+    Parameters
+    ----------
+    raw_context:
+        Raw context structure from HotpotQA distractor record.
+
+    Returns
+    -------
+    tuple[list[str], list[str]]
+        (context_titles, formatted_paragraphs)
+        where each formatted paragraph is '[Title] text' in dataset's own order.
+    """
+    context_titles: list[str] = []
+    paragraphs: list[str] = []
+
+    if isinstance(raw_context, dict):
+        titles = raw_context.get("title", [])
+        sentences_list = raw_context.get("sentences", [])
+        for idx, title_item in enumerate(titles):
+            title = str(title_item).strip()
+            sentences = sentences_list[idx] if idx < len(sentences_list) else []
+            if isinstance(sentences, (list, tuple)):
+                text = " ".join(str(s).strip() for s in sentences if str(s).strip())
+            else:
+                text = str(sentences).strip()
+            context_titles.append(title)
+            para = f"[{title}] {text}".strip()
+            paragraphs.append(para)
+
+    elif isinstance(raw_context, list):
+        for item in raw_context:
+            if isinstance(item, (list, tuple)) and len(item) >= 2:
+                title = str(item[0]).strip()
+                sentences = item[1]
+                if isinstance(sentences, (list, tuple)):
+                    text = " ".join(str(s).strip() for s in sentences if str(s).strip())
+                else:
+                    text = str(sentences).strip()
+                context_titles.append(title)
+                para = f"[{title}] {text}".strip()
+                paragraphs.append(para)
+            elif isinstance(item, dict):
+                title = str(item.get("title", "")).strip()
+                sentences = item.get("sentences", [])
+                if isinstance(sentences, (list, tuple)):
+                    text = " ".join(str(s).strip() for s in sentences if str(s).strip())
+                else:
+                    text = str(sentences).strip()
+                context_titles.append(title)
+                para = f"[{title}] {text}".strip()
+                paragraphs.append(para)
+
+    return context_titles, paragraphs
+
+
+def extract_hotpotqa_supporting_titles(raw_facts: Any) -> list[str]:
+    """Extract ordered unique supporting paragraph titles (FR-13, FR-3).
+
+    Handles both HuggingFace dict format ({"title": [...], "sent_id": [...]})
+    and raw JSON list format ([[title, sent_id], ...]).
+
+    Parameters
+    ----------
+    raw_facts:
+        Raw supporting_facts structure from HotpotQA record.
+
+    Returns
+    -------
+    list[str]
+        Ordered list of unique supporting paragraph titles.
+    """
+    raw_titles: list[str] = []
+    if isinstance(raw_facts, dict):
+        titles = raw_facts.get("title", [])
+        if isinstance(titles, list):
+            raw_titles = [str(t).strip() for t in titles if str(t).strip()]
+    elif isinstance(raw_facts, list):
+        for item in raw_facts:
+            if isinstance(item, (list, tuple)) and len(item) >= 1:
+                t = str(item[0]).strip()
+                if t:
+                    raw_titles.append(t)
+            elif isinstance(item, dict):
+                t = str(item.get("title", "")).strip()
+                if t:
+                    raw_titles.append(t)
+            elif isinstance(item, str) and item.strip():
+                raw_titles.append(item.strip())
+
+    return list(dict.fromkeys(raw_titles))
+
+
+def extract_humaneval_statement(prompt: str, entry_point: str) -> str:
+    """Format HumanEval task statement with plain-text instruction and prompt stub (FR-13).
+
+    Statement format:
+      <plain-text instruction> + "\\n\\n### CONTEXT\\n" + <original prompt stub, unchanged>
+    where the instruction is:
+      "Complete the Python function `<entry_point>` so that it satisfies the specification and examples in its docstring."
+    plus the first docstring paragraph (the text before any '>>>' example, 'Example', or 'For example' line),
+    with whitespace collapsed to single spaces. If no such paragraph can be found, uses only the generic instruction.
+    """
+    generic = (
+        f"Complete the Python function `{entry_point}` so that it satisfies the "
+        "specification and examples in its docstring."
+    )
+    m = re.search(r'"""(.*?)"""|\'\'\'(.*?)\'\'\'', prompt, re.DOTALL)
+    if not m:
+        instruction = generic
+    else:
+        doc = m.group(1) if m.group(1) is not None else m.group(2)
+        lines = doc.splitlines()
+        collected: list[str] = []
+        for line in lines:
+            stripped = line.strip()
+            if stripped.startswith(">>>") or re.match(
+                r"^(for\s+)?example", stripped, re.IGNORECASE
+            ):
+                break
+            if not stripped:
+                if collected:
+                    break
+                continue
+            collected.append(stripped)
+
+        first_para = " ".join(" ".join(collected).split())
+        if first_para:
+            instruction = f"{generic} {first_para}"
+        else:
+            instruction = generic
+
+    return f"{instruction}\n\n{CONTEXT_MARKER}\n{prompt}"
+
+
 def transform_raw_to_task(
     raw: dict[str, Any],
     source: str,
@@ -119,7 +261,14 @@ def transform_raw_to_task(
         instruction_text = str(raw.get("text", raw.get("prompt", ""))).strip()
         code = str(raw.get("code", "")).strip()
         test_list = raw.get("test_list", [])
-        test_setup = raw.get("test_setup_code", "")
+        test_setup = raw.get("test_setup_code")
+        if not test_setup:
+            test_imports = raw.get("test_imports", [])
+            test_setup = (
+                "\n".join(test_imports)
+                if isinstance(test_imports, list)
+                else str(test_imports)
+            )
         test_code = (
             "\n".join(test_list) if isinstance(test_list, list) else str(test_list)
         )
@@ -159,10 +308,11 @@ def transform_raw_to_task(
         else:
             num_part = raw_id
         task_id = f"humaneval_{num_part}"
-        statement = str(raw.get("prompt", "")).strip()
+        prompt = str(raw.get("prompt", ""))
         canonical_solution = str(raw.get("canonical_solution", "")).strip()
         test = str(raw.get("test", "")).strip()
         entry_point = str(raw.get("entry_point", "")).strip()
+        statement = extract_humaneval_statement(prompt=prompt, entry_point=entry_point)
         spec = json.dumps({"test_code": test, "entry_point": entry_point})
         return {
             "task_id": task_id,
@@ -183,19 +333,47 @@ def transform_raw_to_task(
             raise KeyError("HotpotQA raw record missing native '_id' or 'id'")
         source_ref = str(native_id)
         task_id = f"hotpotqa_{source_ref}"
-        statement = str(raw.get("question", "")).strip()
+        question = str(raw.get("question", "")).strip()
+        if not question:
+            raise ValueError(f"HotpotQA record '{task_id}' missing 'question'")
+
         answer = str(raw.get("answer", "")).strip()
-        supporting_facts = raw.get("supporting_facts", {})
-        spec = json.dumps(
-            {"expected_answer": answer, "supporting_facts": supporting_facts}
+        context_titles, paragraphs = extract_hotpotqa_context(raw.get("context", {}))
+        supporting_titles = extract_hotpotqa_supporting_titles(
+            raw.get("supporting_facts", {})
         )
+
+        # Validate spec with CitationResolveSpec pydantic model (FR-13, FR-3)
+        # Rejects records with empty expected_answer or no supporting titles
+        try:
+            spec_obj = CitationResolveSpec(
+                expected_answer=answer,
+                context_titles=context_titles,
+                supporting_titles=supporting_titles,
+            )
+        except Exception as exc:
+            raise ValueError(
+                f"Invalid citation_resolve spec for HotpotQA record '{task_id}': {exc}"
+            ) from exc
+
+        # Format statement: instruction + question, then CONTEXT_MARKER, then paragraphs as "[Title] text"
+        instruction = "Answer using only the context below and cite the titles of the paragraphs you used."
+        paragraphs_block = "\n\n".join(paragraphs)
+        if paragraphs_block:
+            statement = (
+                f"{instruction}\n\n{question}\n\n{CONTEXT_MARKER}\n\n{paragraphs_block}"
+            )
+        else:
+            statement = f"{instruction}\n\n{question}\n\n{CONTEXT_MARKER}"
+
+        spec = spec_obj.model_dump_json()
         return {
             "task_id": task_id,
             "domain": domain,
             "source": "hotpotqa",
             "source_ref": source_ref,
             "statement": statement,
-            "reference_answer": answer,
+            "reference_answer": spec_obj.expected_answer,
             "verifier_type": "citation_resolve",
             "verifier_spec": spec,
             "complexity_label": None,
@@ -230,8 +408,44 @@ def transform_raw_to_task(
             "created_at": created_at,
         }
 
+    elif source == "authored":
+        raw_tid = str(raw.get("task_id", "")).strip()
+        source_ref_opt: str | None
+        if raw_tid.startswith((f"{domain}_", f"{source}_")):
+            task_id = raw_tid
+            raw_sref = raw.get("source_ref")
+            source_ref_opt = str(raw_sref) if raw_sref is not None else None
+        elif raw_tid:
+            source_ref_opt = raw_tid
+            task_id = f"{source}_{source_ref_opt}"
+        else:
+            stmt = str(raw.get("statement", "")).strip()
+            if stmt:
+                norm_stmt = " ".join(stmt.split())
+                source_ref_opt = hashlib.sha256(norm_stmt.encode("utf-8")).hexdigest()[:10]
+                task_id = f"{source}_{source_ref_opt}"
+            else:
+                raise KeyError("Task record for source 'authored' missing task_id and statement")
+
+        return {
+            "task_id": task_id,
+            "domain": domain,
+            "source": "authored",
+            "source_ref": source_ref_opt,
+            "statement": str(raw["statement"]),
+            "reference_answer": (
+                str(raw["reference_answer"])
+                if raw.get("reference_answer") is not None
+                else None
+            ),
+            "verifier_type": None,
+            "verifier_spec": None,
+            "complexity_label": raw.get("complexity_label"),
+            "created_at": created_at,
+        }
+
     else:
-        # Fallback for generic or authored sources
+        # Fallback for generic sources
         native_id = raw.get("task_id") or raw.get("id") or raw.get("_id")
         if not native_id:
             stmt = str(
@@ -332,10 +546,13 @@ def load_raw_from_huggingface(
     path = ds_params.get("path", source)
     name = ds_params.get("name", None)
     split = ds_params.get("split", "test")
+    revision = ds_params.get("revision", None)
 
     kwargs: dict[str, Any] = {"split": split}
     if name:
         kwargs["name"] = name
+    if revision:
+        kwargs["revision"] = revision
 
     dataset = load_dataset(path, **kwargs)
     return [dict(item) for item in dataset]
@@ -388,6 +605,7 @@ def sample_raw_data(
     raw_items: list[dict[str, Any]],
     count: int,
     seed: int = 42,
+    fail_if_insufficient: bool = False,
 ) -> list[dict[str, Any]]:
     """Sample raw records deterministically using a seeded RNG.
 
@@ -402,6 +620,8 @@ def sample_raw_data(
         Target number of records to sample.
     seed:
         RNG seed value.
+    fail_if_insufficient:
+        If True, raises ValueError when the available pool is smaller than count.
 
     Returns
     -------
@@ -420,7 +640,14 @@ def sample_raw_data(
         return json.dumps(item, sort_keys=True)
 
     sorted_items = sorted(raw_items, key=sort_key)
-    if len(sorted_items) <= count:
+    if len(sorted_items) < count:
+        if fail_if_insufficient:
+            raise ValueError(
+                f"Requested {count} items but dataset pool only contains {len(sorted_items)} items."
+            )
+        return sorted_items
+
+    if len(sorted_items) == count:
         return sorted_items
 
     rng = random.Random(seed)
@@ -496,7 +723,12 @@ def assign_splits(
             return (h, tid)
 
         ranked = sorted(unassigned, key=task_rank_key)
-        num_calib = round(len(ranked) * calibration_fraction)
+        total_calib_target = round(len(domain_tasks) * calibration_fraction)
+        existing_calib_count = sum(
+            1 for t in domain_tasks if known_splits.get(t["task_id"]) == "calibration"
+        )
+        needed_calib = max(0, total_calib_target - existing_calib_count)
+        num_calib = min(len(ranked), needed_calib)
         calib_ids = {t["task_id"] for t in ranked[:num_calib]}
 
         for task_item in unassigned:
@@ -687,7 +919,7 @@ def save_task_records(
 
     out = Path(output_path or "data/tasks.jsonl")
     out.parent.mkdir(parents=True, exist_ok=True)
-    with out.open("w", encoding="utf-8") as f:
+    with out.open("w", encoding="utf-8", newline="\n") as f:
         for r in records:
             f.write(r.model_dump_json() + "\n")
     return out
@@ -720,7 +952,7 @@ def ingest_benchmarks(
     Parameters
     ----------
     domains:
-        List of domains to ingest (defaults to code_generation, research_qa, quant_analysis).
+        List of domains to ingest (defaults to all five benchmark domains).
     config:
         Validated BenchmarkConfig instance.
     count_override:
@@ -750,7 +982,13 @@ def ingest_benchmarks(
     target_domains: list[TaskDomain] = (
         domains
         if domains is not None
-        else ["code_generation", "research_qa", "quant_analysis"]
+        else [
+            "code_generation",
+            "research_qa",
+            "quant_analysis",
+            "support_triage",
+            "content_generation",
+        ]
     )
 
     # Load existing records to preserve prior split assignments (immutability invariant)
@@ -776,12 +1014,30 @@ def ingest_benchmarks(
             else:
                 sample_count = src_target
 
-            raw_items = load_raw_dataset(
-                source=source,
-                config=cfg,
-                fixtures_dir=fixtures_dir,
-                use_fixtures=use_fixtures,
-            )
+            if source == "authored":
+                from oasis.bench.authored import load_authored_task_dicts
+
+                authored_file: Path | None = None
+                if fixtures_dir:
+                    candidate1 = fixtures_dir / f"{domain}.yaml"
+                    candidate2 = fixtures_dir / "authored" / f"{domain}.yaml"
+                    if candidate1.exists():
+                        authored_file = candidate1
+                    elif candidate2.exists():
+                        authored_file = candidate2
+                if authored_file is None:
+                    authored_file = (
+                        Path(__file__).resolve().parent / "authored" / f"{domain}.yaml"
+                    )
+
+                raw_items = load_authored_task_dicts(authored_file, config=cfg)
+            else:
+                raw_items = load_raw_dataset(
+                    source=source,
+                    config=cfg,
+                    fixtures_dir=fixtures_dir,
+                    use_fixtures=use_fixtures,
+                )
 
             # Filter out GSM8K records with no extractable numeric answer BEFORE sampling (FR-13)
             if source == "gsm8k":
@@ -800,10 +1056,39 @@ def ingest_benchmarks(
                     )
                 raw_items = valid_items
 
+            # Filter out HotpotQA records with empty answer or no supporting titles BEFORE sampling (FR-13, FR-3)
+            if source == "hotpotqa":
+                valid_items = []
+                dropped = 0
+                for item in raw_items:
+                    ans = str(item.get("answer", "")).strip()
+                    supp_titles = extract_hotpotqa_supporting_titles(
+                        item.get("supporting_facts", {})
+                    )
+                    if ans and supp_titles:
+                        valid_items.append(item)
+                    else:
+                        dropped += 1
+                if dropped > 0:
+                    logger.warning(
+                        "Filtered out %d HotpotQA records with empty answer or no supporting titles before sampling",
+                        dropped,
+                    )
+                raw_items = valid_items
+
+            if not use_fixtures and len(raw_items) < sample_count:
+                raise ValueError(
+                    f"Dataset pool for source '{source}' is too small after filtering: "
+                    f"requested {sample_count} items, but only {len(raw_items)} valid records available."
+                )
+
             # Seeded deterministic sampling with stable sha256-derived seed
             src_seed = derive_stable_seed(seed, source)
             sampled_items = sample_raw_data(
-                raw_items, count=sample_count, seed=src_seed
+                raw_items,
+                count=sample_count,
+                seed=src_seed,
+                fail_if_insufficient=not use_fixtures,
             )
 
             for idx, raw in enumerate(sampled_items):
@@ -844,7 +1129,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--all",
         action="store_true",
-        help="Ingest all configured benchmark domains (code_generation, research_qa, quant_analysis).",
+        help="Ingest all configured benchmark domains (code_generation, research_qa, quant_analysis, support_triage, content_generation).",
     )
     parser.add_argument(
         "--domain",
