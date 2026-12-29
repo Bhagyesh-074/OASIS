@@ -39,7 +39,7 @@ class TurnSession:
         ]
         return self.context.adapter.build({
             "roles": roles, "topology": "hub_and_spoke", "complete_turn": self.complete_turn,
-            "turns_per_role": turns_per_role, "max_steps": max(20, 2 * turns_per_role * len(roles)),
+            "pass_history": True, "turns_per_role": turns_per_role, "max_steps": max(20, 2 * turns_per_role * len(roles)),
         })
 
     def activate(self, event: ReplacementEvent, template: AgentTemplate) -> None:
@@ -89,6 +89,7 @@ class TurnSession:
 
     def complete_turn(
         self, agent_id: str, subtask: str | None = None, *, handoff: dict[str, Any] | None = None,
+        history: list[tuple[str, str]] | None = None,
     ) -> dict[str, Any]:
         ctx = self.context
         ctx.control.check_dispatch()
@@ -99,9 +100,10 @@ class TurnSession:
         user_content = f"Task:\n{ctx.task.statement}"
         if subtask:
             user_content += f"\n\nCurrent subtask:\n{subtask}"
-        if self.history:
-            history = "\n".join(f"{name}: {content}" for name, content in self.history)
-            user_content += f"\n\nPrior agent outputs:\n{history}"
+        prior = self.history if history is None else history
+        if prior:
+            transcript = "\n".join(f"{name}: {content}" for name, content in prior)
+            user_content += f"\n\nPrior agent outputs:\n{transcript}"
         if handoff:
             summary = handoff.get("summary")
             if summary:

@@ -1,415 +1,260 @@
-"""Deep integration: compiled StateGraph, mid-run swap (ADR-008, FR-18).
-
-LangGraph's explicit state and conditional edges make genuine mid-run
-replacement natural.
-
-ARCHITECTURE.md §5:
-  "ASL translates the final configuration into framework-native constructs:
-   a compiled StateGraph with one node per agent plus a supervisor node
-   for LangGraph."
-  "LangGraph reports full mid-run swap."
-
-FR-18 (M, RE):
-  "On LangGraph, replacement shall occur without restarting the run,
-   preserving accumulated state. Verified by integration test asserting
-   pre-swap state survives."
-
-Interface Note on Handoff Shape (FR-17 / RE dependency):
-  ``swap(runnable, out_agent, in_agent, handoff)`` accepts an optional
-  handoff dictionary. When provided by RE, the assumed shape is:
-    handoff = {
-        "tokens": int,       # Handoff token budget allocated by RBE
-        "cost_usd": float,   # Dollar cost associated with the handoff
-        "context": Any,      # Domain-specific handoff payload
-        "summary": str,      # State summary for the replacement agent
-    }
-  The adapter incorporates this handoff directly into the graph's accumulated
-  state for the replacement agent. Budget affordability decisions are made
-  upstream by RBE/RE before ``swap()`` is called.
-
-Operations:
-  - ``build(config)`` — compiles a StateGraph with one node per agent plus
-    a supervisor node.
-  - ``run(runnable, task)`` — executes the compiled graph and yields output
-    events.
-  - ``swap(runnable, out_agent, in_agent, handoff)`` — rewrites the graph edge
-    and node registry to route future turns to the replacement agent *without*
-    restarting the run, preserving all pre-swap accumulated state (FR-18).
-  - ``capabilities()`` — reports ``mid_run_swap=True, boundary_swap=True``.
-  - ``teardown()`` — releases graph resources.
-"""
+"""Native LangGraph execution with a checkpoint at each routing and output boundary."""
 
 from __future__ import annotations
 
-from collections.abc import Generator
+from collections.abc import Generator, Hashable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
+from uuid import uuid4
 
-from oasis.adapters.base import NOT_SUPPORTED_SIGNAL, AdapterBase, AdapterCapabilities
+from langchain_core.runnables import RunnableConfig
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph import END, START, StateGraph
+from langsmith import tracing_context
+from typing_extensions import TypedDict
+
+from oasis.adapters.base import AdapterBase, AdapterCapabilities
+
+
+class GraphState(TypedDict):
+    task: str | dict[str, Any]
+    messages: list[dict[str, Any]]
+    routes: dict[str, str]
+    handoffs: dict[str, dict[str, Any]]
+    accumulated_data: list[str]
+    step_count: int
+    status: str
+    last_swap: dict[str, Any] | None
 
 
 @dataclass
 class LangGraphAgentNode:
-    """Agent node in the StateGraph."""
+    """A replaceable agent bound to a stable graph role."""
 
     name: str
     role: str
     system_prompt: str = ""
     model: str | None = None
 
-    def execute(self, state: dict[str, Any]) -> dict[str, Any]:
-        """Execute the agent node, reading accumulated state and returning state updates."""
-        step = state.get("step_count", 0)
-        messages = state.get("messages", [])
-        handoff = state.get("handoffs", {}).get(self.name, {})
-
-        handoff_context = ""
-        if handoff:
-            ctx = handoff.get("context") or handoff.get("summary") or handoff
-            handoff_context = f" [Handoff context: {ctx}]"
-
+    def execute(self, state: GraphState) -> dict[str, Any]:
+        """Provide deterministic output for standalone adapter contract checks."""
+        handoff = state["handoffs"].get(self.name)
         content = (
-            f"[{self.name}] Turn {step} output building on {len(messages)} "
-            f"prior messages.{handoff_context}"
+            f"[{self.name}] Turn {state['step_count'] + 1} output building on "
+            f"{len(state['messages'])} prior messages."
         )
-
-        return {
-            "agent": self.name,
-            "role": self.role,
-            "content": content,
-            "step": step,
-        }
+        if handoff:
+            context = handoff.get("context") or handoff.get("summary") or handoff
+            content += f" [Handoff context: {context}]"
+        return {"content": content}
 
 
 class SupervisorNode:
-    """Supervisor node in the StateGraph managing routing and conditional edges."""
+    """Route each role's allocated turns using the checkpointed active roster."""
 
-    def __init__(self, agent_roles: list[str], turns_per_role: int = 1) -> None:
-        self.agent_roles: list[str] = list(agent_roles)
-        self.turns_per_role: int = turns_per_role
-        # Maps logical role/slot -> active agent/node name (rewritten on mid-run swap)
-        self.route_table: dict[str, str] = {role: role for role in agent_roles}
-        self.role_execution_counts: dict[str, int] = {role: 0 for role in agent_roles}
+    def __init__(self, routes: dict[str, str], turns_per_role: int) -> None:
+        self.route_table = routes
+        self.agent_roles = list(routes)
+        self.turns_per_role = turns_per_role
 
-    def rewrite_route(self, out_agent: str, in_agent: str) -> bool:
-        """Rewrite graph edge routing from out_agent to in_agent in-place (FR-18)."""
-        for role, current_agent in list(self.route_table.items()):
-            if current_agent == out_agent:
-                self.route_table[role] = in_agent
-
-        return True
-
-    def next_node(self, state: dict[str, Any]) -> str:
-        """Evaluate accumulated state and determine the next node to execute."""
-        # Find next role that has remaining turns
-        for role in self.agent_roles:
-            target_agent = self.route_table.get(role, role)
-            # Count turns executed by this role/agent
-            exec_count = sum(
-                1
-                for m in state.get("messages", [])
-                if m.get("role") == role
-                or m.get("agent") in (role, target_agent)
-            )
-            if exec_count < self.turns_per_role:
-                return target_agent
-
-        return "__end__"
-
-    def execute(self, state: dict[str, Any], next_target: str) -> dict[str, Any]:
-        """Produce a supervisor routing decision event."""
-        step = state.get("step_count", 0)
-        return {
-            "agent": "supervisor",
-            "role": "supervisor",
-            "content": f"[supervisor] Step {step}: routing to '{next_target}'.",
-            "step": step,
-            "target": next_target,
+    def execute(self, state: GraphState) -> dict[str, Any]:
+        step = state["step_count"] + 1
+        role = self.agent_roles[state["step_count"] // (2 * self.turns_per_role)]
+        target = state["routes"][role]
+        message = {
+            "agent": "supervisor", "role": "supervisor", "step": step,
+            "content": f"[supervisor] Step {step}: routing to '{target}'.",
+            "target": target, "slot": role,
         }
+        return {"messages": [*state["messages"], message], "step_count": step}
+
+    @staticmethod
+    def route(state: GraphState) -> str:
+        return str(state["messages"][-1]["slot"])
 
 
-class StateGraph:
-    """StateGraph definition prior to compilation."""
+class LangGraphRun:
+    """Own one compiled graph and its private in-memory checkpoint thread.
 
-    def __init__(self, supervisor: SupervisorNode, nodes: dict[str, LangGraphAgentNode]) -> None:
-        self.supervisor = supervisor
-        self.nodes = dict(nodes)
-        self.edges: list[tuple[str, str]] = []
-        for name in self.nodes:
-            self.edges.append((name, "supervisor"))
+    The adapter resumes the same graph after each yield. Only the graph selects
+    the next node. A swap updates the active ID for a slot in that checkpoint.
+    """
 
-    def compile(self, config: dict[str, Any] | None = None) -> CompiledStateGraph:
-        """Compile the StateGraph into an executable runnable (ARCHITECTURE.md §5)."""
-        return CompiledStateGraph(
-            nodes=self.nodes,
-            supervisor=self.supervisor,
-            config=config or {},
-        )
-
-
-class CompiledStateGraph:
-    """Compiled executable StateGraph runnable with genuine mid-run swap capability (FR-18)."""
-
-    def __init__(
-        self,
-        nodes: dict[str, LangGraphAgentNode],
-        supervisor: SupervisorNode,
-        config: dict[str, Any],
-    ) -> None:
-        self.nodes: dict[str, LangGraphAgentNode] = dict(nodes)
-        self.supervisor: SupervisorNode = supervisor
-        self.config: dict[str, Any] = config
-
-        # Explicit accumulated state (FR-18: MUST survive mid-run swap intact)
-        self.state: dict[str, Any] = {
-            "messages": [],
-            "step_count": 0,
-            "handoffs": {},
-            "task": "",
-            "accumulated_data": [],
-        }
-
-        self.step_count: int = 0
-        self.is_running: bool = False
-        self.is_torn_down: bool = False
+    def __init__(self, nodes: dict[str, LangGraphAgentNode], config: dict[str, Any]) -> None:
+        self.nodes = nodes
+        self.config = config
+        self.is_running = False
+        self.is_torn_down = False
         self.swap_history: list[dict[str, Any]] = []
+        routes = {node.role: node.name for node in nodes.values()}
+        turns = int(config.get("turns_per_role", 1))
+        self.supervisor = SupervisorNode(routes, turns)
+        self.state: GraphState = {
+            "task": "", "messages": [], "routes": routes, "handoffs": {},
+            "accumulated_data": [], "step_count": 0, "status": "ready", "last_swap": None,
+        }
+        self.thread_id = str(uuid4())
+        self.run_config: RunnableConfig = {"configurable": {"thread_id": self.thread_id}}
+        self.checkpoints = InMemorySaver()
+        builder = StateGraph(GraphState)
+        builder.add_node("supervisor", self.supervisor.execute)
+        builder.add_edge(START, "supervisor")
+        # Keep user-provided role labels independent of LangGraph's reserved node names.
+        slots: dict[Hashable, str] = {role: f"slot_{index}" for index, role in enumerate(routes)}
+        builder.add_conditional_edges("supervisor", self.supervisor.route, slots)
+        for node_id in slots.values():
+            builder.add_node(node_id, self._agent_turn)
+            builder.add_conditional_edges(node_id, self._after_turn, [END, "supervisor"])
+        self.graph = builder.compile(checkpointer=self.checkpoints, interrupt_after="*")
+
+    @property
+    def step_count(self) -> int:
+        return self.state["step_count"]
+
+    @staticmethod
+    def _after_turn(state: GraphState) -> str:
+        return END if state["status"] == "completed" else "supervisor"
+
+    def _agent_turn(self, state: GraphState) -> dict[str, Any]:
+        role = state["messages"][-1]["slot"]
+        agent_id = state["routes"][role]
+        step = state["step_count"] + 1
+        complete_turn = self.config.get("complete_turn")
+        if complete_turn is None:
+            output = self.nodes[agent_id].execute(state)
+        else:
+            kwargs: dict[str, Any] = {}
+            if agent_id in state["handoffs"]:
+                kwargs["handoff"] = state["handoffs"][agent_id]
+            if self.config.get("pass_history"):
+                kwargs["history"] = [
+                    (message["role"], message["content"])
+                    for message in state["messages"] if message["agent"] != "supervisor"
+                ]
+            output = complete_turn(agent_id, **kwargs)
+        message = {**output, "agent": agent_id, "role": role, "step": step}
+        total_steps = 2 * len(state["routes"]) * self.supervisor.turns_per_role
+        return {
+            "messages": [*state["messages"], message],
+            "accumulated_data": [*state["accumulated_data"], f"data_from_{agent_id}_at_step_{step}"],
+            "step_count": step,
+            "status": "completed" if step >= total_steps else "running",
+        }
 
     def swap(
-        self,
-        out_agent: str,
-        in_agent: str,
-        handoff: dict[str, Any] | None = None,
+        self, out_agent: str, in_agent: str, handoff: dict[str, Any] | None = None,
     ) -> bool:
-        """Replace out_agent with in_agent in-place WITHOUT restarting the run (FR-18).
-
-        Pre-swap accumulated state is 100% preserved. Future graph turns route
-        to the replacement agent via updated edge routing.
-        """
-        if self.is_torn_down or out_agent not in self.supervisor.route_table.values():
+        if self.is_torn_down or out_agent not in self.state["routes"].values():
             return False
         if not in_agent.strip() or in_agent in self.nodes or in_agent == "supervisor":
             return False
-        old_node = self.nodes[out_agent]
-        self.nodes[in_agent] = LangGraphAgentNode(name=in_agent, role=old_node.role)
-
-        # In-place edge rewriting in the supervisor routing table
-        self.supervisor.rewrite_route(out_agent=out_agent, in_agent=in_agent)
-
-        # Ingest handoff payload into state for the replacement agent
+        role = self.nodes[out_agent].role
+        routes = {**self.state["routes"], role: in_agent}
+        handoffs = dict(self.state["handoffs"])
         if handoff is not None:
-            self.state.setdefault("handoffs", {})[in_agent] = handoff
-
-        # Record swap event in state and history without touching accumulated messages
-        swap_record = {
-            "out_agent": out_agent,
-            "in_agent": in_agent,
-            "handoff": handoff,
-            "at_step": self.step_count,
-            "pre_swap_message_count": len(self.state.get("messages", [])),
+            handoffs[in_agent] = handoff
+        record = {
+            "out_agent": out_agent, "in_agent": in_agent, "handoff": handoff,
+            "at_step": self.step_count, "pre_swap_message_count": len(self.state["messages"]),
         }
-        self.swap_history.append(swap_record)
-        self.state["last_swap"] = swap_record
-
+        updates = {"routes": routes, "handoffs": handoffs, "last_swap": record}
+        if self.step_count:
+            with tracing_context(enabled=False):
+                self.graph.update_state(self.run_config, updates)
+                self.state = cast(GraphState, self.graph.get_state(self.run_config).values)
+        else:
+            self.state.update({"routes": routes, "handoffs": handoffs, "last_swap": record})
+        self.nodes[in_agent] = LangGraphAgentNode(name=in_agent, role=role)
+        self.supervisor.route_table = self.state["routes"]
+        self.swap_history.append(record)
         return True
 
     def stream(
-        self,
-        task: str | dict[str, Any],
-        max_steps: int = 20,
+        self, task: str | dict[str, Any], max_steps: int = 20,
     ) -> Generator[dict[str, Any], None, None]:
-        """Execute the compiled graph turn-by-turn, yielding output events."""
-        if self.is_torn_down:
-            raise RuntimeError("Cannot execute a torn down CompiledStateGraph")
-
-        # Initialize task context if this is the start of a run
-        if not self.is_running:
-            self.is_running = True
-            self.state["task"] = task
-            self.state["status"] = "running"
-
-        while self.step_count < max_steps:
-            # 1. Determine next node from supervisor
-            next_target = self.supervisor.next_node(self.state)
-            if next_target == "__end__":
-                self.state["status"] = "completed"
-                break
-
-            # 2. Supervisor step
-            self.step_count += 1
-            self.state["step_count"] = self.step_count
-            sup_event = self.supervisor.execute(self.state, next_target)
-            self.state["messages"].append(sup_event)
-            yield {
-                "agent": "supervisor",
-                "node": "supervisor",
-                "content": sup_event["content"],
-                "state": dict(self.state),
-                "step": self.step_count,
-            }
-
-            # 3. Agent step
-            self.step_count += 1
-            self.state["step_count"] = self.step_count
-
-            # Lookup node from current nodes table (reflects mid-run swaps!)
-            target_node = self.nodes.get(next_target)
-            if target_node is None:
-                # Fallback if dynamically routed to a new agent name
-                target_node = LangGraphAgentNode(name=next_target, role=next_target)
-                self.nodes[next_target] = target_node
-
-            complete_turn = self.config.get("complete_turn")
-            if complete_turn is None:
-                agent_event = target_node.execute(self.state)
-            else:
-                handoff = self.state["handoffs"].get(target_node.name)
-                turn = complete_turn(target_node.name, handoff=handoff) if handoff else complete_turn(target_node.name)
-                agent_event = {
-                    "agent": target_node.name,
-                    "role": target_node.role,
-                    "step": self.step_count,
-                    **turn,
-                }
-            self.state["messages"].append(agent_event)
-            self.state["accumulated_data"].append(f"data_from_{target_node.name}_at_step_{self.step_count}")
-
-            yield {
-                **agent_event,
-                "node": target_node.name,
-                "state": dict(self.state),
-                "step": self.step_count,
-            }
-
-        self.is_running = False
+        if self.is_torn_down or self.is_running:
+            raise RuntimeError("Graph is already running or torn down")
+        if self.state["status"] == "completed" or self.supervisor.turns_per_role <= 0:
+            return
+        self.is_running = True
+        try:
+            initial: GraphState | None = None
+            if self.step_count == 0:
+                self.state.update({"task": task, "status": "running"})
+                initial = self.state
+            while self.step_count < max_steps and not self.is_torn_down:
+                # Keep the tracing context local to each next() call, which can
+                # run on a different executor thread on every resume.
+                with tracing_context(enabled=False):
+                    self.graph.invoke(initial, self.run_config, durability="sync")
+                    snapshot = self.graph.get_state(self.run_config)
+                initial = None
+                self.state = cast(GraphState, snapshot.values)
+                message = self.state["messages"][-1]
+                yield {**message, "node": message["agent"], "state": dict(self.state)}
+                if not snapshot.next:
+                    break
+        finally:
+            self.is_running = False
 
     def teardown(self) -> None:
-        """Release graph resources."""
         self.is_torn_down = True
         self.is_running = False
+        self.checkpoints.delete_thread(self.thread_id)
+
+
+# Preserve the original adapter import for clients inspecting the run handle.
+CompiledStateGraph = LangGraphRun
 
 
 class LangGraphAdapter(AdapterBase):
-    """LangGraph adapter — deep integration with mid-run swap (ADR-008, FR-18)."""
+    """Build and supervise one native LangGraph per OASIS run."""
 
     def __init__(self) -> None:
-        self._active_runnables: list[CompiledStateGraph] = []
+        self._active_runnables: list[LangGraphRun] = []
 
-    def build(self, config: dict[str, Any]) -> CompiledStateGraph:
-        """Compile a StateGraph from the OASIS team configuration.
-
-        ARCHITECTURE.md §5: 'build(config) returns a runnable'
-        Constructs one node per agent role plus a supervisor node.
-
-        Parameters
-        ----------
-        config:
-            Team configuration dict (roles, topology, model assignments).
-
-        Returns
-        -------
-        CompiledStateGraph
-            The compiled, executable runnable graph.
-        """
+    def build(self, config: dict[str, Any]) -> LangGraphRun:
         raw_roles = config.get("roles") or config.get("agents") or ["agent_1", "agent_2"]
-        roles: list[str] = []
         nodes: dict[str, LangGraphAgentNode] = {}
-
-        for r in raw_roles:
-            if isinstance(r, dict):
-                role_name = r.get("role") or r.get("name", "unknown_role")
-                node_name = r.get("name") or role_name
-                sys_msg = r.get("system_message", f"Role: {role_name}")
-                model = r.get("model")
-            else:
-                role_name = str(r)
-                node_name = role_name
-                sys_msg = f"Role: {role_name}"
-                model = config.get("model")
-
-            roles.append(role_name)
-            nodes[node_name] = LangGraphAgentNode(
-                name=node_name,
-                role=role_name,
-                system_prompt=sys_msg,
-                model=model,
+        roles: set[str] = set()
+        for entry in raw_roles:
+            spec = entry if isinstance(entry, dict) else {"role": str(entry)}
+            role = spec.get("role") or spec.get("name", "unknown_role")
+            name = spec.get("name") or role
+            if role in roles or name in nodes or name == "supervisor":
+                raise ValueError("Each role and agent ID must be unique and supervisor is reserved")
+            roles.add(role)
+            nodes[name] = LangGraphAgentNode(
+                name=name, role=role, system_prompt=spec.get("system_message", f"Role: {role}"),
+                model=spec.get("model", config.get("model")),
             )
-
-        turns_per_role = int(config.get("turns_per_role", 1))
-        supervisor = SupervisorNode(agent_roles=roles, turns_per_role=turns_per_role)
-        supervisor.route_table = {node.role: node.name for node in nodes.values()}
-        state_graph = StateGraph(supervisor=supervisor, nodes=nodes)
-        runnable = state_graph.compile(config=config)
-
+        runnable = LangGraphRun(nodes, config)
         self._active_runnables.append(runnable)
         return runnable
 
     def run(
-        self,
-        runnable: Any,
-        task: str | dict[str, Any],
+        self, runnable: Any, task: str | dict[str, Any],
     ) -> Generator[dict[str, Any], None, None]:
-        """Execute the compiled graph and yield output events per node execution.
-
-        ARCHITECTURE.md §5: 'run(runnable, task) yields output events'
-
-        Parameters
-        ----------
-        runnable:
-            The CompiledStateGraph returned by :meth:`build`.
-        task:
-            The task statement string or dict.
-
-        Yields
-        ------
-        dict[str, Any]
-            Output event dicts containing at minimum ``{"agent": str, "content": str}``.
-        """
-        if runnable is None or not isinstance(runnable, CompiledStateGraph):
-            raise ValueError(f"Expected CompiledStateGraph, got {type(runnable)}")
-
-        max_steps = int(runnable.config.get("max_steps", 20))
-        yield from runnable.stream(task=task, max_steps=max_steps)
+        if not isinstance(runnable, LangGraphRun):
+            raise TypeError(f"Expected LangGraphRun, got {type(runnable)}")
+        yield from runnable.stream(task, max_steps=int(runnable.config.get("max_steps", 20)))
 
     def swap(
-        self,
-        runnable: Any,
-        out_agent: str,
-        in_agent: str,
-        handoff: dict[str, Any] | None = None,
+        self, runnable: Any, out_agent: str, in_agent: str, handoff: dict[str, Any] | None = None,
     ) -> bool:
-        """Replace a node's underlying agent WITHOUT restarting the run (FR-18).
-
-        ARCHITECTURE.md §5: 'swap(runnable, out_agent, in_agent, handoff) returns success or a not-supported signal'
-
-        Rewrites the graph edge and node registry in-place so future turns route
-        to the replacement agent. The accumulated state is preserved intact.
-        """
-        if runnable is None or not isinstance(runnable, CompiledStateGraph):
-            return NOT_SUPPORTED_SIGNAL
-
-        if runnable.is_torn_down:
-            return NOT_SUPPORTED_SIGNAL
-
-        return runnable.swap(out_agent=out_agent, in_agent=in_agent, handoff=handoff)
+        if not isinstance(runnable, LangGraphRun):
+            return False
+        return runnable.swap(out_agent, in_agent, handoff)
 
     def capabilities(self) -> AdapterCapabilities:
-        """Truthfully declare that LangGraph supports full mid-run swap (ADR-008).
-
-        ARCHITECTURE.md §5: 'capabilities() declares whether mid-run swap is available'
-        """
         return AdapterCapabilities(mid_run_swap=True, boundary_swap=True)
 
     def teardown(self) -> None:
-        """Release graph resources."""
         for runnable in self._active_runnables:
             runnable.teardown()
         self._active_runnables.clear()
 
 
 __all__ = [
-    "CompiledStateGraph",
-    "LangGraphAdapter",
-    "LangGraphAgentNode",
-    "StateGraph",
-    "SupervisorNode",
+    "CompiledStateGraph", "LangGraphAdapter", "LangGraphAgentNode", "LangGraphRun", "StateGraph", "SupervisorNode",
 ]
