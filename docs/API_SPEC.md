@@ -84,7 +84,7 @@ POST /v1/runs — start a run. Returns immediately with 202.
 
 For a single `tce_rbe` run, set `use_memory` to true to request a lookup before sizing. The default keeps the comparison independent of stored configurations. The runner excludes the current task and run. A miss records the proposed size and all three weighted contributions before budget reduction. A hit uses the stored roles and fresh agents. The runner records the memory ID and similarity and applies budget reduction without calling an estimator. The `full` arm requires memory lookup. The LangGraph path runs monitoring and automatic replacement. A confirmed swap commits both agent records and the replacement event together. The incoming agent's first complete window updates `quality_after` once. For authored support-triage tasks with a stored reference, the runner evaluates the final output by normalized exact match. A completed, compliant live run with qualifying quality stores the active configuration in memory. Missing references leave quality null. AutoGen confirms replacements at a task boundary.
 
-Select `monitor_only` explicitly to score productive outputs on the fixed team. The run stores each layer independently and records the combined observation in `monitor_scored`. A sustained breach records `flag_agent`. The arm keeps the original agents and schedule. A declared L3 verifier requires a registered implementation. Missing required evidence stops monitoring before the window advances.
+Select `monitor_only` explicitly to score productive outputs on the fixed team. The run stores each layer independently and records the combined observation in `monitor_scored`. A sustained breach records `flag_agent`. The arm keeps the original agents and schedule. A task without a verifier has no L3 score. A missing implementation or unavailable result produces a null L3 composite and a reason. Missing or invalid required evidence stops monitoring before the window advances.
 
 A memory-enabled run can supply `memory_scope` with a `session_id`, zero-based `position` and `condition` of `warm` or `cold`. The optional `task_order` fixes the entire permutation. `forbidden_task_ids` and `forbidden_run_ids` exclude further sources. Standalone runs default to a private session at position zero. A preview can set `memory_run_id` to use an existing run’s scope for the same task. Benchmark jobs default to `memory_condition: cold`. Warm jobs process positions in order and isolate each seed and arm.
 
@@ -122,7 +122,7 @@ Each `score_computed` event represents one output and layer. A replacement uses 
 
 ```
 event: score_computed
-data: {"run_id":"r1","score_id":"s1","output_id":"o1","layer":"l3_verifier","composite":0.75,"details_json":{"passed":3,"failed":1}}
+data: {"run_id":"r1","score_id":"s1","output_id":"o1","layer":"l3_verifier","composite":null,"rubric_version":null,"details_json":{"task_id":"t1","verifier":"pytest","version":null,"applicable":true,"valid":false,"outcome":"unavailable","reason":"No verifier is registered for the declared task."}}
 
 event: replacement_denied
 data: {"run_id":"r1","event_id":"e1","output_id":"o1","step":3,"out_agent_id":"a1","in_agent_id":null,"outcome":"denied_budget","decision":"replacement_denied_budget","reason":"budget","template_id":"accurate_slow","swap_mode":null,"handoff_tokens":8200,"justification":"Handoff would exceed the token budget by 5100."}

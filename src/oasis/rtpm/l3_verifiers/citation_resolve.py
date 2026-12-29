@@ -7,7 +7,6 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Any
 
-import ulid
 from pydantic import BaseModel, ConfigDict, Field
 
 from oasis.bench.models import CONTEXT_MARKER, CitationResolveSpec
@@ -16,9 +15,14 @@ from oasis.rtpm.l3_verifiers.citation_records import (
     RecordedResponse,
     canonical_reference,
 )
+from oasis.rtpm.l3_verifiers.evidence import (
+    CITATION_VERSION,
+    CitationEvidence,
+    CitationOutcome,
+)
 from oasis.rtpm.scores import ScoreRecord
 
-VERSION = "citation-resolve-v1"
+VERSION = CITATION_VERSION
 
 
 def _key(value: str) -> str:
@@ -158,7 +162,7 @@ def _resolve(value: str, task: TaskRecord, evidence: Evidence) -> dict[str, Any]
     }
 
 
-def _evaluate(task: TaskRecord, text: str, details: dict[str, Any]) -> tuple[str, str]:
+def _evaluate(task: TaskRecord, text: str, details: dict[str, Any]) -> tuple[CitationOutcome, str]:
     try:
         evidence = _load(task)
     except (ValueError, TypeError, KeyError):
@@ -180,12 +184,13 @@ def _evaluate(task: TaskRecord, text: str, details: dict[str, Any]) -> tuple[str
     )
     if not citations:
         return "missing", "No explicit citation was supplied"
-    for outcome, reason in (
+    failures: tuple[tuple[CitationOutcome, str], ...] = (
         ("fabricated", "A citation is absent from the supplied context or is malformed"),
         ("not_found", "A recorded response reports a missing resource"),
         ("unreachable", "A recorded response reports a transport or service failure"),
         ("offline_miss", "No recorded response exists for an external citation"),
-    ):
+    )
+    for outcome, reason in failures:
         if any(item["resolution"] == outcome for item in resolved):
             return outcome, reason
     if any(item["supports"] is False for item in resolved):
@@ -200,15 +205,11 @@ def _evaluate(task: TaskRecord, text: str, details: dict[str, Any]) -> tuple[str
 def verify_citations(task: TaskRecord, output: AgentOutputRecord) -> ScoreRecord:
     """Store the raw citation decisions independently of the other score layers."""
     details: dict[str, Any] = {
-        "verifier": "citation_resolve", "version": VERSION, "task_id": task.task_id,
         "citation_present": None, "citations": [], "answer_matches": None, "all_resolved": None,
         "support_complete": None, "required_ids": [], "missing_ids": [],
     }
     outcome, reason = _evaluate(task, output.content, details)
     valid = outcome not in {"unreachable", "offline_miss", "invalid_reference", "unsupported"}
-    details.update(outcome=outcome, valid=valid, reason=reason)
-    return ScoreRecord(
-        score_id=str(ulid.ULID()), output_id=output.output_id, layer="l3_verifier",
-        rubric_version=VERSION, composite=float(outcome == "supported") if valid else None,
-        details_json=details,
-    )
+    return CitationEvidence(
+        task_id=task.task_id, outcome=outcome, reason=reason, valid=valid, **details,
+    ).record(output.output_id)

@@ -154,6 +154,16 @@ async def test_declared_verifier_requires_evidence(db: Database, tmp_path: Path,
     observations = [json.loads(row.inputs_json) for row in history if row.decision == "monitor_scored"]
     if not configured:
         assert run.status == "failed" and history[-1].decision == "verifier_unavailable"
+        saved = Database(db.db_path)
+        layers = {r.layer: r for r in saved.get_scores_for_run(run.run_id)}
+        assert set(layers) == {"l1_embed", "l2_judge", "l3_verifier"}
+        unavailable = layers["l3_verifier"]
+        assert unavailable.composite is None and unavailable.details_json is not None
+        assert unavailable.details_json["outcome"] == "unavailable"
+        assert unavailable.details_json["applicable"] and not unavailable.details_json["valid"]
+        assert unavailable.details_json["verifier"] == "fixture"
+        assert unavailable.details_json["reason"] and unavailable.rubric_version is None
+        assert json.loads(history[-1].inputs_json)["score_id"] == unavailable.score_id
         assert not observations
         return
     assert run.status == "completed"
@@ -161,6 +171,10 @@ async def test_declared_verifier_requires_evidence(db: Database, tmp_path: Path,
     rows = db.get_scores_for_output(first.output_id)
     assert {row.layer for row in rows} == {"l1_embed", "l2_judge", "l3_verifier"}
     assert observations[0]["composite"] == pytest.approx(0.4)
+    assert observations[0]["l3_applicable"] is True
+    custom = next(row for row in rows if row.layer == "l3_verifier")
+    assert custom.details_json is not None and custom.details_json["fixture"] == "pass"
+    assert custom.details_json["raw_grade"] == 0.6
     assert len(observations) == 3
 
 
@@ -193,6 +207,9 @@ async def test_audit_replay_and_baseline_isolation(db: Database, tmp_path: Path)
     assert (tmp_path / "runs.jsonl").read_bytes() == original
     for run in (live, replay):
         assert run.status == "completed" and run.total_calls == 4
+        observations = [json.loads(row.inputs_json) for row in db.get_decisions(run.run_id)
+                        if row.decision == "monitor_scored"]
+        assert observations and all(item["l3_applicable"] is False for item in observations)
         outputs = db.get_agent_outputs(run.run_id)
         assert len(outputs) == 3
         (audit,) = [json.loads(row.inputs_json) for row in db.get_decisions(run.run_id)
@@ -357,3 +374,98 @@ async def test_citation_verification_in_runner(
     decisions = [r.decision for r in saved.get_decisions(run.run_id)]
     assert ("monitor_scored" in decisions) is (grade is not None)
     assert ("verifier_abstained" in decisions) is (grade is None)
+
+
+@pytest.mark.asyncio
+async def test_verifier_failure_preserves_unavailable_evidence(
+    db: Database, tmp_path: Path,
+) -> None:
+    task = task_for(db, "fixture")
+
+    def failing_verifier(task: TaskRecord, output: AgentOutputRecord) -> ScoreRecord:
+        raise RuntimeError("provider unavailable")
+
+    runner = BenchmarkRunner(
+        db=db, fake_llm=Script([0.8]), cache_dir=tmp_path, verifiers={"fixture": failing_verifier},
+    )
+    run = await runner.run_task(task, arm="monitor_only", seed=1)
+    assert run.status == "failed"
+    saved = Database(db.db_path)
+    layers = {row.layer: row for row in saved.get_scores_for_run(run.run_id)}
+    assert layers["l1_embed"].composite == 0.8
+    evidence = layers["l3_verifier"]
+    assert evidence.composite is None and evidence.details_json is not None
+    assert evidence.details_json["outcome"] == "unavailable"
+    assert "RuntimeError" in evidence.details_json["reason"]
+    decisions = [row.decision for row in saved.get_decisions(run.run_id)]
+    assert decisions[-1] == "verifier_unavailable" and "monitor_scored" not in decisions
+
+
+@pytest.mark.asyncio
+async def test_contradictory_verifier_grade_cannot_enter_window(
+    db: Database, tmp_path: Path,
+) -> None:
+    from dataclasses import replace
+
+    from oasis.rtpm.l3_verifiers.numeric_consistency import verify_numeric_consistency
+
+    task = TaskRecord(
+        task_id="numbers", domain="quant_analysis", source="gsm8k", split="eval",
+        statement="Triage the checkout outage", verifier_type="numeric_consistency",
+        verifier_spec={"expected_value": 0.8, "tolerance": 0}, reference_answer="#### 0.8",
+    )
+    db.insert_task(task)
+
+    def invalid(task: TaskRecord, output: AgentOutputRecord) -> ScoreRecord:
+        return replace(verify_numeric_consistency(task, output), composite=0.0)
+
+    runner = BenchmarkRunner(
+        db=db, fake_llm=Script([0.8]), cache_dir=tmp_path, verifiers={"numeric_consistency": invalid},
+    )
+    run = await runner.run_task(task, arm="monitor_only", seed=1)
+    assert run.status == "failed"
+    assert [r.layer for r in db.get_scores_for_run(run.run_id)] == ["l1_embed"]
+    decisions = [row.decision for row in db.get_decisions(run.run_id)]
+    assert decisions[-1] == "verifier_invalid" and "monitor_scored" not in decisions
+
+
+@pytest.mark.asyncio
+async def test_l3_replay_preserves_raw_results_and_three_layers(
+    db: Database, tmp_path: Path,
+) -> None:
+    task = TaskRecord(
+        task_id="replay-numeric", domain="quant_analysis", source="gsm8k", split="eval",
+        statement="Triage the checkout outage", verifier_type="numeric_consistency",
+        verifier_spec={"expected_value": 0.2, "tolerance": 0}, reference_answer="#### 0.2",
+    )
+    db.insert_task(task)
+    live = await BenchmarkRunner(db=db, fake_llm=Script([0.2] * 3), cache_dir=tmp_path).run_task(
+        task, arm="monitor_only", seed=1,
+    )
+    original = (tmp_path / "runs.jsonl").read_bytes()
+    replay = await BenchmarkRunner(db=db, mode="replay", cache_dir=tmp_path).run_task(
+        task, arm="monitor_only", seed=1,
+    )
+    assert (tmp_path / "runs.jsonl").read_bytes() == original
+    saved = Database(db.db_path)
+    results = []
+    for run in (live, replay):
+        assert run.status == "completed"
+        assert run.total_calls == 6 and run.supervision_tokens > 0
+        outputs = saved.get_agent_outputs(run.run_id)
+        evidence = []
+        for output in outputs:
+            rows = saved.get_scores_for_output(output.output_id)
+            layers = {r.layer: r for r in rows}
+            assert len(rows) == 3 and set(layers) == {"l1_embed", "l2_judge", "l3_verifier"}
+            assert layers["l1_embed"].relevance == 0.2
+            assert layers["l2_judge"].composite == pytest.approx(0.4)
+            assert layers["l3_verifier"].composite == 1.0
+            assert layers["l3_verifier"].cost_usd == 0
+            evidence.append(layers["l3_verifier"].details_json)
+        observations = [json.loads(d.inputs_json) for d in saved.get_decisions(run.run_id)
+                        if d.decision == "monitor_scored"]
+        assert len(observations) == len(outputs) == 3
+        assert all(item["composite"] == pytest.approx((0.2 + 0.4 + 1.0) / 3) for item in observations)
+        results.append(evidence)
+    assert results[0] == results[1]

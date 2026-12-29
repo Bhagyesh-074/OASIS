@@ -11,12 +11,11 @@ from fractions import Fraction
 from itertools import pairwise
 from typing import Any, Literal
 
-import ulid
-
 from oasis.db.models import AgentOutputRecord, TaskRecord
+from oasis.rtpm.l3_verifiers.evidence import NUMERIC_VERSION, NumericEvidence
 from oasis.rtpm.scores import ScoreRecord
 
-VERSION = "numeric-consistency-v1"
+VERSION = NUMERIC_VERSION
 Outcome = Literal["correct", "wrong", "malformed", "ambiguous", "unsupported", "abstained", "invalid_reference"]
 
 # The frozen GSM8K specs encode the target and tolerance, but omit the answer unit.
@@ -303,7 +302,6 @@ def _check(task: TaskRecord, text: str, evidence: dict[str, Any]) -> tuple[Outco
 def verify_numeric_consistency(task: TaskRecord, output: AgentOutputRecord) -> ScoreRecord:
     """Keep answer agreement, arithmetic checks and abstentions independently auditable."""
     evidence: dict[str, Any] = {
-        "verifier": "numeric_consistency", "version": VERSION, "task_id": task.task_id,
         "expected_value": None, "tolerance": None, "expected_unit": None,
         "extracted_value": None, "answer_unit": None, "absolute_error": None,
         "matches_expected": None, "arithmetic_consistent": None,
@@ -311,9 +309,6 @@ def verify_numeric_consistency(task: TaskRecord, output: AgentOutputRecord) -> S
     }
     outcome, reason = _check(task, output.content, evidence)
     valid = outcome in ("correct", "wrong")
-    evidence.update(outcome=outcome, valid=valid, reason=reason)
-    return ScoreRecord(
-        score_id=str(ulid.ULID()), output_id=output.output_id, layer="l3_verifier",
-        rubric_version=VERSION, composite=float(outcome == "correct") if valid else None,
-        details_json=evidence,
-    )
+    return NumericEvidence(
+        task_id=task.task_id, outcome=outcome, reason=reason, valid=valid, **evidence,
+    ).record(output.output_id)
