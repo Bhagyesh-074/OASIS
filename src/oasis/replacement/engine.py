@@ -700,6 +700,16 @@ class ReplacementEngine:
         )
         if swap_mode == "immediate":
             self._activate(effective_slot, candidate_in_agent, choice.template_id)
+        else:
+            # Teardown must see the persisted request even if the decision write fails.
+            self._pending_by_slot[effective_slot] = _PendingBoundarySwap(
+                role_slot=effective_slot,
+                template_id=choice.template_id,
+                out_agent_id=out_agent_id,
+                in_agent_id=candidate_in_agent,
+                event_id=event.event_id,
+                window_size=flag_event.window_size,
+            )
         self._decision_log.record(
             component="RE",
             decision="replace_agent" if swap_mode == "immediate" else "replacement_pending",
@@ -726,15 +736,6 @@ class ReplacementEngine:
         if swap_mode == "immediate":
             self._rolling_window.reset(out_agent_id)
             self._active_post_swap[candidate_in_agent] = _PostSwapTracker(
-                event_id=event.event_id,
-                window_size=flag_event.window_size,
-            )
-        else:
-            self._pending_by_slot[effective_slot] = _PendingBoundarySwap(
-                role_slot=effective_slot,
-                template_id=choice.template_id,
-                out_agent_id=out_agent_id,
-                in_agent_id=candidate_in_agent,
                 event_id=event.event_id,
                 window_size=flag_event.window_size,
             )

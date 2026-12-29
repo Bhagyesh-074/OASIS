@@ -244,13 +244,14 @@ class TestReplacementIntegration:
         assert xai_sink.records[-1].component == "RE"
         assert xai_sink.records[-1].decision == "replacement_already_pending"
 
-        # Trigger boundary in adapter + invoke confirm_boundary_swap
-        applied = ag_runnable.trigger_boundary()
-        assert len(applied) == 1
-        assert applied[0]["in_agent"] == ag_ev.in_agent_id
-        ag_engine.confirm_boundary_swap("worker", ag_ev.in_agent_id)
+        # Ending before the next boundary must release the slot exactly once.
+        scores = rw.window_scores("worker")
+        ag_engine.expire_pending_swaps()
+        ag_adapter.teardown()
+        ag_engine.expire_pending_swaps()
         assert ag_engine.pending_slots == set()
-        assert ag_engine.swaps_done == 1
-        assert ag_sink.get(ag_ev.event_id).outcome == "executed"
-        assert rw.window_scores("worker") == []
+        assert ag_engine.swaps_done == 0
+        assert ag_sink.get(ag_ev.event_id).outcome == "cancelled"
+        assert rw.window_scores("worker") == scores
+        assert sum(row.decision == "replacement_cancelled" for row in xai_sink.records) == 1
         assert_all_justified(xai_sink.records)

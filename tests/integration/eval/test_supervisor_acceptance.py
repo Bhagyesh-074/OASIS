@@ -351,6 +351,28 @@ async def test_native_ag2_boundary_lifecycle(
         assert "Handoff:" in prompt and all(answer in prompt for answer in ANSWERS[:index])
 
 
+@pytest.mark.asyncio
+async def test_native_ag2_failed_queue_decision_expires_pending_request(
+    tmp_path: Path, triage_case: tuple[Database, TaskRecord],
+) -> None:
+    db, task = triage_case
+    with db.get_connection() as conn:
+        conn.execute("""CREATE TRIGGER reject_queue BEFORE INSERT ON decision_log
+                        WHEN NEW.decision = 'replacement_pending'
+                        BEGIN SELECT RAISE(ABORT, 'test failure'); END""")
+    runner = BenchmarkRunner(db=db, fake_llm=TriageLLM(), cache_dir=tmp_path / "calls")
+    run = await runner.run_task(task, arm="full", framework="autogen")
+    saved = Database(db.db_path)
+    assert run.status == "failed" and run.status_detail == "execution_error: IntegrityError"
+    assert run.total_calls == 6
+    (event,) = saved.get_replacement_events(run.run_id)
+    assert event.outcome == "cancelled" and event.in_agent_id is None
+    (original,) = saved.get_agent_instances(run.run_id)
+    assert original.active_to_step is None
+    decisions = [row.decision for row in saved.get_decisions(run.run_id)]
+    assert decisions.count("replacement_cancelled") == 1 and "replace_agent" not in decisions
+
+
 def test_full_supervisor_support_triage(
     triage_run: tuple[Database, RunRecord, TriageLLM], tmp_path: Path,
 ) -> None:
