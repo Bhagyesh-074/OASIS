@@ -48,7 +48,7 @@ Each full window of consecutive scores strictly below threshold starts a breach 
 
 The runner writes events to storage before publishing them to subscribers. Each automated decision carries its inputs, component and human-readable justification.
 
-On normal completion, evaluate final quality independently. On every exit, tear down any acquired adapter once, record cleanup failures and reconcile totals. Only a qualifying completed run may seed CM. Under the terminal lock, resolve cancellation, record the memory decision, seal the log and commit the terminal result with any eligible memory write. Publish `run_completed` after commit. A teardown failure prevents successful completion.
+On normal completion, evaluate final quality independently under the [final scoring policy](FINAL_SCORING.md). On every exit, tear down any acquired adapter once, record cleanup failures and reconcile totals. Only a qualifying completed run may seed CM. Under the terminal lock, resolve cancellation, record the memory decision, seal the log and commit the terminal result with any eligible memory write. Publish `run_completed` after commit. A teardown failure prevents successful completion.
 
 ## Identity contract
 

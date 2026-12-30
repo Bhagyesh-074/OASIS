@@ -490,6 +490,11 @@ class AdmissionController:
 
         model_before = str(call_data.get("model", ""))
         model_after = model_before
+        if call_data.get("operation") == "final_judge" and verdict in (
+            AdmissionVerdict.DOWNGRADE, AdmissionVerdict.TRUNCATE,
+        ):
+            verdict = AdmissionVerdict.HALT
+            justification = "Final scoring requires the pinned model and complete evaluation input."
         if verdict == AdmissionVerdict.DOWNGRADE:
             from oasis.gateway.litellm_hooks import is_pinned_model
 
