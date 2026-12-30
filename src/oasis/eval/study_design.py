@@ -103,3 +103,15 @@ class Design(BaseModel):
 
 def load_design() -> Design:
     return Design.model_validate(yaml.safe_load(DESIGN_PATH.read_text(encoding="utf8")))
+
+
+DESIGN = load_design()
+ARMS = {**DESIGN.factorial, **DESIGN.controls}
+DEFAULT_MATRIX_ARMS = tuple(DESIGN.factorial)
+
+
+def validate_framework(arm: str, framework: str) -> None:
+    if arm == "captainagent" and framework != "autogen":
+        raise NotImplementedError("CaptainAgent requires the native AutoGen framework")
+    if framework not in ("langgraph", "autogen"):
+        raise NotImplementedError(f"The {arm} arm requires LangGraph or AutoGen")

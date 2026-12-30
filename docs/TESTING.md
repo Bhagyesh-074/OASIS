@@ -21,7 +21,7 @@ Judge validation uses the [frozen r3 protocol](JUDGE_VALIDATION.md). Netra Alle 
 
 Detection-recall validity. Recall is always reported per failure type and severity, never aggregated alone, and the three-layer breakdown shows which layer caught what. The expected and honest finding is that topical drift is caught almost perfectly by L1 while subtle numeric perturbation and fabricated citations are caught only by L2 or L3 — which is precisely the argument for why the original cosine-only design was insufficient. A drift-only detector and a random-flag detector are run as reference points so the reader can see how much the layered design actually adds.
 
-Ablation integrity. The [comparison design](EXPERIMENT_DESIGN.md) defines eight factorial cells and separate controls. Run `uv run --offline --frozen python -m pytest -q tests/invariant/eval/test_study_design.py` to verify the registry, references, population and interaction contrasts. Step 39 checks the actual run events against these definitions. For example, `rbe_only` must produce zero replacement events and `monitor_only` must produce zero budget reductions or replacements.
+Ablation integrity. The [comparison design](EXPERIMENT_DESIGN.md) defines eight factorial cells and separate controls. Run `uv run --offline --frozen python -m pytest -q tests/invariant/eval/test_study_design.py` to verify the registry, references, population and interaction contrasts. Run `uv run --offline --frozen python -m pytest -q tests/integration/eval/test_mechanism_conditions.py` to exercise the 12 conditions on a common task, verify separate planner accounting and check CaptainAgent replay and budget denial. The runner audits completed study cells before final scoring and memory writes. For example, `rbe_only` must produce zero replacement events and `monitor_only` must produce zero budget reductions or replacements.
 
 Statistical protocol. Three seeds minimum per cell, medians with 10,000-resample bootstrap 95% CIs, paired Wilcoxon signed-rank across tasks against the named reference arm, effect sizes (rank-biserial) alongside p-values, and Holm correction across the family of arm comparisons. Failed runs are re-run and the re-run count is reported; runs are never dropped silently.
 
@@ -169,7 +169,7 @@ FakeLLM charges $0.00001 per token. The local handoff reserves 128 tokens and $0
 
 ### SQLite checks
 
-The test reopens the database and verifies one completed, compliant run. Six outputs and nine separate score rows link to the correct agent and call IDs. The nine admissions match the nine calls. The 32 decisions include the flag, request, grant, application and follow-up. One replacement links the outgoing agent to the successor in the same slot. The final decision links one memory entry to the source task, active configuration, final quality and cost. Retrying finalization leaves the same entry.
+The test reopens the database and verifies one completed, compliant run. Six outputs and nine separate score rows link to the correct agent and call IDs. The nine admissions match the nine calls. The 33 decisions include the preflight fit, flag, request, grant, application and follow-up. One replacement links the outgoing agent to the successor in the same slot. The final decision links one memory entry to the source task, active configuration, final quality and cost. Retrying finalization leaves the same entry.
 
 ### Alternate outcomes
 

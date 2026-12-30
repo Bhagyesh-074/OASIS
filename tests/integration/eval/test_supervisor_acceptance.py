@@ -587,7 +587,8 @@ def test_full_supervisor_support_triage(
     assert len({row.score_id for row in scores}) == len(scores)
     assert len({row.output_id for row in outputs}) == len(outputs)
     assert {row.output_id for row in scores} == {row.output_id for row in outputs}
-    assert len(history) == 32
+    assert len(history) == 33
+    assert [row.decision for row in history].count("preflight_fit") == 1
     productive = [call for call in calls if call["purpose"] == "productive"]
     judges = [call for call in calls if call["purpose"] == "supervision"]
     assert [call["call_id"] for call in productive] == [row.call_id for row in outputs]

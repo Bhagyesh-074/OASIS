@@ -8,11 +8,13 @@ import json
 import subprocess
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Literal
 
 from oasis.db.models import Database
 from oasis.eval.manifest import REPO_ROOT, capture_environment
-from oasis.eval.runner import DEFAULT_MATRIX_ARMS, BenchmarkRunner
+from oasis.eval.runner import BenchmarkRunner
 from oasis.eval.stats import compute_metrics_summary
+from oasis.eval.study_design import ARMS, DEFAULT_MATRIX_ARMS
 
 
 def build_result_manifest(
@@ -65,6 +67,8 @@ async def run_reproduction(
     arms: Sequence[str] = DEFAULT_MATRIX_ARMS,
     seeds: Sequence[int] = (1, 2, 3),
     max_tasks: int | None = None,
+    framework: str = "langgraph",
+    estimator: Literal["heuristic", "llm_planner"] = "heuristic",
 ) -> None:
     """Execute a selected ablation matrix using only ingested evaluation tasks."""
     if max_tasks is not None and max_tasks < 1:
@@ -106,6 +110,7 @@ async def run_reproduction(
         arms=arms,
         seeds=seeds,
         job_id=job_id,
+        framework=framework, estimator=estimator,
     )
     print(f"Matrix execution completed: {len(runs)} run(s) recorded.")
 
@@ -151,6 +156,7 @@ async def run_reproduction(
             for agent in db.get_agent_instances(run.run_id)
         ],
     )
+    manifest.update(framework=framework, estimator=estimator)
     summary_file.write_text(
         json.dumps(summary, indent=2, allow_nan=False),
         encoding="utf-8",
@@ -176,16 +182,12 @@ def main() -> None:
     reproduce_parser.add_argument("--job-id", type=str, default="ablation-v3")
     reproduce_parser.add_argument("--mode", choices=["replay", "live"], default="replay")
     reproduce_parser.add_argument("--output-dir", type=str, default="artifacts/results")
+    reproduce_parser.add_argument("--framework", choices=["langgraph", "autogen"], default="langgraph")
+    reproduce_parser.add_argument("--estimator", choices=["heuristic", "llm_planner"], default="heuristic")
     reproduce_parser.add_argument(
         "--arms",
         nargs="+",
-        choices=(
-            *DEFAULT_MATRIX_ARMS,
-            "captainagent",
-            "monitor_only",
-            "full",
-            "oracle",
-        ),
+        choices=tuple(ARMS),
         default=list(DEFAULT_MATRIX_ARMS),
         help="Ablation arms to execute (unsupported mechanisms fail explicitly)",
     )
@@ -212,6 +214,7 @@ def main() -> None:
                 arms=args.arms,
                 seeds=args.seeds,
                 max_tasks=args.max_tasks,
+                framework=args.framework, estimator=args.estimator,
             )
         )
 

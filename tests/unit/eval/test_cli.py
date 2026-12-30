@@ -98,6 +98,8 @@ async def test_reproduction_writes_null_quality_and_run_manifest(
             arms: tuple[str, ...],
             seeds: tuple[int, ...],
             job_id: str,
+            framework: str,
+            estimator: str,
         ) -> list[RunRecord]:
             run = RunRecord(
                 run_id="run-1",
@@ -105,7 +107,7 @@ async def test_reproduction_writes_null_quality_and_run_manifest(
                 job_id=job_id,
                 arm=arms[0],
                 seed=seeds[0],
-                framework="langgraph",
+                framework=framework,
                 mode="replay",
                 budget_json={},
                 status="completed",

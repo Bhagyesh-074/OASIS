@@ -82,7 +82,7 @@ POST /v1/runs — start a run. Returns immediately with 202.
 { "run_id": "01J…", "status": "queued", "events_url": "/v1/runs/01J…/events" }
 ```
 
-For a single `tce_rbe` run, set `use_memory` to true to request a lookup before sizing. The default keeps the comparison independent of stored configurations. The runner excludes the current task and run. A miss records the proposed size and all three weighted contributions before budget reduction. A hit uses the stored roles and fresh agents. The runner records the memory ID and similarity and applies budget reduction without calling an estimator. The `full` arm requires memory lookup. The LangGraph path runs monitoring and automatic replacement. A confirmed swap commits both agent records and the replacement event together. The incoming agent's first complete window updates `quality_after` once. For authored support-triage tasks with a stored reference, the runner evaluates the final output by normalized exact match. A completed, compliant live run with qualifying quality stores the active configuration in memory. Missing references leave quality null. AutoGen confirms replacements at a task boundary.
+For a single `tce_rbe` run, set `use_memory` to true to request a lookup before sizing. The default keeps the comparison independent of stored configurations. The runner excludes the current task and run. A miss records the proposed size and all three weighted contributions before budget reduction. A hit uses the stored roles and fresh agents. The runner records the memory ID and similarity and applies budget reduction without calling an estimator. The `full` arm requires memory lookup. The LangGraph path runs monitoring and automatic replacement. A confirmed swap commits both agent records and the replacement event together. The incoming agent's first complete window updates `quality_after` once. The frozen benchmark uses the [final scoring policy](FINAL_SCORING.md). Ad hoc support-triage fixtures with a reference use normalized exact match. A completed, compliant live run with qualifying quality stores the active configuration in memory. Missing references leave quality null. AutoGen confirms replacements at a task boundary.
 
 Select `monitor_only` explicitly to score productive outputs on the fixed team. The run stores each layer independently and records the combined observation in `monitor_scored`. A sustained breach records `flag_agent`. The arm keeps the original agents and schedule. A task without a verifier has no L3 score. A missing implementation or unavailable result produces a null L3 composite and a reason. Missing or invalid required evidence stops monitoring before the window advances.
 
@@ -90,7 +90,7 @@ A memory-enabled run can supply `memory_scope` with a `session_id`, zero-based `
 
 For a budgeted run with TCE, set `estimator` to `llm_planner` to request a supervised planning call on a miss. The default is `heuristic`. The standalone estimate endpoint supports the heuristic and directs planner requests to `/v1/runs` for budget enforcement. A run manifest records the estimator and retries preserve it.
 
-Valid arm values are the eight ablation configurations: vanilla_fixed, single_agent, captainagent, tce_only, rbe_only, monitor_only, tce_rbe, full.
+The [comparison design](EXPERIMENT_DESIGN.md) defines eight factorial arms and four controls. Select `framework: "autogen"` for `captainagent`. Its `ag2_captainagent` topology contains the captain and the model-selected experts. The runner records expert messages and the final captain answer. LangGraph supports immediate swaps and AutoGen confirms swaps at boundaries.
 
 GET /v1/runs/{run_id}
 
@@ -155,12 +155,16 @@ POST /v1/benchmark/jobs launches an evaluation matrix job. The only accepted spl
 ```
 { "name": "ablation-v3",
   "task_split": "eval",
-  "arms": ["vanilla_fixed","tce_only","rbe_only","monitor_only","tce_rbe","full"],
+  "arms": ["vanilla_fixed","tce_only","rbe_only","tce_rbe","rtpm_re","tce_rtpm_re","rbe_rtpm_re","full"],
+  "framework": "langgraph",
+  "estimator": "heuristic",
   "seeds": [1,2,3],
   "budget_profile": "moderate",
   "concurrency": 8,
   "mode": "live" }
 ```
+
+The default job uses the eight factorial arms. Use a separate `tce_only` job with `estimator: "llm_planner"` for the planner comparison. Use `framework: "autogen"` for the native CaptainAgent job. Matrix runs use six opportunities per slot for the factorial and passive controls. The single-agent control makes one generalist call. The captain delegates once to its selected group. The run manifest records the framework, estimator, switches and schedule.
 
 GET /v1/benchmark/jobs/{job_id} reports progress, spend to date and failures. GET /v1/metrics/summary?job_id=… returns the aggregate table: per-arm median quality, agent count, cost, tokens, compliance rate, detection recall per failure type, replacement counts and denials, supervision share, with bootstrap CIs and Wilcoxon p-values against the named reference arm.
 

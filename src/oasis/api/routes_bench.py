@@ -40,7 +40,7 @@ async def _execute_benchmark_job(
         )
         results = await runner.run_matrix(
             tasks=tasks,
-            arms=request.arms,
+            arms=request.arms, framework=request.framework, estimator=request.estimator,
             memory_condition=request.memory_condition,
             seeds=request.seeds,
             job_id=job_id,
