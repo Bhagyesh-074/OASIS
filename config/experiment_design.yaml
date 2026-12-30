@@ -1,0 +1,45 @@
+# Step 38 implementation contract. The measured protocol is frozen in Step 57.
+version: oasis-design-v1
+framework: langgraph
+budget_profile: moderate
+score_policy: final-quality-v1
+seeds: [1, 2, 3]
+oracle_sizes: [1, 2, 3, 4, 5]
+oracle_tolerance: 0.03
+reference: vanilla_fixed
+fixed_team_size: 3
+turns_per_slot: 6
+
+# Sizing, budget adaptation and active intervention are the three factors.
+# Every condition uses gateway accounting, safety ceilings and final evaluation.
+factorial:
+  vanilla_fixed: {sizing: false, adaptation: false, monitoring: false, replacement: false}
+  tce_only: {sizing: true, adaptation: false, monitoring: false, replacement: false}
+  rbe_only: {sizing: false, adaptation: true, monitoring: false, replacement: false}
+  tce_rbe: {sizing: true, adaptation: true, monitoring: false, replacement: false}
+  rtpm_re: {sizing: false, adaptation: false, monitoring: true, replacement: true}
+  tce_rtpm_re: {sizing: true, adaptation: false, monitoring: true, replacement: true}
+  rbe_rtpm_re: {sizing: false, adaptation: true, monitoring: true, replacement: true}
+  full: {sizing: true, adaptation: true, monitoring: true, replacement: true}
+
+controls:
+  monitor_only: {sizing: false, adaptation: false, monitoring: true, replacement: false}
+  tce_rbe_monitor: {sizing: true, adaptation: true, monitoring: true, replacement: false}
+  single_agent: {sizing: false, adaptation: false, monitoring: false, replacement: false}
+  captainagent: {sizing: false, adaptation: false, monitoring: false, replacement: false}
+
+# These are experiment identities. A planner or history variant keeps its base arm.
+comparisons:
+  H1: {condition: full, reference: vanilla_fixed, oracle: true, relative_quality_floor: 0.95}
+  H2: {condition: full, reference: vanilla_fixed, compliant_completion_floor: 0.90}
+  H3: {condition: monitor_only, references: [random_flag, drift_only], recall_floor: 0.70}
+  H4: {condition: full, reference: tce_rbe_monitor, follow_up_outputs: 3}
+  H5: {condition: full, reference: full, memory: warm, reference_memory: cold, oracle: true}
+  H6: {condition: full, reference: vanilla_fixed, compute_ms_limit: 500, token_share_limit: 0.15}
+
+exploratory:
+  planner: {arm: tce_only, estimator: llm_planner, reference_estimator: heuristic}
+  boundary: {framework: autogen, arms: [vanilla_fixed, full]}
+  passive: {arm: monitor_only, reference: vanilla_fixed}
+  floor: {arm: single_agent, reference: vanilla_fixed}
+  adaptive: {arm: captainagent, framework: autogen, reference: vanilla_fixed}
