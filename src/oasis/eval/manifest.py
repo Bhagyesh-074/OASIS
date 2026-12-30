@@ -13,6 +13,7 @@ from typing import Any
 
 from oasis.cm.scope import MemoryScope
 from oasis.db.models import RunRecord
+from oasis.eval.study_design import ARMS, DESIGN
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 CONFIG_DIR = REPO_ROOT / "config"
@@ -87,6 +88,9 @@ def run_manifest(
         "memory_scope": scope.model_dump(mode="json") if enabled else None,
         "use_memory": enabled,
         "estimator": estimator,
+        "design_version": DESIGN.version,
+        "mechanisms": ARMS[run.arm].model_dump() if run.arm in ARMS else None,
+        "comparison": "planner" if estimator == "llm_planner" else "standard",
         "budget_json": json.loads(run.budget_json) if isinstance(run.budget_json, str) else run.budget_json,
         "agent_temperatures": {},
         **capture_environment(strict=False),

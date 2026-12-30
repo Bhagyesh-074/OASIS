@@ -15,7 +15,7 @@ export interface TeamConfig {
   config_id: string;
   team_size: number;
   origin: 'estimator' | 'memory' | 'baseline' | 'oracle';
-  topology: 'linear' | 'hub_and_spoke' | 'parallel';
+  topology: 'linear' | 'hub_and_spoke' | 'parallel' | 'ag2_captainagent';
   roles: RoleConfig[];
   justification: string;
 }

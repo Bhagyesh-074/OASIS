@@ -206,7 +206,7 @@ class TestRunLifecycleContract:
         assert detail["status"] == "failed"
         assert detail["task_id"]
         assert detail["task_statement"] == payload["statement"]
-        assert "not implemented" in detail["status_detail"]
+        assert "CaptainAgent requires the native AutoGen framework" in detail["status_detail"]
         assert "compliance" in detail
         assert "totals" in detail
         assert detail["budget"] == payload["budget"]
@@ -324,7 +324,7 @@ class TestOpsAndBenchmarkContract:
         assert job_resp.status_code == 200
         job = job_resp.json()
         assert job["status"] == "failed"
-        assert "not implemented" in job["status_detail"]
+        assert "CaptainAgent requires the native AutoGen framework" in job["status_detail"]
 
         # Check metrics summary
         summary_resp = client.get("/v1/metrics/summary", headers=AUTH_HEADER)

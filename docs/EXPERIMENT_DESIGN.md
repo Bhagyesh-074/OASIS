@@ -72,4 +72,8 @@ Report task medians and 95% intervals from 10,000 paired task bootstrap resample
 
 Compare the supervised `llm_planner` against the heuristic in separate cold `tce_only` jobs, charging its call to the run. Compare passive `monitor_only` and `single_agent` with the fixed reference. Report AutoGen `full` against its own fixed baseline in a separate boundary-swap stratum. Compare genuine CaptainAgent to that AutoGen reference with the same gateway and spending controls. Record unsupported conditions explicitly. Keep these estimates outside the LangGraph factorial tests. The [integration contract](INTEGRATION_CONTRACT.md) defines the adapter boundaries.
 
-The registry defines planned cells. Step 39 implements their execution and audit checks. Step 40 pairs opportunities, Steps 41–42 establish detection denominators, Steps 43–45 implement the oracle and job ledger, and Step 46 verifies statistical analysis.
+The runner uses the registry for study jobs and approved benchmark tasks. Short ad hoc single runs retain their smoke-test schedules. Each completed study cell must pass the event audit before final scoring. A violation records a failed run with a reason and retains its usage.
+
+The CaptainAgent control uses AG2's native nested chat, expert builder and group manager with text-only gateway callbacks. The captain delegates once, the builder selects two or three named experts, and the group takes one turn per expert in round-robin order. The captain reviews the group and produces the final answer. Planning and review consume supervision budget. The experiment disables code execution and external tools. Invalid delegation, an incomplete group or a missing final answer fails the run. The single-agent control uses one direct generalist response.
+
+Step 40 pairs opportunities, Steps 41–42 establish detection denominators, Steps 43–45 implement the oracle and job ledger, and Step 46 verifies statistical analysis.

@@ -11,6 +11,13 @@ interface BenchmarkViewProps {
 const armNames: Record<string, string> = {
   full: 'OASIS Full',
   rbe_only: 'RBE Only',
+  rtpm_re: 'Monitoring and replacement',
+  tce_only: 'Sizing only',
+  tce_rbe: 'Sizing and budgeting',
+  tce_rtpm_re: 'Sizing and intervention',
+  rbe_rtpm_re: 'Budgeting and intervention',
+  tce_rbe_monitor: 'Sizing, budgeting and passive monitoring',
+  single_agent: 'Single agent',
   rtpm_only: 'RTPM Only',
   monitor_only: 'Monitor Only',
   unconstrained: 'Unconstrained Baseline',

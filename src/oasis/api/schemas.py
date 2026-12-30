@@ -16,6 +16,7 @@ import ulid
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 
 from oasis.cm.scope import MemoryScope
+from oasis.eval.study_design import ARMS, DEFAULT_MATRIX_ARMS
 
 # =====================================================================
 # Error Envelope
@@ -74,7 +75,7 @@ class TeamConfigModel(BaseModel):
     config_id: str = Field(default_factory=lambda: str(ulid.ULID()))
     team_size: int
     origin: Literal["estimator", "memory", "baseline", "oracle"] = "estimator"
-    topology: Literal["linear", "hub_and_spoke", "parallel"] = "hub_and_spoke"
+    topology: Literal["linear", "hub_and_spoke", "parallel", "ag2_captainagent"] = "hub_and_spoke"
     roles: list[RoleConfigModel] = Field(default_factory=list)
     justification: str = ""
 
@@ -177,17 +178,7 @@ class PlanResponse(BaseModel):
 # Runs
 # =====================================================================
 
-VALID_ARMS = (
-    "vanilla_fixed",
-    "single_agent",
-    "captainagent",
-    "tce_only",
-    "rbe_only",
-    "monitor_only",
-    "tce_rbe",
-    "full",
-    "oracle",
-)
+VALID_ARMS = (*ARMS, "oracle")
 
 
 class InjectionConfigModel(BaseModel):
@@ -233,7 +224,7 @@ class RunCreateRequest(BaseModel):
     @field_validator("estimator")
     @classmethod
     def check_estimator_arm(cls, value: str, info: ValidationInfo) -> str:
-        if value == "llm_planner" and info.data.get("arm") not in ("tce_only", "tce_rbe", "full"):
+        if value == "llm_planner" and info.data.get("arm") in ARMS and not ARMS[info.data["arm"]].sizing:
             raise ValueError("The planner requires a TCE arm")
         return value
 
@@ -380,7 +371,9 @@ class BenchmarkJobRequest(BaseModel):
     name: str
     task_split: Literal["eval"] = "eval"
     memory_condition: Literal["cold", "warm"] = "cold"
-    arms: list[str] = Field(default_factory=lambda: list(VALID_ARMS[:-1]), min_length=1)
+    arms: list[str] = Field(default_factory=lambda: list(DEFAULT_MATRIX_ARMS), min_length=1)
+    framework: Literal["langgraph", "autogen"] = "langgraph"
+    estimator: Literal["heuristic", "llm_planner"] = "heuristic"
     seeds: list[int] = Field(default_factory=lambda: [1, 2, 3], min_length=1)
     budget_profile: Literal["tight", "moderate", "generous"] = "moderate"
     concurrency: int = Field(default=8, ge=1)

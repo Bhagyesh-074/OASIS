@@ -14,6 +14,18 @@ from oasis.rbe.budget import Budget, BudgetState
 from oasis.xai.decision_log import DecisionLog, InMemorySink
 
 
+def test_hard_limits_survive_disabling_adaptation() -> None:
+    budget = Budget(max_tokens=1000, max_cost_usd=1, max_wall_seconds=120, max_calls=10)
+    controller = AdmissionController(
+        BudgetState(budget), decision_log=DecisionLog("fixed", InMemorySink()), allow_adaptation=False,
+    )
+    request = {"model": "gpt-4o-2024-08-06", "projected_tokens": 900, "projected_cost_usd": 0.8}
+    assert controller.check(request) == AdmissionVerdict.ALLOW
+    assert controller.events[-1]["model_after"] == request["model"]
+    assert controller.check({**request, "projected_tokens": 1001}) == AdmissionVerdict.HALT
+    assert controller.check({**request, "projected_cost_usd": 1.01}) == AdmissionVerdict.HALT
+
+
 class TestAdmissionBoundaries:
     """Test pure boundary logic for admission_check."""
 

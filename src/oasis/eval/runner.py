@@ -1,14 +1,5 @@
 """Async benchmark runner and matrix execution harness (FR-26, FR-30, NFR-1, NFR-3).
 
-Supports the following currently executable ablation arms:
-1. vanilla_fixed
-2. single_agent
-3. tce_only
-4. rbe_only
-5. tce_rbe
-6. monitor_only
-7. full (LangGraph)
-
 Operational constraints:
 - Bounded concurrency via asyncio.Semaphore (default 8 per DEPLOYMENT.md).
 - Global API spend ceiling checked after every tranche (NFR-3).
@@ -36,6 +27,8 @@ import yaml
 
 from oasis.adapters.autogen_adapter import AutoGenAdapter
 from oasis.adapters.base import AdapterBase
+from oasis.adapters.captainagent import MODEL as CAPTAIN_MODEL
+from oasis.adapters.captainagent import CaptainSession
 from oasis.adapters.crewai_stub import CrewAIStub
 from oasis.adapters.langgraph_adapter import LangGraphAdapter
 from oasis.api.routes_runs import ReplacementEventWriter, broadcast_run_event
@@ -65,11 +58,18 @@ from oasis.db.sinks import (
     SQLiteScoreSink,
 )
 from oasis.db.spend import SCALE, SpendLedger
+from oasis.eval.condition_audit import audit_condition
 from oasis.eval.final_scoring import POLICY, benchmark_task, evaluate, judge_answer
 from oasis.eval.fixture_quality import reference_quality
 from oasis.eval.lifecycle import RunCancelled, RunConflict, RunControl, own_run
 from oasis.eval.manifest import run_manifest
 from oasis.eval.monitor import OutputMonitor, Verifier
+from oasis.eval.study_design import (
+    ARMS,
+    DEFAULT_MATRIX_ARMS,
+    DESIGN,
+    validate_framework,
+)
 from oasis.eval.turns import TurnSession
 from oasis.gateway._hash import hash_request
 from oasis.gateway.fake_llm import FakeLLM
@@ -77,6 +77,7 @@ from oasis.gateway.jsonl_sink import JSONLSink
 from oasis.gateway.litellm_hooks import Gateway, GatewayHaltError
 from oasis.gateway.live import LiveBackend as _LiteLLMBackend
 from oasis.gateway.live import LiveSettings
+from oasis.rbe.admission import AdmissionController
 from oasis.rbe.budget import Budget, BudgetState
 from oasis.rbe.reducer import BudgetInfeasibleError, TeamReducer
 from oasis.replacement.config import load_replacement_config
@@ -94,22 +95,7 @@ from oasis.xai.decision_log import DecisionLog
 
 CONFIG_DIR = Path(__file__).resolve().parent.parent.parent.parent / "config"
 
-DEFAULT_MATRIX_ARMS = (
-    "vanilla_fixed",
-    "single_agent",
-    "tce_only",
-    "rbe_only",
-    "tce_rbe",
-)
-_EXECUTABLE_ARMS = frozenset({
-    *DEFAULT_MATRIX_ARMS,
-    "monitor_only",
-    "full",
-})
-_UNAVAILABLE_ARMS = {
-    "captainagent": "the CaptainAgent baseline adapter is not implemented",
-    "oracle": "the oracle team-size sweep is not implemented",
-}
+_UNAVAILABLE_ARMS = {"oracle": "the oracle team-size sweep is not implemented"}
 _CACHE_WRITE_LOCK = Lock()
 logger = logging.getLogger(__name__)
 
@@ -178,10 +164,11 @@ class RunContext:
     estimator: str = "heuristic"
     monitor_scores: dict[str, float] = field(default_factory=dict)
     benchmark: BenchmarkTask | None = None
+    turns_per_slot: int = 1
 
 
 class BenchmarkRunner:
-    """Async execution harness for the 8-arm ablation matrix."""
+    """Async execution harness for the registered comparisons."""
 
     def __init__(
         self,
@@ -243,10 +230,12 @@ class BenchmarkRunner:
         estimate_result: Estimate | None = None,
         memory_hit: Neighbour | None = None,
         library: TemplateLibrary | None = None,
+        turns_per_slot: int = 1,
     ) -> tuple[list[dict[str, Any]], str, list[dict[str, Any]]]:
         """Configure team roles and pre-execution reductions for the chosen arm."""
         decision_log.require_run(run_id)
         decision_log.require_open()
+        switches = ARMS[arm]
         roles: list[dict[str, Any]] = []
         origin = "baseline"
         reductions: list[dict[str, Any]] = []
@@ -263,11 +252,8 @@ class BenchmarkRunner:
                 "est_calls": 4,
             }]
         elif arm == "captainagent":
-            origin = "baseline"
-            roles = [
-                {"role": "lead", "template_id": "accurate_slow", "model": "gpt-4o-2024-11-20", "temperature": 0.2, "est_tokens": 15000, "est_cost_usd": 0.04, "est_wall_seconds": 20.0, "est_calls": 5},
-            ]
-        elif arm in ("tce_only", "tce_rbe", "full"):
+            raise ValueError("CaptainAgent selects its own team through AG2 delegation")
+        elif switches.sizing:
             if memory_hit is not None:
                 origin = "memory"
                 roles = roles_from_memory(memory_hit.config, library)
@@ -277,7 +263,7 @@ class BenchmarkRunner:
                     estimate_result = estimate_complexity(task.statement, domain=task.domain, decision_log=decision_log)
                 roles = roles_for_size(estimate_result.mvts, library)
         else:
-            # vanilla_fixed, rbe_only, monitor_only (default size 3)
+            # The fixed reference uses the same three roles in every fixed-team condition.
             origin = "baseline"
             for r in ["researcher", "analyst", "reviewer"]:
                 roles.append({
@@ -290,10 +276,19 @@ class BenchmarkRunner:
                     "est_calls": 4,
                 })
 
-        # Apply pre-execution reduction if arm includes RBE pre-execution
-        if arm in ("rbe_only", "tce_rbe", "full"):
+        # The projection must cover every scheduled productive opportunity.
+        for role in roles:
+            role["est_calls"] = max(turns_per_slot, role["est_calls"])
+        if switches.adaptation:
             reducer = TeamReducer(decision_log=decision_log)
+            projected = reducer.project_cost(roles, budget)
             roles, reductions = reducer.reduce(roles, budget)
+            decision_log.record(
+                "RBE", "preflight_fit",
+                {"proposed": projected, "accepted": reducer.project_cost(roles, budget),
+                 "budget": budget.model_dump(), "team_size": len(roles)},
+                "The proposed or reduced team fits the four remaining budget limits.",
+            )
 
         return roles, origin, reductions
 
@@ -312,22 +307,23 @@ class BenchmarkRunner:
         use_memory: bool = False,
         estimator: Literal["heuristic", "llm_planner"] = "heuristic",
         memory_scope: MemoryScope | None = None,
+        study: bool = False,
     ) -> RunRecord:
         """Execute one run. Memory lookup is opt-in for tce_rbe and required for full."""
-        if arm not in _EXECUTABLE_ARMS and arm not in _UNAVAILABLE_ARMS:
+        if arm not in ARMS and arm not in _UNAVAILABLE_ARMS:
             raise ValueError(f"Unsupported benchmark arm: {arm!r}")
         if arm in _UNAVAILABLE_ARMS:
             raise NotImplementedError(
                 f"Cannot execute arm {arm!r}: {_UNAVAILABLE_ARMS[arm]}"
             )
 
-        if arm == "full" and framework not in ("langgraph", "autogen"):
-            raise NotImplementedError("The full supervisor requires LangGraph or AutoGen")
+        validate_framework(arm, framework)
+        switches = ARMS[arm]
         if use_memory and arm not in ("tce_rbe", "full"):
             raise ValueError("Memory lookup requires the tce_rbe or full arm")
         if estimator not in ("heuristic", "llm_planner"):
             raise ValueError(f"Unknown estimator {estimator!r}")
-        if estimator == "llm_planner" and arm not in ("tce_only", "tce_rbe", "full"):
+        if estimator == "llm_planner" and not switches.sizing:
             raise ValueError("The planner requires a TCE arm")
         use_memory = use_memory or arm == "full"
         if memory_scope is not None and not use_memory:
@@ -399,7 +395,19 @@ class BenchmarkRunner:
                     if getattr(previous, key) != getattr(requested, key):
                         raise ValueError(f"Retry mismatch for {key}")
             run = requested
+            # Preserve short standalone smoke runs. All study cells use the registered schedule.
+            study = study or benchmark is not None or (switches.replacement and arm != "full")
+            study = study or arm in ("captainagent", "tce_rbe_monitor")
+            turns_per_slot = DESIGN.turns_per_slot if study or arm == "full" else 1
+            if arm in ("single_agent", "captainagent"):
+                turns_per_slot = 1
+            if (
+                retry_of_run_id is not None and previous is not None
+                and previous.manifest.get("turns_per_slot", turns_per_slot) != turns_per_slot
+            ):
+                raise ValueError("Retry mismatch for turn schedule")
             manifest = run_manifest(run, use_memory=use_memory, estimator=estimator, memory_scope=memory_scope)
+            manifest.update(turns_per_slot=turns_per_slot, study=study)
             run.manifest_json = manifest
             terminal = TerminalWrites() if arm == "full" else None
             decision_log = DecisionLog(run_id, SQLiteDecisionSink(self.db, run_id, terminal=terminal))
@@ -414,6 +422,9 @@ class BenchmarkRunner:
                 state = BudgetState(run_budget)
                 gateway = Gateway(
                     sink=call_sink, llm=backend, decision_log=decision_log, budget_state=state,
+                    admission_controller=AdmissionController(
+                        state, decision_log=decision_log, allow_adaptation=switches.adaptation,
+                    ),
                     check_dispatch=control.check_dispatch, on_admission=self._persist_admission,
                     run_id=run_id, spend=self.spend if run.mode == "live" else None,
                 )
@@ -423,7 +434,7 @@ class BenchmarkRunner:
                     injections=SQLiteInjectionSink(self.db, run_id),
                     memory=SQLiteMemoryStore(self.db, run_id, terminal=terminal),
                     gateway=gateway, backend_type=type(backend), adapter=self.get_adapter(run.framework),
-                    use_memory=use_memory, estimator=estimator, benchmark=benchmark,
+                    use_memory=use_memory, estimator=estimator, benchmark=benchmark, turns_per_slot=turns_per_slot,
                 )
                 worker = asyncio.create_task(self._execute_run(context))
                 try:
@@ -457,6 +468,7 @@ class BenchmarkRunner:
         run_budget = budget_state.budget
         task = context.task
         arm = context.run.arm
+        switches = ARMS[arm]
         adapter = context.adapter
         t0_orch = time.perf_counter()
         budget_state.start_clock(replay=context.backend_type is _ReplayLLMBackend)
@@ -477,9 +489,11 @@ class BenchmarkRunner:
             ):
                 status = "failed"
                 status_detail = "global_spend_limit"
+            elif arm == "captainagent":
+                await asyncio.to_thread(self._run_captain, context)
             else:
-                sizing = self._estimate_team(context) if arm in ("tce_only", "tce_rbe", "full") else None
-                library = load_template_library() if arm == "full" else None
+                sizing = self._estimate_team(context) if switches.sizing else None
+                library = load_template_library() if switches.replacement else None
                 # A planner call has already consumed part of this run's budget.
                 remaining = run_budget
                 if budget_state.calls:
@@ -490,7 +504,7 @@ class BenchmarkRunner:
                     task, arm, remaining, run_id=run_id, decision_log=decision_log,
                     estimate_result=sizing if isinstance(sizing, Estimate) else None,
                     memory_hit=sizing if isinstance(sizing, Neighbour) else None,
-                    library=library,
+                    library=library, turns_per_slot=context.turns_per_slot if context.run.manifest["study"] else 1,
                 )
                 control.check_dispatch()
                 agents = self._prepare_team(context, roles, origin, sizing)
@@ -509,7 +523,7 @@ class BenchmarkRunner:
             )
             # Only complete observations can rank monitored outputs on a halt.
             scores = context.monitor_scores
-            if arm not in ("monitor_only", "full"):
+            if not switches.monitoring:
                 scores = {
                     row.output_id: row.composite for row in self.db.get_scores_for_run(run_id)
                     if row.composite is not None
@@ -550,6 +564,15 @@ class BenchmarkRunner:
         quality_policy = None
         if status == "completed" and not control.cancelled.is_set():
             try:
+                if context.run.manifest.get("study"):
+                    try:
+                        audit_condition(self.db, context.run, calls=budget_state.calls)
+                    except (KeyError, TypeError, ValueError) as exc:
+                        decision_log.record(
+                            "ASL", "condition_rejected", {"arm": arm, "error_type": type(exc).__name__},
+                            "Stored execution evidence failed the registered condition audit.",
+                        )
+                        raise ValueError(f"condition_audit: {exc}") from exc
                 if context.benchmark is not None:
                     judge = partial(
                         judge_answer, source=context.run, db=self.db, spend=self.spend,
@@ -730,7 +753,7 @@ class BenchmarkRunner:
             run_id=run_id,
             team_size=len(roles),
             origin=origin,
-            topology="hub_and_spoke",
+            topology="ag2_captainagent" if arm == "captainagent" else "hub_and_spoke",
             roles_json=roles,
             mvts_proposed=sizing.mvts if isinstance(sizing, Estimate) else None,
             subscores_json=sizing.model_dump(mode="json") if isinstance(sizing, Estimate) else None,
@@ -756,6 +779,46 @@ class BenchmarkRunner:
         broadcast_run_event(run_id, "run_started", {"run_id": run_id, "arm": arm, "team_size": len(roles)})
 
         return agent_instances
+
+    def _run_captain(self, context: RunContext) -> None:
+        """Persist the native roster and each productive message as AG2 generates it."""
+        turns: TurnSession | None = None
+        agents_by_name: dict[str, AgentInstanceRecord] = {}
+
+        def register_team(experts: list[Any]) -> None:
+            nonlocal turns
+            context.control.check_dispatch()
+            roles = [
+                {"role": name, "template_id": "captainagent", "model": CAPTAIN_MODEL, "temperature": 0.2}
+                for name in ["captain", *(expert.name for expert in experts)]
+            ]
+            context.decision_log.record(
+                "ASL", "captain_team",
+                {"experts": [expert.name for expert in experts], "model": CAPTAIN_MODEL,
+                 "framework": "autogen", "builder": "AgentBuilder"},
+                "AG2 CaptainAgent delegated the task to its dynamically assembled expert group.",
+            )
+            agents = self._prepare_team(context, roles, "baseline", None)
+            agents_by_name.update({agent.role: agent for agent in agents})
+            turns = TurnSession(context, agents, roles)
+
+        def respond(name: str, system: str, content: str) -> str:
+            if turns is None:
+                raise ValueError("CaptainAgent has no registered expert team")
+            agent = agents_by_name[name]
+            response = context.gateway.call(
+                model=agent.model, temperature=agent.temperature, agent_id=agent.agent_id,
+                messages=[{"role": "system", "content": system}, {"role": "user", "content": content}],
+            )
+            accounting = response["_accounting"]
+            output = turns.persist({
+                "agent": agent.agent_id, "agent_id": agent.agent_id, "role_slot": agent.role_slot,
+                "call_id": accounting["call_id"], "content": response["content"],
+                "accounting": accounting, "prompt_sha": response["_prompt_sha"],
+            })
+            return output.content
+
+        CaptainSession(context.gateway, register_team, respond).run(context.task.statement)
 
     def _replacement_engine(
         self, turns: TurnSession, monitor: OutputMonitor, library: TemplateLibrary,
@@ -784,15 +847,16 @@ class BenchmarkRunner:
         task_prompt = context.task.statement
         monitor = None
         replacement = None
-        if context.run.arm in ("monitor_only", "full"):
+        switches = ARMS[context.run.arm]
+        if switches.monitoring:
             verifier = self.verifiers.get(context.task.verifier_type or "")
             monitor = OutputMonitor(context, verifier)
-            if context.run.arm == "full":
+            if switches.replacement:
                 assert library is not None
                 replacement = self._replacement_engine(turns, monitor, library)
 
         runnable = turns.build(
-            turns_per_role=6 if context.run.arm == "full" else 1,
+            turns_per_role=context.turns_per_slot,
             boundary_interval=monitor.cfg.window_size if monitor is not None else 1,
         )
         events = adapter.run(runnable, task_prompt)
@@ -846,6 +910,7 @@ class BenchmarkRunner:
         tranche_size: int = 10,
         estimator: Literal["heuristic", "llm_planner"] = "heuristic",
         memory_condition: Literal["cold", "warm"] = "cold",
+        framework: str = "langgraph",
     ) -> list[RunRecord]:
         """Execute the matrix across tasks, arms, and seeds with bounded concurrency."""
         if estimator not in ("heuristic", "llm_planner"):
@@ -867,7 +932,7 @@ class BenchmarkRunner:
         if len(set(seeds)) != len(seeds):
             raise ValueError("Benchmark matrix seeds must be unique")
 
-        unknown = [arm for arm in arms if arm not in _EXECUTABLE_ARMS and arm not in _UNAVAILABLE_ARMS]
+        unknown = [arm for arm in arms if arm not in ARMS and arm not in _UNAVAILABLE_ARMS]
         if unknown:
             raise ValueError(f"Unsupported benchmark arm(s): {unknown}")
         unavailable = [arm for arm in arms if arm in _UNAVAILABLE_ARMS]
@@ -877,6 +942,10 @@ class BenchmarkRunner:
                 f"Cannot execute matrix arm {arm!r}: {_UNAVAILABLE_ARMS[arm]}"
             )
 
+        for arm in arms:
+            validate_framework(arm, framework)
+        if estimator == "llm_planner" and tuple(arms) != ("tce_only",):
+            raise ValueError("The planner comparison requires a separate tce_only job")
         if self.spend.snapshot().blocked:
             raise RuntimeError("Global spend limit reached")
         if self.mode == "live" and self.fake_llm is None:
@@ -910,7 +979,7 @@ class BenchmarkRunner:
                         job_id=job_id,
                         run_id=run_id,
                         replay_session_id=replay_session_id,
-                        estimator=estimator if arm_name in ("tce_only", "tce_rbe", "full") else "heuristic",
+                        estimator=estimator, framework=framework, study=True,
                         memory_scope=MemoryScope(
                             session_id=session_id, task_order=task_order,
                             position=positions[task_item.task_id], condition=memory_condition,
@@ -926,7 +995,7 @@ class BenchmarkRunner:
                             job_id=job_id,
                             arm=arm_name,
                             seed=seed_num,
-                            framework="langgraph",
+                            framework=framework,
                             mode=self.mode,
                             replay_session_id=replay_session_id,
                             budget_json=(budget or load_budget_profile("moderate")).model_dump(),
@@ -934,7 +1003,7 @@ class BenchmarkRunner:
                             status_detail=f"execution_error: {type(exc).__name__}",
                             ended_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                         )
-                        existing.manifest_json = run_manifest(existing)
+                        existing.manifest_json = run_manifest(existing, estimator=estimator)
                         self.db.create_run(existing)
                     elif existing.status in ("queued", "running"):
                         if not self.db.update_run_status(

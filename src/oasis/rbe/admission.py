@@ -403,6 +403,7 @@ class AdmissionController:
         *,
         run_id: str | None = None,
         per_run_max_cost_usd: float | None = None,
+        allow_adaptation: bool = True,
         decision_log: DecisionLog,
     ) -> None:
         """Bind this controller to a live budget state.
@@ -424,6 +425,7 @@ class AdmissionController:
         self._budget_state = budget_state
         decision_log.require_run(run_id)
         self._per_run_max_cost_usd = per_run_max_cost_usd
+        self._allow_adaptation = allow_adaptation
         self._decision_log = decision_log
         self._step: int = 0
         self._events: list[dict[str, Any]] = []
@@ -495,6 +497,10 @@ class AdmissionController:
         ):
             verdict = AdmissionVerdict.HALT
             justification = "Final scoring requires the pinned model and complete evaluation input."
+        if not self._allow_adaptation and verdict in (AdmissionVerdict.DOWNGRADE, AdmissionVerdict.TRUNCATE):
+            # These recommendations apply only after the hard limits have been checked.
+            verdict = AdmissionVerdict.ALLOW
+            justification = "The original request fits all limits. This arm disables adaptive changes."
         if verdict == AdmissionVerdict.DOWNGRADE:
             from oasis.gateway.litellm_hooks import is_pinned_model
 
