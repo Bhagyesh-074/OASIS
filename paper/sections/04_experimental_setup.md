@@ -1,29 +1,35 @@
 # 4. Experimental Setup
 
-### 4.1 Benchmark Design & Anchored Domains
-The OASIS benchmark comprises 100 diverse multi-step tasks stratified across five domains:
-1. **Code Generation:** Anchored in HumanEval/MBPP with unit test verifiers (L3).
-2. **Research QA:** Anchored in PubMedQA with citation verification.
-3. **Quantitative Analysis:** Anchored in FinQA with numerical exact-match verifiers.
-4. **Support Triage:** Authored realistic multi-step customer escalation workflows.
-5. **Content Generation:** Authored multi-section long-form report generation tasks.
+### 4.1 Benchmark Design and Domains
 
-Tasks are split into an 80-task evaluation set and a 20-task calibration set. Invariant tests assert zero leakage between calibration and evaluation sets.
+The [OASIS benchmark](../../docs/BENCHMARK.md) contains 100 tasks across five domains. Each domain contributes five calibration tasks and 15 held-out evaluation tasks. The evaluation set comprises 75 tasks.
+
+1. Code generation uses HumanEval and MBPP with sandboxed tests.
+2. Research QA uses HotpotQA with answer and citation checks.
+3. Quantitative analysis uses GSM8K with numeric and arithmetic checks.
+4. Support triage uses authored customer escalation tasks.
+5. Content generation uses authored writing tasks.
+
+The [final scoring policy](../../docs/FINAL_SCORING.md) uses domain verifiers for the first three domains and the r3 rubric for the authored tasks. We reserve the calibration split for tuning and blinded judge validation.
 
 ### 4.2 Factorial Ablation Matrix
-We evaluate eight distinct system configurations to quantify individual and interaction effects:
-1. **Unconstrained Baseline:** Full team running on raw LangGraph without budget limits or monitoring.
-2. **Vanilla Fixed:** Fixed 3-agent team with passive budgeting.
-3. **Single Agent Baseline:** Single generalist LLM prompt.
-4. **CaptainAgent Baseline:** Nested sub-agent generation.
-5. **TCE Only:** Dynamic pre-execution team sizing without runtime budget enforcement or monitoring.
-6. **RBE Only:** Strict 4D budget admission control without RTPM monitoring or replacements.
-7. **RTPM Only:** Tiered monitoring and in-flight replacement without pre-execution sizing.
-8. **Monitor Only:** Passive RTPM scoring without in-flight remediation.
-9. **TCE + RBE:** Pre-sizing combined with budget enforcement.
-10. **OASIS Full (Ours):** TCE + RBE + RTPM + Replacement Engine + Configuration Memory.
 
-Each configuration is evaluated across all benchmark tasks under three distinct random seeds ($N = 240$ runs per arm).
+The [registered design](../../docs/EXPERIMENT_DESIGN.md) crosses complexity sizing, budget adaptation and active intervention in LangGraph. Each arm has 225 planned runs across 75 tasks and three seeds. All arms share gateway admission, safety limits, the same initial opportunity count per slot and the same evaluation policy. Intervention combines monitoring with replacement. The primary experiment uses cold memory and the heuristic estimator.
+
+| Arm | Sizing | Budget adaptation | Intervention |
+| --- | --- | --- | --- |
+| `vanilla_fixed` | Off | Off | Off |
+| `tce_only` | On | Off | Off |
+| `rbe_only` | Off | On | Off |
+| `tce_rbe` | On | On | Off |
+| `rtpm_re` | Off | Off | On |
+| `tce_rtpm_re` | On | Off | On |
+| `rbe_rtpm_re` | Off | On | On |
+| `full` | On | On | On |
+
+We plan 1,800 factorial runs and 1,125 fixed-size oracle runs. The oracle tests team sizes one through five at each seed. The paired replacement comparison uses a separate `tce_rbe_monitor` control that retains monitoring. The passive `monitor_only` arm supplies the detection experiment. Single-agent, planner and native CaptainAgent comparisons are exploratory. We report AutoGen boundary swaps separately.
+
+We aggregate seeds within task before computing paired contrasts. We report missing outcomes, failures, all attempts and charged usage. The interaction analysis estimates three pairwise differences of differences and the three-way interaction.
 
 ### 4.3 Synthetic Failure Injection Taxonomy (FR-28)
 To evaluate detector recall without artifacts, we author a controlled synthetic failure injection harness implementing a 6-type failure taxonomy:
