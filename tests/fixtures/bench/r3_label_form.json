@@ -1,0 +1,13 @@
+{
+  "form_version": "r3-blind-v1",
+  "rubric_version": "r3",
+  "case_id": "00000000000000000000000000000001",
+  "stimulus": {
+    "domain": "quant_analysis",
+    "task": "What is half of 12?",
+    "reference": "6",
+    "answer": "5"
+  },
+  "grades": null,
+  "note": ""
+}
