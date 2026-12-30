@@ -514,7 +514,7 @@ class Gateway:
 
     def call_supervision(
         self,
-        operation: Literal["planning", "judge", "handoff"],
+        operation: Literal["planning", "judge", "handoff", "final_judge"],
         *,
         model: str,
         messages: list[dict[str, Any]],
@@ -543,7 +543,7 @@ class Gateway:
         return_on_halt: bool | None = None,
         outputs_so_far: list[Any] | None = None,
         retry_of_call_id: str | None = None,
-        operation: Literal["planning", "judge", "handoff"] | None = None,
+        operation: Literal["planning", "judge", "handoff", "final_judge"] | None = None,
         trigger_id: str | None = None,
     ) -> dict[str, Any]:
         """Execute a model call through the full pre→execute→post pipeline.
@@ -622,7 +622,7 @@ class Gateway:
             )
 
         if operation is not None and (
-            call_purpose != "supervision" or operation not in ("planning", "judge", "handoff")
+            call_purpose != "supervision" or operation not in ("planning", "judge", "handoff", "final_judge")
         ):
             raise ValueError("A supervision operation requires purpose=supervision")
         if retry_of_call_id is not None and retry_of_call_id not in self._failed_calls:

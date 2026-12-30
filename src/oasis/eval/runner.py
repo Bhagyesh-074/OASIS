@@ -39,6 +39,7 @@ from oasis.adapters.base import AdapterBase
 from oasis.adapters.crewai_stub import CrewAIStub
 from oasis.adapters.langgraph_adapter import LangGraphAdapter
 from oasis.api.routes_runs import ReplacementEventWriter, broadcast_run_event
+from oasis.bench.models import TaskRecord as BenchmarkTask
 from oasis.bench.population import evaluation_tasks
 from oasis.cm import (
     CompletedRun,
@@ -64,6 +65,7 @@ from oasis.db.sinks import (
     SQLiteScoreSink,
 )
 from oasis.db.spend import SCALE, SpendLedger
+from oasis.eval.final_scoring import POLICY, benchmark_task, evaluate, judge_answer
 from oasis.eval.fixture_quality import reference_quality
 from oasis.eval.lifecycle import RunCancelled, RunConflict, RunControl, own_run
 from oasis.eval.manifest import run_manifest
@@ -175,6 +177,7 @@ class RunContext:
     use_memory: bool = False
     estimator: str = "heuristic"
     monitor_scores: dict[str, float] = field(default_factory=dict)
+    benchmark: BenchmarkTask | None = None
 
 
 class BenchmarkRunner:
@@ -346,6 +349,7 @@ class BenchmarkRunner:
                 raise ValueError("Task does not match the stored task")
             if job_id is not None:
                 evaluation_tasks(self.db, [task])
+            benchmark = benchmark_task(stored)
             if existing is not None:
                 reserved = (
                     Budget.model_validate_json(existing.budget_json)
@@ -419,7 +423,7 @@ class BenchmarkRunner:
                     injections=SQLiteInjectionSink(self.db, run_id),
                     memory=SQLiteMemoryStore(self.db, run_id, terminal=terminal),
                     gateway=gateway, backend_type=type(backend), adapter=self.get_adapter(run.framework),
-                    use_memory=use_memory, estimator=estimator,
+                    use_memory=use_memory, estimator=estimator, benchmark=benchmark,
                 )
                 worker = asyncio.create_task(self._execute_run(context))
                 try:
@@ -540,22 +544,42 @@ class BenchmarkRunner:
                 status_detail = f"adapter_teardown_error: {type(exc).__name__}"
                 logger.error("Run %s adapter teardown failed (%s)", run_id, type(exc).__name__)
 
+        t_orch_end = time.perf_counter()
+        wall_ms = int(budget_state.wall_seconds * 1000)
+        final_evaluation = None
+        quality_policy = None
         if status == "completed" and not control.cancelled.is_set():
             try:
-                if task.domain == "support_triage" and task.source == "authored" and task.reference_answer:
+                if context.benchmark is not None:
+                    judge = partial(
+                        judge_answer, source=context.run, db=self.db, spend=self.spend,
+                        backend=self._backend_and_sink, check_dispatch=control.check_dispatch,
+                    )
+                    result = await asyncio.to_thread(
+                        evaluate, context.benchmark, self.db.get_agent_outputs(run_id), judge,
+                    )
+                    final_evaluation = result.details
+                    quality = result.quality
+                    quality_policy = POLICY
+                    decision_log.record(
+                        "RTPM", "final_quality" if quality is not None else "final_quality_missing",
+                        {"policy": POLICY, "output_id": final_evaluation.get("output_id"), "quality": quality},
+                        f"Final evaluation used {final_evaluation['scorer']}." if quality is not None
+                        else f"Final score unavailable: {final_evaluation['missing']}.",
+                    )
+                elif task.domain == "support_triage" and task.source == "authored" and task.reference_answer:
                     outputs = self.db.get_agent_outputs(run_id)
                     quality = reference_quality(outputs[-1].content if outputs else None, reference=task.reference_answer)
+                    quality_policy = "support-triage-reference-v0"
             except ValueError as exc:
                 status = "failed"
                 status_detail = f"final_quality_error: {exc}"
 
         # 6. Finalize Run Record
-        t_orch_end = time.perf_counter()
         elapsed_ms = int((t_orch_end - t0_orch) * 1000)
         provider_latency_ms = sum(
             float(record.get("latency_ms", 0.0)) for record in gw.accounting_log
         )
-        wall_ms = int(budget_state.wall_seconds * 1000)
         orch_ms = elapsed_ms
         if context.backend_type is _LiteLLMBackend:
             orch_ms = max(0, int(elapsed_ms - provider_latency_ms))
@@ -598,7 +622,8 @@ class BenchmarkRunner:
                 committed = self.db.finalize_run(
                     run_id=run_id, totals=totals, compliant_all=compliant_all,
                     quality_composite=quality, final_config=final_config if arm == "full" else None,
-                    quality_policy="support-triage-reference-v0" if quality is not None else None,
+                    quality_policy=quality_policy if status == "completed" else None,
+                    final_evaluation=final_evaluation,
                     terminal=terminal, status=status, status_detail=status_detail,
                     wall_ms=wall_ms, orchestration_ms=orch_ms, observed_models=observed_models,
                 )
@@ -609,6 +634,7 @@ class BenchmarkRunner:
                 committed = self.db.finalize_run(
                     run_id=run_id, totals=totals, compliant_all=compliant_all,
                     status=status, status_detail=f"finalization_error: {type(exc).__name__}",
+                    final_evaluation=final_evaluation,
                     wall_ms=wall_ms, orchestration_ms=orch_ms, observed_models=observed_models,
                 )
 

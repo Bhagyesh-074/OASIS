@@ -619,6 +619,7 @@ class Database:
         terminal: TerminalWrites | None = None,
         final_config: dict[str, Any] | None = None,
         quality_policy: str | None = None,
+        final_evaluation: dict[str, Any] | None = None,
     ) -> bool:
         """Commit final totals once and report whether this caller won the transition."""
         if status not in ("completed", "cancelled", "halted_budget", "failed"):
@@ -670,6 +671,12 @@ class Database:
             )
             if cursor.rowcount != 1:
                 return False
+            if final_evaluation is not None:
+                conn.execute(
+                    "UPDATE run SET manifest_json = json_set(manifest_json, '$.final_evaluation', json(?)) "
+                    "WHERE run_id = ?",
+                    (json.dumps(final_evaluation, allow_nan=False), run_id),
+                )
             if final_config is not None or quality_policy is not None:
                 conn.execute(
                     """UPDATE run SET manifest_json = json_set(
@@ -710,6 +717,8 @@ class Database:
         if arm:
             query += " AND arm = ?"
             params.append(arm)
+        else:
+            query += " AND arm != 'final_evaluation'"
         query += " ORDER BY started_at DESC;"
 
         with self.get_connection() as conn:
