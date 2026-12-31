@@ -76,11 +76,12 @@ def test_redact_value_write_scrub_and_secret_scan(tmp_path: Path) -> None:
     assert JSONLSink(dirty).scrub_keys() == 1
     assert scan_secrets(dirty) == []
 
-    # Exception sanitization never leaks planted secrets.
-    err = sanitize_exception(RuntimeError(f"auth failed with {PLANTED_OPENAI} and {PLANTED_AWS}"))
+    # Exception sanitization never leaks planted secrets or inline key=value secrets.
+    err = sanitize_exception(RuntimeError(f"auth failed with {PLANTED_OPENAI} and {PLANTED_AWS} api_key=my_short_pw"))
     assert err.startswith("RuntimeError: ")
     assert PLANTED_OPENAI not in err
     assert PLANTED_AWS not in err
+    assert "my_short_pw" not in err
     assert "[REDACTED]" in err
 
     # Metadata sidecar caches verifier and model metadata with redaction.
@@ -173,6 +174,19 @@ def test_repeated_requests_preserve_order_and_fail_closed(tmp_path: Path) -> Non
     shared = _ReplayLLMBackend(same_sink, run_id="run-replay-z")
     assert shared.complete(model, messages, 0.0, None)["content"] == "deterministic judge"
 
+    # Multi-run ambiguity also fails closed when record-level accounting differs.
+    diff_cost_path = tmp_path / "diff_cost.jsonl"
+    diff_cost_sink = JSONLSink(diff_cost_path)
+    for rid, cost in (("run-c1", 0.001), ("run-c2", 0.002)):
+        diff_cost_sink.write(
+            prompt_sha=sha, model=model, messages=messages, temperature=0.0,
+            tool_schema=None, response=same_resp, tokens_in=1, tokens_out=1,
+            cost_usd=cost, latency_ms=0.0, run_id=rid,
+        )
+    diff_cost_backend = _ReplayLLMBackend(diff_cost_sink, run_id="run-replay-c")
+    with pytest.raises(ReplayCacheMissError, match="Ambiguous replay cache"):
+        diff_cost_backend.complete(model, messages, 0.0, None)
+
 
 def test_isolated_subprocess_replay_no_credentials_no_network(tmp_path: Path) -> None:
     """Isolated child process reproduces repeated calls, scores, decisions, and costs offline."""
@@ -225,7 +239,7 @@ def test_isolated_subprocess_replay_no_credentials_no_network(tmp_path: Path) ->
     script = f"""
 import socket
 from pathlib import Path
-from oasis.db.models import Database, RunRecord, ScoreRecord, AgentInstanceRecord, AgentOutputRecord
+from oasis.db.models import Database, RunRecord, AgentInstanceRecord
 from oasis.db.sinks import SQLiteDecisionSink
 from oasis.eval.runner import ReplayCacheMissError, _ReplayLLMBackend
 from oasis.gateway.jsonl_sink import JSONLSink, scan_secrets

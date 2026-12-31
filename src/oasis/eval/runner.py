@@ -75,6 +75,7 @@ from oasis.eval.lifecycle import RunCancelled, RunConflict, RunControl, own_run
 from oasis.eval.manifest import (
     build_result_manifest,
     cache_identity,
+    capture_scorer_versions,
     classify_provenance,
     manifest_resume_issues,
     run_manifest,
@@ -261,11 +262,12 @@ class BenchmarkRunner:
 
         replay_output = self.cache_dir / "replay" / f"{job_id or 'runs'}.jsonl"
         source_run_id = run.manifest.get("replay_source_run_id")
+        clean_source_id = str(source_run_id).strip() if isinstance(source_run_id, str) and source_run_id.strip() else None
         return (
             _ReplayLLMBackend(
                 JSONLSink(cache_path),
                 run_id=run.run_id,
-                source_run_id=str(source_run_id) if source_run_id is not None else None,
+                source_run_id=clean_source_id,
             ),
             _SynchronizedJSONLSink(replay_output),
         )
@@ -771,14 +773,28 @@ class BenchmarkRunner:
         observed_models.update(record["model"] for record in gw.accounting_log)
         if context.run.mode == "live" and observed_models:
             cache_path = self.cache_dir / f"{context.run.job_id or 'runs'}.jsonl"
+            prov = classify_provenance(context.run.mode, using_fake_llm=self.fake_llm is not None)
+            scorer_versions = capture_scorer_versions()
+            verifier_version_keys = {
+                "pytest": "code_verifier",
+                "numeric_consistency": "numeric_verifier",
+                "citation_resolve": "citation_verifier",
+            }
             with _CACHE_WRITE_LOCK:
                 JSONLSink(cache_path).write_metadata(
                     verifiers={
-                        name: {"registered": True}
+                        name: {
+                            "registered": True,
+                            "version": scorer_versions.get(verifier_version_keys.get(name, "")),
+                        }
                         for name in sorted(self.verifiers)
                     },
                     model_metadata={
-                        model: {"observed": True, "mode": context.run.mode}
+                        model: {
+                            "observed": True,
+                            "mode": context.run.mode,
+                            "provenance_class": prov,
+                        }
                         for model in sorted(observed_models)
                     },
                 )

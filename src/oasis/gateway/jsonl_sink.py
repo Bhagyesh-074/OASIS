@@ -120,6 +120,11 @@ def redact_value(value: Any, patterns: Sequence[str] | None = None) -> Any:
     return _walk(value)
 
 
+_INLINE_KV_SECRET_RE: re.Pattern[str] = re.compile(
+    r"(?i)(\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|password|passwd)\s*[=:]\s*)([^\s,;'\"]+)"
+)
+
+
 def sanitize_exception(
     exc: BaseException,
     patterns: Sequence[str] | None = None,
@@ -129,6 +134,7 @@ def sanitize_exception(
     """Return a redacted, bounded exception summary safe for logs and SQLite."""
     compiled = _compile_patterns(patterns)
     msg = _redact_string(str(exc), compiled)
+    msg = _INLINE_KV_SECRET_RE.sub(r"\1[REDACTED]", msg)
     msg = " ".join(msg.split())
     if len(msg) > max_length:
         msg = msg[: max_length - 3] + "..."
@@ -447,7 +453,18 @@ class JSONLSink:
                 by_source.setdefault(str(rec.get("run_id", "")), []).append(rec)
             if len(by_source) > 1:
                 canonical_sequences = {
-                    json.dumps([r.get("response") for r in seq], sort_keys=True)
+                    json.dumps(
+                        [
+                            {
+                                "response": r.get("response"),
+                                "tokens_in": r.get("tokens_in"),
+                                "tokens_out": r.get("tokens_out"),
+                                "cost_usd": r.get("cost_usd"),
+                            }
+                            for r in seq
+                        ],
+                        sort_keys=True,
+                    )
                     for seq in by_source.values()
                 }
                 if len(canonical_sequences) == 1:
