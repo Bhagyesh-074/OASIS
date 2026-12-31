@@ -20,10 +20,14 @@ import statistics
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol
+from typing import Final, Protocol
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+# Oracle tolerance (absolute) is distinct from H1's relative 5% quality criterion (ADR-011).
+ORACLE_TOLERANCE: Final[float] = 0.03
+H1_RELATIVE_QUALITY_THRESHOLD: Final[float] = 0.95
 
 # ============================================================================
 # 1. Configuration (FR-27, ADR-011, FR-3, NFR-3)
@@ -41,7 +45,7 @@ class OracleSweepConfig(BaseModel):
 
     k_values: list[int] = Field(default_factory=lambda: [1, 2, 3, 4, 5])
     seeds: list[int] = Field(default_factory=lambda: [1, 2, 3])
-    tolerance: float = Field(default=0.03, ge=0.0)
+    tolerance: float = Field(default=ORACLE_TOLERANCE, ge=0.0)
     tranche_size: int = Field(default=10, gt=0)
     concurrency: int = Field(default=4, gt=0)
     max_retries: int = Field(default=2, ge=0)
@@ -51,22 +55,33 @@ class OracleSweepConfig(BaseModel):
     def validate_k_values(cls, v: list[int]) -> list[int]:
         if not v:
             raise ValueError("k_values must not be empty")
+        if len(set(v)) != len(v):
+            raise ValueError("k_values must not contain duplicates")
         for k in v:
-            if not (1 <= k <= 5):
+            if type(k) is not int or not (1 <= k <= 5):
                 raise ValueError(
                     f"k must be between 1 and 5 per database schema constraint, got {k}"
                 )
-        return sorted(set(v))
+        return sorted(v)
 
     @field_validator("seeds")
     @classmethod
     def validate_seeds(cls, v: list[int]) -> list[int]:
         if not v:
             raise ValueError("seeds must not be empty")
+        if len(set(v)) != len(v):
+            raise ValueError("seeds must not contain duplicates")
         for s in v:
-            if s <= 0:
+            if type(s) is not int or s <= 0:
                 raise ValueError(f"seeds must be positive integers, got {s}")
-        return sorted(set(v))
+        return sorted(v)
+
+    @field_validator("tolerance")
+    @classmethod
+    def validate_tolerance(cls, v: float) -> float:
+        if isinstance(v, bool) or not math.isfinite(v) or v < 0.0:
+            raise ValueError(f"tolerance must be a finite non-negative number, got {v!r}")
+        return float(v)
 
 
 def load_oracle_sweep_config(path: str | Path | None = None) -> OracleSweepConfig:
@@ -104,6 +119,13 @@ class RunResult:
     cost_usd: float
     tokens: int
     wall_ms: int
+    config_id: str | None = None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.quality, bool) or not math.isfinite(self.quality):
+            raise ValueError(f"quality must be a finite number, got {self.quality!r}")
+        if self.config_id is not None and (not isinstance(self.config_id, str) or not self.config_id.strip()):
+            raise ValueError("config_id must be a non-blank string or None")
 
 
 @dataclass(frozen=True)
@@ -141,26 +163,37 @@ def compute_oracle_k(
     if not results_by_k:
         return None
 
-    # Check completeness against expected k_values if provided
+    # Check exact completeness against expected k_values if provided
     if k_values is not None:
-        for k in k_values:
-            if k not in results_by_k:
-                return None
+        expected_k_set = set(k_values)
+        if set(results_by_k) - expected_k_set:
+            extra_k = sorted(set(results_by_k) - expected_k_set)
+            raise ValueError(f"Unexpected k values in oracle sweep: {extra_k}")
+        if not expected_k_set <= set(results_by_k):
+            return None
 
-    # Determine required seed count per team size k
+    # Determine required seed count per team size k (reject extra seeds so medians cannot shift)
     if expected_seeds is not None:
         required_count = expected_seeds
-        for qualities in results_by_k.values():
+        for k, qualities in results_by_k.items():
+            if len(qualities) > required_count:
+                raise ValueError(
+                    f"Unexpected extra seeds for k={k}: got {len(qualities)}, expected {required_count}"
+                )
             if len(qualities) < required_count:
                 return None
     else:
-        # If expected_seeds is not explicitly passed, check non-empty and consistent seed counts
         first_len = len(next(iter(results_by_k.values())))
         if first_len == 0:
             return None
         for qualities in results_by_k.values():
             if len(qualities) != first_len or len(qualities) == 0:
                 return None
+
+    for qualities in results_by_k.values():
+        for q in qualities:
+            if isinstance(q, bool) or not math.isfinite(q):
+                raise ValueError(f"quality must be a finite number, got {q!r}")
 
     # Compute median quality per k over seeds
     medians: dict[int, float] = {
@@ -238,7 +271,7 @@ class JsonlStore:
 
     def save(self, task_id: str, k: int, seed: int, result: RunResult) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
+        payload: dict[str, object] = {
             "task_id": task_id,
             "k": k,
             "seed": seed,
@@ -247,6 +280,8 @@ class JsonlStore:
             "tokens": result.tokens,
             "wall_ms": result.wall_ms,
         }
+        if result.config_id is not None:
+            payload["config_id"] = result.config_id
         with open(self.path, "a", encoding="utf-8", newline="\n") as f:
             f.write(json.dumps(payload) + "\n")
 
@@ -270,6 +305,7 @@ class JsonlStore:
                         cost_usd=float(data["cost_usd"]),
                         tokens=int(data["tokens"]),
                         wall_ms=int(data["wall_ms"]),
+                        config_id=data.get("config_id"),
                     )
                     results[(task_id, k, seed)] = res
                 except (json.JSONDecodeError, KeyError, ValueError, TypeError):
@@ -483,20 +519,44 @@ def summarise(
 ) -> SummaryResult:
     """Summarise store contents into OracleResult per task.
 
-    Tasks with fewer results than configured seeds across any k are listed
+    Fails closed on wrong or extra seeds, unexpected k values, or mixed
+    configurations. Tasks missing configured seeds or k values are listed
     separately in result.incomplete.
     """
+    task_list = list(tasks)
+    task_ids = {task.task_id for task in task_list}
+    expected_ks = set(config.k_values)
+    expected_seeds = set(config.seeds)
     all_runs = store.load_all()
-    grouped: dict[str, dict[int, list[float]]] = {}
+    grouped: dict[str, dict[int, dict[int, float]]] = {}
+    config_ids: set[str | None] = set()
 
     for (task_id, k, seed), result in all_runs.items():
-        grouped.setdefault(task_id, {}).setdefault(k, []).append(result.quality)
+        if task_id not in task_ids:
+            continue
+        config_ids.add(result.config_id)
+        if k not in expected_ks:
+            raise ValueError(
+                f"Unexpected team size k={k} for task {task_id!r}; expected {config.k_values}"
+            )
+        if seed not in expected_seeds:
+            raise ValueError(
+                f"Unexpected seed {seed} for task {task_id!r}, k={k}; expected {config.seeds}"
+            )
+        grouped.setdefault(task_id, {}).setdefault(k, {})[seed] = result.quality
+
+    if len(config_ids) > 1:
+        raise ValueError(f"Mixed configurations in oracle sweep store: {sorted(map(str, config_ids))}")
 
     complete_map: dict[str, OracleResult] = {}
     incomplete_list: list[str] = []
 
-    for task in tasks:
-        task_data = grouped.get(task.task_id, {})
+    for task in task_list:
+        by_k = grouped.get(task.task_id, {})
+        task_data = {
+            k: [by_seed[s] for s in config.seeds if s in by_seed]
+            for k, by_seed in sorted(by_k.items())
+        }
         res = compute_oracle_k(
             results_by_k=task_data,
             tolerance=config.tolerance,
@@ -590,22 +650,31 @@ def spearman_correlation(x: list[float], y: list[float]) -> float | None:
 class EstimatorReport:
     """Evaluation report comparing predicted MVTS against oracle ground truth (ADR-011).
 
-    Regret definitions:
-    - Size Regret: (predicted_k - oracle_k).
-      Positive values reflect over-provisioning (larger team than needed);
-      negative values reflect under-provisioning.
-    - Quality Regret: (best_median_quality - median_quality_at_predicted_k).
-      Measures quality penalty incurred by configuring team size at predicted_k
-      instead of optimal oracle_k. Always >= 0 (within float precision).
+    Empty joins and missing medians remain None rather than defaulting to 0.0.
+    Signed bias (mean_signed_bias / mean_size_regret) and absolute size error
+    (mean_abs_size_error) are reported separately so opposite errors cannot cancel
+    into an apparent perfect prediction.
     """
 
     pearson: float | None
     spearman: float | None
-    mean_size_regret: float
-    mean_quality_regret: float
-    exact_match_rate: float
+    mean_size_regret: float | None
+    mean_quality_regret: float | None
+    exact_match_rate: float | None
     clamped_count: int
     task_count: int
+    mean_abs_size_error: float | None = None
+    raw_mean_signed_bias: float | None = None
+    raw_mean_abs_size_error: float | None = None
+    clamped_low_count: int = 0
+    clamped_high_count: int = 0
+    out_of_range_predictions: dict[str, int] = field(default_factory=dict)
+    missing_median_tasks: tuple[str, ...] = ()
+    oracle_tolerance: float | None = ORACLE_TOLERANCE
+
+    @property
+    def mean_signed_bias(self) -> float | None:
+        return self.mean_size_regret
 
     @property
     def pearson_correlation(self) -> float | None:
@@ -621,47 +690,75 @@ def evaluate_estimator(
     oracle: dict[str, OracleResult],
     medians: dict[str, dict[int, float]] | None = None,
     max_k: int | None = None,
+    *,
+    min_k: int = 1,
+    oracle_tolerance: float = ORACLE_TOLERANCE,
 ) -> EstimatorReport:
     """Evaluate team-size estimator predictions against oracle ground truth.
 
-    Predictions exceeding the maximum configured k are clamped to max_k,
-    and the number of clamped predictions is recorded.
-
-    Regret definitions (ADR-011):
-    - Size Regret: (predicted_k - oracle_k)
-    - Quality Regret: (best_median_quality - median_quality_at_predicted_k)
+    Predictions outside [min_k, max_k] (default 1..5) are clamped for quality
+    regret lookup and explicitly reported in out_of_range_predictions,
+    clamped_low_count and clamped_high_count. Empty joins and missing medians
+    stay None (never 0.0).
     """
+    if type(min_k) is not int or min_k < 1:
+        raise ValueError(f"min_k must be a positive integer, got {min_k!r}")
+    if isinstance(oracle_tolerance, bool) or not math.isfinite(oracle_tolerance) or oracle_tolerance < 0.0:
+        raise ValueError(f"oracle_tolerance must be finite and non-negative, got {oracle_tolerance!r}")
+
     eval_tasks = sorted(set(predicted_mvts.keys()) & set(oracle.keys()))
     if not eval_tasks:
         return EstimatorReport(
             pearson=None,
             spearman=None,
-            mean_size_regret=0.0,
-            mean_quality_regret=0.0,
-            exact_match_rate=0.0,
+            mean_size_regret=None,
+            mean_quality_regret=None,
+            exact_match_rate=None,
             clamped_count=0,
             task_count=0,
+            mean_abs_size_error=None,
+            raw_mean_signed_bias=None,
+            raw_mean_abs_size_error=None,
+            clamped_low_count=0,
+            clamped_high_count=0,
+            out_of_range_predictions={},
+            missing_median_tasks=(),
+            oracle_tolerance=oracle_tolerance,
         )
 
-    # Determine maximum configured k
     if max_k is None:
         observed_ks = [k for res in oracle.values() for k in res.medians]
         max_k_val = max(observed_ks) if observed_ks else 5
     else:
+        if type(max_k) is not int or max_k < min_k:
+            raise ValueError(f"max_k must be an integer >= min_k ({min_k}), got {max_k!r}")
         max_k_val = max_k
 
-    clamped_count = 0
+    clamped_low = 0
+    clamped_high = 0
+    out_of_range: dict[str, int] = {}
+    missing_medians: list[str] = []
     clamped_preds: list[float] = []
     oracle_ks: list[float] = []
     size_regrets: list[float] = []
+    abs_size_errors: list[float] = []
+    raw_size_regrets: list[float] = []
+    raw_abs_size_errors: list[float] = []
     quality_regrets: list[float] = []
     exact_matches = 0
 
     for tid in eval_tasks:
         raw_pred = predicted_mvts[tid]
-        if raw_pred > max_k_val:
+        if type(raw_pred) is not int:
+            raise TypeError(f"Predicted team size for {tid!r} must be int, got {type(raw_pred).__name__}")
+        if raw_pred < min_k:
+            clamped_pred = min_k
+            clamped_low += 1
+            out_of_range[tid] = raw_pred
+        elif raw_pred > max_k_val:
             clamped_pred = max_k_val
-            clamped_count += 1
+            clamped_high += 1
+            out_of_range[tid] = raw_pred
         else:
             clamped_pred = raw_pred
 
@@ -671,36 +768,44 @@ def evaluate_estimator(
         clamped_preds.append(float(clamped_pred))
         oracle_ks.append(float(oracle_k))
 
-        # Size regret = predicted_k - oracle_k
-        size_regrets.append(float(clamped_pred - oracle_k))
+        delta = float(clamped_pred - oracle_k)
+        raw_delta = float(raw_pred - oracle_k)
+        size_regrets.append(delta)
+        abs_size_errors.append(abs(delta))
+        raw_size_regrets.append(raw_delta)
+        raw_abs_size_errors.append(abs(raw_delta))
 
-        # Quality regret = best_median - median_at_predicted_k
+        median_at_pred: float | None = None
         if medians is not None and tid in medians and clamped_pred in medians[tid]:
             median_at_pred = medians[tid][clamped_pred]
         elif clamped_pred in orc.medians:
             median_at_pred = orc.medians[clamped_pred]
-        else:
-            median_at_pred = 0.0
 
-        q_regret = max(0.0, orc.best_median - median_at_pred)
-        quality_regrets.append(q_regret)
+        if median_at_pred is None:
+            missing_medians.append(tid)
+        elif isinstance(median_at_pred, bool) or not math.isfinite(median_at_pred):
+            raise ValueError(f"Median quality for ({tid!r}, k={clamped_pred}) must be finite")
+        else:
+            quality_regrets.append(max(0.0, orc.best_median - median_at_pred))
 
         if clamped_pred == oracle_k:
             exact_matches += 1
 
     n = len(eval_tasks)
-    p_corr = pearson_correlation(clamped_preds, oracle_ks)
-    s_corr = spearman_correlation(clamped_preds, oracle_ks)
-    mean_sz = sum(size_regrets) / n
-    mean_ql = sum(quality_regrets) / n
-    exact_rate = exact_matches / n
-
     return EstimatorReport(
-        pearson=p_corr,
-        spearman=s_corr,
-        mean_size_regret=mean_sz,
-        mean_quality_regret=mean_ql,
-        exact_match_rate=exact_rate,
-        clamped_count=clamped_count,
+        pearson=pearson_correlation(clamped_preds, oracle_ks),
+        spearman=spearman_correlation(clamped_preds, oracle_ks),
+        mean_size_regret=sum(size_regrets) / n,
+        mean_quality_regret=(sum(quality_regrets) / len(quality_regrets)) if quality_regrets else None,
+        exact_match_rate=exact_matches / n,
+        clamped_count=clamped_low + clamped_high,
         task_count=n,
+        mean_abs_size_error=sum(abs_size_errors) / n,
+        raw_mean_signed_bias=sum(raw_size_regrets) / n,
+        raw_mean_abs_size_error=sum(raw_abs_size_errors) / n,
+        clamped_low_count=clamped_low,
+        clamped_high_count=clamped_high,
+        out_of_range_predictions=out_of_range,
+        missing_median_tasks=tuple(missing_medians),
+        oracle_tolerance=oracle_tolerance,
     )

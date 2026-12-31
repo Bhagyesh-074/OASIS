@@ -16,16 +16,20 @@ from pathlib import Path
 import pytest
 
 from oasis.eval.oracle_sweep import (
+    H1_RELATIVE_QUALITY_THRESHOLD,
+    ORACLE_TOLERANCE,
     InMemoryStore,
     JsonlStore,
     OracleResult,
     OracleSweepConfig,
     RunResult,
+    TaskRef,
     compute_oracle_k,
     evaluate_estimator,
     load_oracle_sweep_config,
     pearson_correlation,
     spearman_correlation,
+    summarise,
 )
 
 # ============================================================================
@@ -276,10 +280,107 @@ def test_evaluate_estimator_clamping_and_regret() -> None:
 
     # Exact match: t2 matches (5 == 5). Rate = 1/3
     assert report.exact_match_rate == pytest.approx(1.0 / 3.0)
+    assert report.mean_signed_bias == pytest.approx(1.0 / 3.0)
+    assert report.mean_abs_size_error == pytest.approx(1.0)
+    assert report.raw_mean_signed_bias == pytest.approx(2.0 / 3.0)
+    assert report.raw_mean_abs_size_error == pytest.approx(4.0 / 3.0)
+    assert report.clamped_low_count == 0
+    assert report.clamped_high_count == 1
+    assert report.out_of_range_predictions == {"t1": 6}
+    assert report.missing_median_tasks == ()
+    assert report.oracle_tolerance == ORACLE_TOLERANCE
+    assert ORACLE_TOLERANCE != pytest.approx(1.0 - H1_RELATIVE_QUALITY_THRESHOLD)
 
     # Properties
     assert report.pearson_correlation == report.pearson
     assert report.spearman_correlation == report.spearman
+
+
+def test_summarise_rejects_wrong_extra_seeds_extra_k_and_mixed_configs(tmp_path: Path) -> None:
+    cfg = OracleSweepConfig(k_values=[1, 2], seeds=[1, 2, 3], tolerance=0.03)
+    task = [TaskRef(task_id="t1", split="eval")]
+
+    # Seeds 1, 2, 99 must be rejected when 1, 2, 3 are required.
+    wrong = InMemoryStore()
+    for k in (1, 2):
+        for s in (1, 2, 99):
+            wrong.save("t1", k, s, RunResult(0.8, 0.01, 100, 10, config_id="cfg-a"))
+    with pytest.raises(ValueError, match="Unexpected seed 99"):
+        summarise(wrong, task, cfg)
+
+    # Extra seed 4 must not silently alter a median.
+    extra = InMemoryStore()
+    for k in (1, 2):
+        for s in (1, 2, 3, 4):
+            extra.save("t1", k, s, RunResult(0.9 if s == 4 else 0.5, 0.01, 100, 10, config_id="cfg-a"))
+    with pytest.raises(ValueError, match="Unexpected seed 4"):
+        summarise(extra, task, cfg)
+    with pytest.raises(ValueError, match="Unexpected extra seeds"):
+        compute_oracle_k({1: [0.5, 0.5, 0.5, 0.9]}, tolerance=0.03, expected_seeds=3)
+
+    # Extra k must be rejected.
+    extra_k = InMemoryStore()
+    for k in (1, 2, 3):
+        for s in (1, 2, 3):
+            extra_k.save("t1", k, s, RunResult(0.8, 0.01, 100, 10, config_id="cfg-a"))
+    with pytest.raises(ValueError, match="Unexpected team size k=3"):
+        summarise(extra_k, task, cfg)
+
+    # Mixed configurations (including config_id vs None) must be rejected.
+    mixed = JsonlStore(tmp_path / "mixed.jsonl")
+    mixed.save("t1", 1, 1, RunResult(0.8, 0.01, 100, 10, config_id="cfg-a"))
+    mixed.save("t1", 1, 2, RunResult(0.8, 0.01, 100, 10, config_id="cfg-b"))
+    mixed.save("t1", 1, 3, RunResult(0.8, 0.01, 100, 10, config_id="cfg-a"))
+    for s in (1, 2, 3):
+        mixed.save("t1", 2, s, RunResult(0.8, 0.01, 100, 10, config_id="cfg-a"))
+    with pytest.raises(ValueError, match="Mixed configurations"):
+        summarise(mixed, task, cfg)
+
+    # Identical config_id round-trips through JsonlStore cleanly.
+    clean = JsonlStore(tmp_path / "clean.jsonl")
+    for k in (1, 2):
+        for s in (1, 2, 3):
+            clean.save("t1", k, s, RunResult(0.8 if k == 1 else 0.82, 0.01, 100, 10, config_id="cfg-a"))
+    summary = summarise(clean, task, cfg)
+    assert summary["t1"].oracle_k == 1 and summary.incomplete == []
+
+
+def test_evaluate_estimator_empty_join_opposite_errors_missing_medians_and_low_clamp() -> None:
+    oracle = {
+        "t1": OracleResult(oracle_k=3, best_median=0.90, medians={1: 0.50, 3: 0.90, 5: 0.90}),
+        "t2": OracleResult(oracle_k=3, best_median=0.90, medians={1: 0.50, 3: 0.90, 5: 0.90}),
+    }
+    # Empty join keeps every metric undefined (None), never 0.0.
+    empty = evaluate_estimator({"other": 2}, oracle)
+    assert empty.task_count == 0
+    assert empty.mean_size_regret is None
+    assert empty.mean_signed_bias is None
+    assert empty.mean_abs_size_error is None
+    assert empty.mean_quality_regret is None
+    assert empty.exact_match_rate is None
+
+    # Opposite errors (-2 and +2) cancel in signed bias but NOT in absolute size error.
+    opp = evaluate_estimator({"t1": 1, "t2": 5}, oracle)
+    assert opp.mean_signed_bias == pytest.approx(0.0)
+    assert opp.mean_abs_size_error == pytest.approx(2.0)
+    assert opp.exact_match_rate == pytest.approx(0.0)
+
+    # Out-of-range low (0) and high (7) predictions are both clamped and reported;
+    # missing median at k=2 stays undefined instead of becoming 0.0.
+    missing_med = evaluate_estimator(
+        {"t1": 0, "t2": 7},
+        {
+            "t1": OracleResult(oracle_k=3, best_median=0.90, medians={3: 0.90}),
+            "t2": OracleResult(oracle_k=3, best_median=0.90, medians={3: 0.90}),
+        },
+        max_k=5,
+    )
+    assert missing_med.clamped_low_count == 1
+    assert missing_med.clamped_high_count == 1
+    assert missing_med.clamped_count == 2
+    assert missing_med.out_of_range_predictions == {"t1": 0, "t2": 7}
+    assert missing_med.missing_median_tasks == ("t1", "t2")
+    assert missing_med.mean_quality_regret is None
 
 
 # ============================================================================
@@ -306,6 +407,12 @@ def test_oracle_sweep_config_validation() -> None:
     # Non-positive seed
     with pytest.raises(ValueError, match="seeds must be positive"):
         OracleSweepConfig(seeds=[0, 1])
+
+    # Duplicate seeds/k rejected
+    with pytest.raises(ValueError, match="duplicates"):
+        OracleSweepConfig(seeds=[1, 1, 2])
+    with pytest.raises(ValueError, match="duplicates"):
+        OracleSweepConfig(k_values=[1, 1, 2])
 
     # Negative tolerance
     with pytest.raises(ValueError):
