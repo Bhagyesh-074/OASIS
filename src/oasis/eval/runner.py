@@ -11,6 +11,7 @@ Operational constraints:
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
 import os
 import time
@@ -74,6 +75,7 @@ from oasis.eval.lifecycle import RunCancelled, RunConflict, RunControl, own_run
 from oasis.eval.manifest import (
     build_result_manifest,
     cache_identity,
+    capture_scorer_versions,
     classify_provenance,
     manifest_resume_issues,
     run_manifest,
@@ -91,7 +93,7 @@ from oasis.eval.study_design import (
 from oasis.eval.turns import TurnSession
 from oasis.gateway._hash import hash_request
 from oasis.gateway.fake_llm import FakeLLM
-from oasis.gateway.jsonl_sink import JSONLSink
+from oasis.gateway.jsonl_sink import JSONLSink, sanitize_exception
 from oasis.gateway.litellm_hooks import Gateway, GatewayHaltError
 from oasis.gateway.live import LiveBackend as _LiteLLMBackend
 from oasis.gateway.live import LiveSettings
@@ -133,10 +135,19 @@ class _SynchronizedJSONLSink(JSONLSink):
 
 
 class _ReplayLLMBackend:
-    """Serve responses from the recorded JSONL cache without network access."""
+    """Serve recorded responses in exact write order without network access."""
 
-    def __init__(self, sink: JSONLSink) -> None:
+    def __init__(
+        self,
+        sink: JSONLSink,
+        *,
+        run_id: str | None = None,
+        source_run_id: str | None = None,
+    ) -> None:
         self._sink = sink
+        self._run_id = run_id
+        self._source_run_id = source_run_id
+        self._cursors: dict[str, int] = {}
 
     def complete(
         self,
@@ -146,12 +157,24 @@ class _ReplayLLMBackend:
         tool_schema: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         prompt_sha = hash_request(model, messages, temperature, tool_schema)
-        record = self._sink.lookup_full(prompt_sha)
-        if record is None:
+        try:
+            records = self._sink.lookup_sequence(
+                prompt_sha, run_id=self._source_run_id or self._run_id,
+            )
+        except LookupError as exc:
+            raise ReplayCacheMissError(sanitize_exception(exc)) from exc
+        if not records:
             raise ReplayCacheMissError(
                 f"No cached response for prompt hash {prompt_sha}"
             )
-        return dict(record["response"])
+        idx = self._cursors.get(prompt_sha, 0)
+        if idx >= len(records):
+            raise ReplayCacheMissError(
+                f"Exhausted {len(records)} cached response(s) for prompt hash "
+                f"{prompt_sha} at occurrence {idx + 1}"
+            )
+        self._cursors[prompt_sha] = idx + 1
+        return copy.deepcopy(dict(records[idx]["response"]))
 
 
 def load_budget_profile(profile_name: str = "moderate") -> Budget:
@@ -238,7 +261,16 @@ class BenchmarkRunner:
             return _LiteLLMBackend(self.spend), _SynchronizedJSONLSink(cache_path)
 
         replay_output = self.cache_dir / "replay" / f"{job_id or 'runs'}.jsonl"
-        return _ReplayLLMBackend(JSONLSink(cache_path)), _SynchronizedJSONLSink(replay_output)
+        source_run_id = run.manifest.get("replay_source_run_id")
+        clean_source_id = str(source_run_id).strip() if isinstance(source_run_id, str) and source_run_id.strip() else None
+        return (
+            _ReplayLLMBackend(
+                JSONLSink(cache_path),
+                run_id=run.run_id,
+                source_run_id=clean_source_id,
+            ),
+            _SynchronizedJSONLSink(replay_output),
+        )
 
     def get_adapter(self, framework: str) -> AdapterBase:
         """Instantiate framework-specific adapter."""
@@ -670,11 +702,11 @@ class BenchmarkRunner:
             status_detail = halt["halt_reason"]
         except IncompatibleEmbeddingError as exc:
             status = "failed"
-            status_detail = f"incompatible_embedding: {exc}"
-            decision_log.record("CM", "retrieve_incompatible", {"task_id": context.task.task_id}, str(exc))
+            status_detail = f"incompatible_embedding: {sanitize_exception(exc)}"
+            decision_log.record("CM", "retrieve_incompatible", {"task_id": context.task.task_id}, sanitize_exception(exc))
         except ReplayCacheMissError as exc:
             status = "failed"
-            status_detail = f"cache_miss_in_replay: {exc}"
+            status_detail = f"cache_miss_in_replay: {sanitize_exception(exc)}"
         except Exception as exc:  # noqa: BLE001 — provider and adapter errors must finalize the run.
             status = "failed"
             status_detail = f"execution_error: {type(exc).__name__}"
@@ -739,6 +771,33 @@ class BenchmarkRunner:
             orch_ms = max(0, int(elapsed_ms - provider_latency_ms))
 
         observed_models.update(record["model"] for record in gw.accounting_log)
+        if context.run.mode == "live" and observed_models:
+            cache_path = self.cache_dir / f"{context.run.job_id or 'runs'}.jsonl"
+            prov = classify_provenance(context.run.mode, using_fake_llm=self.fake_llm is not None)
+            scorer_versions = capture_scorer_versions()
+            verifier_version_keys = {
+                "pytest": "code_verifier",
+                "numeric_consistency": "numeric_verifier",
+                "citation_resolve": "citation_verifier",
+            }
+            with _CACHE_WRITE_LOCK:
+                JSONLSink(cache_path).write_metadata(
+                    verifiers={
+                        name: {
+                            "registered": True,
+                            "version": scorer_versions.get(verifier_version_keys.get(name, "")),
+                        }
+                        for name in sorted(self.verifiers)
+                    },
+                    model_metadata={
+                        model: {
+                            "observed": True,
+                            "mode": context.run.mode,
+                            "provenance_class": prov,
+                        }
+                        for model in sorted(observed_models)
+                    },
+                )
         tot_tokens = budget_state.consumed("max_tokens")
         tot_cost = budget_state.consumed("max_cost_usd")
         tot_calls = budget_state.consumed("max_calls")
