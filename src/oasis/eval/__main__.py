@@ -120,7 +120,7 @@ async def run_reproduction(
             "The matrix produced no run records; no result files were written."
         )
     raw_runs = prepare_analysis_population(db, job_id=job_id)
-    summary = compute_metrics_summary(raw_runs)
+    summary = compute_metrics_summary(raw_runs, expected_seeds=seeds)
     planned_cells = len(tasks) * len(arms) * len(seeds)
     summary["execution"] = {
         "planned_cells": planned_cells,

@@ -602,7 +602,13 @@ def compute_metrics_summary(
         "interactions": {},
     }
 
+    factorial_set = set(DESIGN.factorial.keys())
     holm_families: dict[str, list[tuple[str, float]]] = {
+        "quality_composite": [],
+        "total_cost_usd": [],
+        "total_tokens": [],
+    }
+    exploratory_holm_families: dict[str, list[tuple[str, float]]] = {
         "quality_composite": [],
         "total_cost_usd": [],
         "total_tokens": [],
@@ -679,7 +685,12 @@ def compute_metrics_summary(
                 )
                 summary["comparisons"][metric][arm] = comp
                 if comp["wilcoxon_p_value"] is not None:
-                    holm_families[metric].append((arm, float(comp["wilcoxon_p_value"])))
+                    target_family = (
+                        holm_families[metric]
+                        if arm in factorial_set
+                        else exploratory_holm_families[metric]
+                    )
+                    target_family.append((arm, float(comp["wilcoxon_p_value"])))
                 if metric == "quality_composite":
                     q_comp = comp
                     p_val = comp["wilcoxon_p_value"]
@@ -721,16 +732,18 @@ def compute_metrics_summary(
             "holm_adjusted_p_value": None,
         }
 
-    # Separate Holm-Bonferroni correction families for quality, cost, and tokens.
-    for metric, entries in holm_families.items():
-        if not entries:
-            continue
-        adj_p = holm_bonferroni([p for _, p in entries])
-        for (arm, _), adj in zip(entries, adj_p, strict=True):
-            rounded = round(adj, 6)
-            summary["comparisons"][metric][arm]["holm_adjusted_p_value"] = rounded
-            if metric == "quality_composite":
-                summary["arms"][arm]["holm_adjusted_p_value"] = rounded
+    # Separate Holm-Bonferroni correction families for factorial vs exploratory arms,
+    # and separately across quality, cost, and tokens (EXPERIMENT_DESIGN.md).
+    for families in (holm_families, exploratory_holm_families):
+        for metric, entries in families.items():
+            if not entries:
+                continue
+            adj_p = holm_bonferroni([p for _, p in entries])
+            for (arm, _), adj in zip(entries, adj_p, strict=True):
+                rounded = round(adj, 6)
+                summary["comparisons"][metric][arm]["holm_adjusted_p_value"] = rounded
+                if metric == "quality_composite":
+                    summary["arms"][arm]["holm_adjusted_p_value"] = rounded
 
     if has_task_seed and set(DESIGN.factorial).issubset(set(arms)):
         for metric in ("quality_composite", "total_cost_usd", "total_tokens"):

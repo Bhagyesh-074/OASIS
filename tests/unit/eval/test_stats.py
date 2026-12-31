@@ -420,6 +420,31 @@ class TestMetricsSummaryAndRecall:
         assert summary["comparisons"]["total_cost_usd"]["full"]["unit"] == "usd"
         assert summary["comparisons"]["total_tokens"]["full"]["unit"] == "tokens"
 
+        # Adding an exploratory arm must NOT alter Holm-adjusted p-values for factorial arms.
+        with_exploratory = list(runs)
+        for idx in range(1, 7):
+            with_exploratory.append({
+                "arm": "single_agent",
+                "task_id": f"t{idx}",
+                "seed": 1,
+                "status": "completed",
+                "quality_composite": 0.01,
+                "total_cost_usd": 0.01,
+                "total_tokens": 100,
+                "wall_ms": 50,
+                "supervision_tokens": 0,
+                "compliant_all": 1,
+            })
+        summary_with_exp = compute_metrics_summary(with_exploratory, n_resamples=200, seed=7)
+        for farm in DESIGN.factorial:
+            if farm == "vanilla_fixed":
+                continue
+            assert (
+                summary_with_exp["arms"][farm]["holm_adjusted_p_value"]
+                == summary["arms"][farm]["holm_adjusted_p_value"]
+            )
+        assert summary_with_exp["arms"]["single_agent"]["holm_adjusted_p_value"] is not None
+
     def test_prepare_analysis_population_preserves_failures_halts_and_collapses_retries(
         self, tmp_path,
     ) -> None:
