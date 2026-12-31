@@ -442,11 +442,20 @@ class JSONLSink:
             exact = [copy.deepcopy(rec) for rec in matches if rec.get("run_id") == run_id]
             if exact:
                 return exact
-            source_runs = {rec.get("run_id", "") for rec in matches}
-            if len(source_runs) > 1:
+            by_source: dict[str, list[dict[str, Any]]] = {}
+            for rec in matches:
+                by_source.setdefault(str(rec.get("run_id", "")), []).append(rec)
+            if len(by_source) > 1:
+                canonical_sequences = {
+                    json.dumps([r.get("response") for r in seq], sort_keys=True)
+                    for seq in by_source.values()
+                }
+                if len(canonical_sequences) == 1:
+                    first_seq = next(iter(by_source.values()))
+                    return [copy.deepcopy(rec) for rec in first_seq]
                 raise LookupError(
                     f"Ambiguous replay cache for prompt hash {prompt_sha}: "
-                    f"found {len(source_runs)} distinct source runs"
+                    f"found {len(by_source)} distinct source runs with different responses"
                 )
         return [copy.deepcopy(rec) for rec in matches]
 

@@ -140,7 +140,27 @@ class TestScrubFullPipeline:
         ]
         assert len(pre_records) == 5
 
-        # Confirm injected keys are indeed in raw log prior to scrub
+        # Step 48: Gateway/JSONLSink redacts secrets on write so raw keys never hit disk.
+        raw_text_on_write = log_path.read_text(encoding="utf-8")
+        assert injected_key_1 not in raw_text_on_write
+        assert injected_key_2 not in raw_text_on_write
+        assert "[REDACTED]" in raw_text_on_write
+
+        # Simulate a legacy unredacted export containing both keys on records 2 and 3.
+        legacy_records = [dict(rec) for rec in pre_records]
+        legacy_records[2] = {
+            **legacy_records[2],
+            "messages": msgs_3,
+            "response": {**legacy_records[2]["response"], "content": resp_3["content"]},
+        }
+        legacy_records[3] = {
+            **legacy_records[3],
+            "response": {**legacy_records[3]["response"], "content": resp_4["content"]},
+        }
+        log_path.write_text(
+            "\n".join(json.dumps(rec, sort_keys=False, ensure_ascii=True) for rec in legacy_records) + "\n",
+            encoding="utf-8",
+        )
         raw_text_before = log_path.read_text(encoding="utf-8")
         assert injected_key_1 in raw_text_before
         assert injected_key_2 in raw_text_before
