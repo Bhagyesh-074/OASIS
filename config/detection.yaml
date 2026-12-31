@@ -1,0 +1,11 @@
+# Provisional detection matching and reference-detector protocol (FR-28, ADR-014).
+# Placeholder values pending calibration on the calibration split (Step 55).
+version: detection-v1
+layer_match_window_steps: 0
+flag_match_window_steps: 2
+random_flag_rate: 0.15
+drift_only_threshold: 0.5
+layer_thresholds:
+  l1_embed: 0.5
+  l2_judge: 0.5
+  l3_verifier: 0.5

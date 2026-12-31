@@ -61,6 +61,15 @@ from oasis.db.spend import SCALE, SpendLedger
 from oasis.eval.condition_audit import audit_condition
 from oasis.eval.final_scoring import POLICY, benchmark_task, evaluate, judge_answer
 from oasis.eval.fixture_quality import reference_quality
+from oasis.eval.injection.config import InjectionConfig
+from oasis.eval.injection.detection import (
+    capture_run_observations,
+    load_detection_config,
+    match_detections,
+    persist_match_result,
+)
+from oasis.eval.injection.injector import Injector
+from oasis.eval.injection.sink import InMemoryInjectionSink
 from oasis.eval.lifecycle import RunCancelled, RunConflict, RunControl, own_run
 from oasis.eval.manifest import run_manifest
 from oasis.eval.monitor import OutputMonitor, Verifier
@@ -147,6 +156,15 @@ def load_budget_profile(profile_name: str = "moderate") -> Budget:
 
 
 @dataclass(frozen=True)
+class InjectionPlan:
+    """Explicit blinded boundary injection input for a single evaluation run."""
+
+    config: InjectionConfig
+    off_topic_bank: tuple[str, ...]
+    substitution_pool: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class RunContext:
     """Resources owned by one claimed attempt. The runner owns their lifetime."""
 
@@ -166,6 +184,8 @@ class RunContext:
     monitor_scores: dict[str, float] = field(default_factory=dict)
     benchmark: BenchmarkTask | None = None
     turns_per_slot: int = 1
+    injection: InjectionPlan | None = None
+    detection_summary: dict[str, Any] = field(default_factory=dict)
 
 
 class BenchmarkRunner:
@@ -309,6 +329,7 @@ class BenchmarkRunner:
         estimator: Literal["heuristic", "llm_planner"] = "heuristic",
         memory_scope: MemoryScope | None = None,
         study: bool = False,
+        injection: InjectionPlan | None = None,
     ) -> RunRecord:
         """Execute one run. Memory lookup is opt-in for tce_rbe and required for full."""
         if arm not in ARMS and arm not in _UNAVAILABLE_ARMS:
@@ -319,6 +340,8 @@ class BenchmarkRunner:
             )
 
         validate_framework(arm, framework)
+        if injection is not None and not isinstance(injection, InjectionPlan):
+            raise TypeError(f"Expected InjectionPlan or None, got {type(injection).__name__}")
         switches = ARMS[arm]
         if use_memory and arm not in ("tce_rbe", "full"):
             raise ValueError("Memory lookup requires the tce_rbe or full arm")
@@ -409,6 +432,8 @@ class BenchmarkRunner:
                 raise ValueError("Retry mismatch for turn schedule")
             manifest = run_manifest(run, use_memory=use_memory, estimator=estimator, memory_scope=memory_scope)
             manifest.update(turns_per_slot=turns_per_slot, study=study)
+            if injection is not None and injection.config.enabled:
+                manifest.update(injection_enabled=True, detection_version=load_detection_config().version)
             run.manifest_json = manifest
             terminal = TerminalWrites() if arm == "full" else None
             decision_log = DecisionLog(run_id, SQLiteDecisionSink(self.db, run_id, terminal=terminal))
@@ -436,6 +461,7 @@ class BenchmarkRunner:
                     memory=SQLiteMemoryStore(self.db, run_id, terminal=terminal),
                     gateway=gateway, backend_type=type(backend), adapter=self.get_adapter(run.framework),
                     use_memory=use_memory, estimator=estimator, benchmark=benchmark, turns_per_slot=turns_per_slot,
+                    injection=injection,
                 )
                 worker = asyncio.create_task(self._execute_run(context))
                 try:
@@ -648,6 +674,7 @@ class BenchmarkRunner:
                     quality_composite=quality, final_config=final_config if arm == "full" else None,
                     quality_policy=quality_policy if status == "completed" else None,
                     final_evaluation=final_evaluation,
+                    detection_summary=context.detection_summary or None,
                     terminal=terminal, status=status, status_detail=status_detail,
                     wall_ms=wall_ms, orchestration_ms=orch_ms, observed_models=observed_models,
                 )
@@ -659,6 +686,7 @@ class BenchmarkRunner:
                     run_id=run_id, totals=totals, compliant_all=compliant_all,
                     status=status, status_detail=f"finalization_error: {type(exc).__name__}",
                     final_evaluation=final_evaluation,
+                    detection_summary=context.detection_summary or None,
                     wall_ms=wall_ms, orchestration_ms=orch_ms, observed_models=observed_models,
                 )
 
@@ -852,7 +880,16 @@ class BenchmarkRunner:
     ) -> dict[str, Any]:
         control = context.control
         adapter = context.adapter
-        turns = TurnSession(context, agent_instances, roles)
+        injector = None
+        sub_pool: tuple[str, ...] = ()
+        if context.injection is not None and context.injection.config.enabled:
+            injector = Injector(
+                context.injection.config,
+                InMemoryInjectionSink(),
+                context.injection.off_topic_bank,
+            )
+            sub_pool = context.injection.substitution_pool
+        turns = TurnSession(context, agent_instances, roles, injector=injector, substitution_pool=sub_pool)
         task_prompt = context.task.statement
         monitor = None
         replacement = None
@@ -906,6 +943,16 @@ class BenchmarkRunner:
             finally:
                 if replacement is not None:
                     replacement.expire_pending_swaps()
+                if injector is not None and monitor is not None:
+                    detection_cfg = load_detection_config()
+                    observations, _, flagged = capture_run_observations(self.db, context.run.run_id, detection_cfg)
+                    ground_truth = self.db.get_injected_failures(context.run.run_id)
+                    if ground_truth:
+                        match_result = match_detections(
+                            ground_truth, observations, detection_cfg, flagged_outputs=flagged,
+                        )
+                        persist_match_result(self.db, match_result)
+                        context.detection_summary.update(match_result.summary())
         return turns.final_config()
 
     async def run_matrix(

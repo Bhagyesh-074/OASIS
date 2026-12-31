@@ -118,6 +118,7 @@ class Injector:
         agent_id: str,
         step: int,
         substitution_pool: Sequence[str],
+        output_id: str | None = None,
     ) -> InjectionResult:
         """Conditionally corrupt agent output according to the six-type taxonomy.
 
@@ -235,7 +236,7 @@ class Injector:
             step=step,
             failure_type=chosen_type,
             severity=chosen_severity,
-            output_id=None,
+            output_id=output_id,
             detected=False,
             detected_at_step=None,
             detected_by_layer=None,
