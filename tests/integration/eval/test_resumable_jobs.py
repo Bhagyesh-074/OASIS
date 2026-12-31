@@ -306,10 +306,42 @@ async def test_detection_job_is_isolated_from_primary_quality_and_guards_mismatc
     assert all(r.manifest.get("injection_enabled") is True for r in det_runs)
     assert any(db.get_injected_failures(r.run_id) for r in det_runs)
 
-    # Reusing detection job_id as a primary matrix job fails closed.
+    # Reusing detection job_id as a primary matrix job or with changed off_topic_bank fails closed.
     reuse_spec = JobSpec(job_id="det-5", kind="matrix", task_ids=tids, arms=("monitor_only",), seeds=(1,))
     with pytest.raises(ValueError, match="manifest mismatch"):
         await run_job(runner, tasks, reuse_spec, budget=budget)
+    changed_bank = InjectionPlan(
+        config=plan.config,
+        off_topic_bank=("Different off-topic essay bank.",),
+    )
+    with pytest.raises(ValueError, match="manifest mismatch"):
+        await run_job(runner, tasks, det_spec, budget=budget, injection=changed_bank)
+
+    # Wrong memory_scope on a full run fails closed on resume.
+    mem_spec = JobSpec(
+        job_id="mem-scope-guard", kind="memory", task_ids=(tasks[0].task_id,),
+        arms=("full",), seeds=(1,), memory_conditions=("warm",),
+    )
+    mem_cid = job_config_id(mem_spec, budget=budget, mode="live")
+    db.create_run(
+        RunRecord(
+            run_id="wrong-scope-run", task_id=tasks[0].task_id, job_id="mem-scope-guard",
+            arm="full", seed=1, framework="langgraph", mode="live", status="completed",
+            budget_json=budget.model_dump(),
+            manifest_json={
+                "job_config_id": mem_cid,
+                "job_kind": "memory",
+                "memory_scope": {
+                    "session_id": "tampered-session",
+                    "condition": "warm",
+                    "position": 0,
+                    "task_order": [tasks[0].task_id],
+                },
+            },
+        )
+    )
+    with pytest.raises(ValueError, match="Memory scope mismatch"):
+        await run_job(runner, [tasks[0]], mem_spec, budget=budget)
 
     # Active run in a job blocks resume.
     cid = job_config_id(matrix_spec, budget=budget, mode="live")

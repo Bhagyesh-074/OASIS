@@ -299,7 +299,7 @@ def _validate_and_read_runs(
     *,
     allow_active: bool = False,
 ) -> tuple[list[RunRecord], dict[CellKey, RunRecord], dict[CellKey, list[RunRecord]]]:
-    valid_keys = {cell.key for cell in cells}
+    cells_by_key = {cell.key: cell for cell in cells}
     expected_injection = spec.kind == "detection"
     raw_runs = sorted(db.list_runs(job_id=spec.job_id), key=lambda r: (r.started_at or "", r.run_id))
     by_cell: dict[CellKey, list[RunRecord]] = {}
@@ -311,6 +311,10 @@ def _validate_and_read_runs(
             raise ValueError(
                 f"Job manifest mismatch for run {run.run_id!r} in job {spec.job_id!r}"
             )
+        if run.oracle_k is not None:
+            raise ValueError(
+                f"Oracle run {run.run_id!r} cannot be mixed into {spec.kind} job {spec.job_id!r}"
+            )
         if run.framework != spec.framework or run.mode != mode:
             raise ValueError(
                 f"Job framework/mode mismatch for run {run.run_id!r} in job {spec.job_id!r}"
@@ -320,10 +324,22 @@ def _validate_and_read_runs(
                 f"Injection contamination detected for run {run.run_id!r} in {spec.kind} job {spec.job_id!r}"
             )
         key = _cell_key_from_run(run)
-        if key not in valid_keys:
+        expected_cell = cells_by_key.get(key)
+        if expected_cell is None:
             raise ValueError(
                 f"Run {run.run_id!r} with cell {key} is outside job {spec.job_id!r} schedule"
             )
+        if expected_cell.arm == "full":
+            expected_scope = MemoryScope(
+                session_id=session_id_for(spec.job_id, expected_cell.seed, expected_cell.arm, expected_cell.condition),
+                condition=expected_cell.condition,
+                position=expected_cell.position,
+                task_order=expected_cell.task_order,
+            )
+            if run.memory_scope != expected_scope:
+                raise ValueError(
+                    f"Memory scope mismatch for run {run.run_id!r} in job {spec.job_id!r}"
+                )
         if run.status in ("queued", "running"):
             if not allow_active:
                 raise ValueError(
