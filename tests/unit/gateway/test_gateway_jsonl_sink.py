@@ -376,10 +376,17 @@ class TestScrubKeys:
     def test_scrub_removes_openai_key(
         self, sink: JSONLSink, log_path: Path
     ) -> None:
-        """sk-… patterns are redacted."""
+        """write() redacts on disk AND scrub_keys() cleans legacy raw JSONL files."""
         key = "sk-" + "mockkey" + "0" * 40
         self._write_with_key(sink, key)
+        assert key not in log_path.read_text(encoding="utf-8")
+        assert "[REDACTED]" in log_path.read_text(encoding="utf-8")
 
+        # Legacy unredacted JSONL record written directly to disk:
+        log_path.write_text(
+            json.dumps({"prompt_sha": hash_request(MODEL_A, MSGS_A), "response": {"content": key}}) + "\n",
+            encoding="utf-8",
+        )
         modified = sink.scrub_keys()
         assert modified == 1
 
@@ -390,7 +397,7 @@ class TestScrubKeys:
     def test_scrub_removes_bearer_token(
         self, sink: JSONLSink, log_path: Path
     ) -> None:
-        """Bearer tokens in Authorization headers are redacted."""
+        """Bearer tokens in Authorization headers are redacted on write and scrub."""
         token = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.payload.signature"
         sha = hash_request(MODEL_A, MSGS_A)
         sink.write(
@@ -406,7 +413,13 @@ class TestScrubKeys:
             tokens_in=5, tokens_out=2,
             cost_usd=0.0, latency_ms=1.0,
         )
+        assert f"Bearer {token}" not in log_path.read_text(encoding="utf-8")
 
+        # Legacy unredacted file:
+        log_path.write_text(
+            json.dumps({"prompt_sha": sha, "response": {"headers": {"Authorization": f"Bearer {token}"}}}) + "\n",
+            encoding="utf-8",
+        )
         modified = sink.scrub_keys()
         assert modified == 1
 
@@ -437,11 +450,15 @@ class TestScrubKeys:
         assert record["model"] == MODEL_A
 
     def test_scrub_invalidates_index(
-        self, sink: JSONLSink
+        self, sink: JSONLSink, log_path: Path
     ) -> None:
-        """After scrubbing, lookup returns the scrubbed version."""
+        """After scrubbing a legacy raw log, lookup returns the scrubbed version."""
         key = "sk-" + "TEST" + "1" * 38
-        sha = self._write_with_key(sink, key)
+        sha = hash_request(MODEL_A, MSGS_A)
+        log_path.write_text(
+            json.dumps({"prompt_sha": sha, "response": {"content": key}}) + "\n",
+            encoding="utf-8",
+        )
 
         # Build index before scrub
         resp_before = sink.lookup(sha)
@@ -485,17 +502,11 @@ class TestScrubKeys:
 class TestModuleScrub:
     """Module-level scrub(path) function."""
 
-    def test_scrub_function(self, sink: JSONLSink, log_path: Path) -> None:
+    def test_scrub_function(self, log_path: Path) -> None:
         sha = hash_request(MODEL_A, MSGS_A)
-        sink.write(
-            prompt_sha=sha,
-            model=MODEL_A,
-            messages=MSGS_A,
-            temperature=0.0,
-            tool_schema=None,
-            response={"api_key": "sk-" + "mockkey" + "2" * 38},
-            tokens_in=5, tokens_out=2,
-            cost_usd=0.0, latency_ms=1.0,
+        log_path.write_text(
+            json.dumps({"prompt_sha": sha, "response": {"api_key": "sk-" + "mockkey" + "2" * 38}}) + "\n",
+            encoding="utf-8",
         )
         modified = scrub(log_path)
         assert modified == 1

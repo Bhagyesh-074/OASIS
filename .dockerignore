@@ -1,0 +1,27 @@
+# Build-context exclusions (NFR-6 / Step 48): never copy secrets or run artifacts into images.
+.git
+.github
+.venv
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+credentials*
+secrets*
+artifacts/
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/*.jsonl
+baselines-*
+frontend/node_modules
+frontend/dist
+**/__pycache__
+*.pyc
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.coverage

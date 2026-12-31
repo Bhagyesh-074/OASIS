@@ -34,7 +34,7 @@ from typing import Any, Literal
 from oasis.db.spend import SpendLedger
 from oasis.gateway._hash import hash_request
 from oasis.gateway.fake_llm import FakeLLM, FakeLLMCallError
-from oasis.gateway.jsonl_sink import JSONLSink
+from oasis.gateway.jsonl_sink import JSONLSink, sanitize_exception
 from oasis.gateway.live import LiveBackend
 from oasis.rbe.admission import AdmissionController, handle_halt
 from oasis.rbe.budget import BudgetState
@@ -751,6 +751,7 @@ class Gateway:
                 {
                     "call_id": call_id,
                     "error_type": type(exc).__name__,
+                    "error_detail": sanitize_exception(exc),
                     "model": call_data["model"],
                     "seed_control": call_data.get("seed_control"),
                 },
