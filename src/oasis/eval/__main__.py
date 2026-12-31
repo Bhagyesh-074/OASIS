@@ -13,7 +13,7 @@ from typing import Literal
 from oasis.db.models import Database
 from oasis.eval.manifest import REPO_ROOT, capture_environment
 from oasis.eval.runner import BenchmarkRunner
-from oasis.eval.stats import compute_metrics_summary
+from oasis.eval.stats import compute_metrics_summary, prepare_analysis_population
 from oasis.eval.study_design import ARMS, DEFAULT_MATRIX_ARMS
 
 
@@ -119,21 +119,7 @@ async def run_reproduction(
         raise RuntimeError(
             "The matrix produced no run records; no result files were written."
         )
-    raw_runs = [
-        {
-            "run_id": run.run_id,
-            "task_id": run.task_id,
-            "arm": run.arm,
-            "seed": run.seed,
-            "quality_composite": run.quality_composite,
-            "total_cost_usd": run.total_cost_usd,
-            "total_tokens": run.total_tokens,
-            "wall_ms": run.wall_ms,
-            "supervision_tokens": run.supervision_tokens,
-            "compliant_all": run.compliant_all,
-        }
-        for run in db_runs
-    ]
+    raw_runs = prepare_analysis_population(db, job_id=job_id)
     summary = compute_metrics_summary(raw_runs)
     planned_cells = len(tasks) * len(arms) * len(seeds)
     summary["execution"] = {
