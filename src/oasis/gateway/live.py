@@ -67,13 +67,19 @@ class LiveBackend:
         model = request["model"]
 
         started = time.perf_counter()
-        response = litellm.completion(
-            model=model,
-            messages=request["messages"],
-            temperature=request["temperature"],
-            max_tokens=self.live_settings.max_output_tokens,
-            num_retries=0,
-        )
+        completion_kwargs: dict[str, Any] = {
+            "model": model,
+            "messages": request["messages"],
+            "temperature": request["temperature"],
+            "max_tokens": self.live_settings.max_output_tokens,
+            "num_retries": 0,
+        }
+        seed = request.get("seed")
+        if seed is not None:
+            if type(seed) is not int or not 0 <= seed <= 0x7FFFFFFF:
+                raise ValueError("Provider seed must be an integer in [0, 2^31 - 1]")
+            completion_kwargs["seed"] = seed
+        response = litellm.completion(**completion_kwargs)
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         choice = response.choices[0]
         content = choice.message.content

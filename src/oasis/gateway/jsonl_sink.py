@@ -94,6 +94,7 @@ class JSONLSink:
         run_id: str = "",
         agent_id: str = "",
         purpose: str = "productive",
+        seed_control: dict[str, Any] | None = None,
     ) -> None:
         """Append a single request/response record.
 
@@ -151,6 +152,8 @@ class JSONLSink:
             "latency_ms": latency_ms,
             "ts": datetime.now(UTC).isoformat(),
         }
+        if seed_control is not None:
+            record["seed_control"] = seed_control
 
         self._path.parent.mkdir(parents=True, exist_ok=True)
         with self._path.open("a", encoding="utf-8") as f:

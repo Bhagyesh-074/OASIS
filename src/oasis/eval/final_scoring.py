@@ -21,6 +21,7 @@ from oasis.db.models import (
 from oasis.db.sinks import SQLiteDecisionSink
 from oasis.db.spend import SpendLedger
 from oasis.gateway.litellm_hooks import Gateway, GatewayHaltError
+from oasis.opportunities import Opportunity
 from oasis.rbe.budget import Budget, BudgetState
 from oasis.rtpm.l3_verifiers.citation_resolve import verify_citations
 from oasis.rtpm.l3_verifiers.evidence import (
@@ -154,6 +155,7 @@ def judge_answer(
         )
         response = gateway.call_supervision(
             "final_judge", model=JUDGE_MODEL, messages=research_messages(stimulus), trigger_id=output_id,
+            seed=Opportunity(source.seed, source.task_id, "final_judge", 1).provider_seed("final_judge"),
         )
         details.update(call_id=response["_accounting"]["call_id"], prompt_sha=response["_prompt_sha"])
         if response.get("model") != JUDGE_MODEL:

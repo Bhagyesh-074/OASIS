@@ -161,6 +161,32 @@ def _controller(
     return controller
 
 
+def _seed_control(llm: Any, seed: int | None) -> dict[str, Any]:
+    """Report honestly whether the active backend can honor a provider seed."""
+    if seed is not None and (type(seed) is not int or not 0 <= seed <= 0x7FFFFFFF):
+        raise ValueError("Provider seed must be an integer in [0, 2^31 - 1]")
+    if isinstance(llm, LiveBackend):
+        return {
+            "requested": seed,
+            "supported": True,
+            "applied": seed is not None,
+            "reason": "provider_best_effort" if seed is not None else "not_requested",
+        }
+    if isinstance(llm, FakeLLM):
+        return {
+            "requested": seed,
+            "supported": False,
+            "applied": False,
+            "reason": "prompt_hash_stub",
+        }
+    return {
+        "requested": seed,
+        "supported": False,
+        "applied": False,
+        "reason": "backend_unsupported",
+    }
+
+
 def pre_call_hook(
     request: dict[str, Any] | None = None,
     run_budget_state: BudgetState | None = None,
@@ -258,6 +284,8 @@ def post_call_hook(
         "latency_ms": latency_ms,
         "purpose": purpose,
     }
+    if req.get("seed_control") is not None:
+        accounting["seed_control"] = req["seed_control"]
 
     # Update budget state if provided
     budget_state = run_budget_state if run_budget_state is not None else req.get("budget_state")
@@ -321,6 +349,7 @@ def post_call_hook(
             run_id=run_id,
             agent_id=req.get("agent_id", ""),
             purpose=purpose,
+            seed_control=req.get("seed_control"),
         )
 
     return accounting
@@ -521,13 +550,14 @@ class Gateway:
         trigger_id: str,
         agent_id: str | None = None,
         retry_of_call_id: str | None = None,
+        seed: int | None = None,
     ) -> dict[str, Any]:
         """Use the productive call budget and link the request to its source."""
         if not trigger_id.strip():
             raise ValueError("Supervision requires a triggering operation ID")
         return self.call(
             model=model, messages=messages, purpose="supervision", operation=operation,
-            trigger_id=trigger_id, agent_id=agent_id, retry_of_call_id=retry_of_call_id,
+            trigger_id=trigger_id, agent_id=agent_id, retry_of_call_id=retry_of_call_id, seed=seed,
         )
 
     def call(
@@ -545,6 +575,7 @@ class Gateway:
         retry_of_call_id: str | None = None,
         operation: Literal["planning", "judge", "handoff", "final_judge"] | None = None,
         trigger_id: str | None = None,
+        seed: int | None = None,
     ) -> dict[str, Any]:
         """Execute a model call through the full pre→execute→post pipeline.
 
@@ -627,6 +658,7 @@ class Gateway:
             raise ValueError("A supervision operation requires purpose=supervision")
         if retry_of_call_id is not None and retry_of_call_id not in self._failed_calls:
             raise ValueError("Retry must reference a failed call from this Gateway")
+        seed_control = _seed_control(self._llm, seed)
         call_data: dict[str, Any] = {
             "model": model,
             "call_id": call_id,
@@ -639,6 +671,8 @@ class Gateway:
             "purpose": call_purpose,
             "run_id": run_id or self._run_id,
             "agent_id": agent_id or self._agent_id,
+            "seed": seed,
+            "seed_control": seed_control,
         }
 
         if isinstance(self._llm, LiveBackend):
@@ -714,7 +748,12 @@ class Gateway:
             self._failed_calls.add(call_id)
             self._decision_log.record(
                 "RBE", "call_failed",
-                {"call_id": call_id, "error_type": type(exc).__name__, "model": call_data["model"]},
+                {
+                    "call_id": call_id,
+                    "error_type": type(exc).__name__,
+                    "model": call_data["model"],
+                    "seed_control": call_data.get("seed_control"),
+                },
                 f"The backend raised {type(exc).__name__} before returning usage.",
             )
             raise

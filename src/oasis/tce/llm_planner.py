@@ -128,6 +128,7 @@ def estimate(
     decision_log: DecisionLog | None = None,
     embedder: NamedEmbedder | None = None,
     model: str | None = None,
+    seed: int | None = None,
 ) -> Estimate:
     """Plan once through the caller's budget and log the effective model and call ID."""
     start = time.perf_counter()
@@ -142,7 +143,7 @@ def estimate(
     trigger_id = str(uuid4())
     response = gateway.call_supervision(
         "planning", model=model if model is not None else os.environ.get("OASIS_MODEL_CHEAP", DEFAULT_MODEL),
-        messages=build_planner_messages(instruction, domain), trigger_id=trigger_id,
+        messages=build_planner_messages(instruction, domain), trigger_id=trigger_id, seed=seed,
     )
     accounting = response["_accounting"]
     mvts, raw, subtasks, rationale, fallback = parse_llm_response(response.get("content", ""), instruction, cfg)

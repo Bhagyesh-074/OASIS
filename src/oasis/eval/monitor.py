@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import random
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
@@ -11,6 +10,7 @@ import ulid
 
 from oasis.api.routes_runs import broadcast_run_event
 from oasis.db.models import AgentOutputRecord, TaskRecord
+from oasis.opportunities import Opportunity
 from oasis.rtpm.config import load_rtpm_config
 from oasis.rtpm.embedder import MiniLMEmbedder
 from oasis.rtpm.escalation import should_escalate
@@ -29,13 +29,12 @@ Verifier = Callable[[TaskRecord, AgentOutputRecord], ScoreRecord]
 
 
 class OutputMonitor:
-    """Use one audit stream and independent agent windows per run."""
+    """Use matched audit draws and independent agent windows per run."""
 
     def __init__(self, context: RunContext, verifier: Verifier | None) -> None:
         self.context = context
         self.cfg = load_rtpm_config()
         self.encoder = MiniLMEmbedder(load_complexity_config().sbert_model)
-        self.rng = random.Random(context.run.seed)
         self.window = RollingWindow(self.cfg, context.decision_log)
         self.verifier = verifier
 
@@ -93,7 +92,9 @@ class OutputMonitor:
             reason,
         )
 
-    async def observe(self, output: AgentOutputRecord, role_context: str) -> FlagEvent | None:
+    async def observe(
+        self, output: AgentOutputRecord, role_context: str, opportunity: Opportunity,
+    ) -> FlagEvent | None:
         ctx = self.context
         ctx.scores.check_run(output.run_id)
         ctx.control.check_dispatch()
@@ -106,12 +107,13 @@ class OutputMonitor:
         ))
         ctx.control.check_dispatch()
         escalation = should_escalate(
-            relevance, self.cfg, self.rng, ctx.decision_log, output_id=output.output_id,
+            relevance, self.cfg, opportunity, ctx.decision_log, output_id=output.output_id,
         )
         if escalation.escalate:
             judgment = await asyncio.to_thread(
                 judge_output, ctx.gateway, task=ctx.task.statement, output=output.content,
                 output_id=output.output_id, agent_id=output.agent_id,
+                seed=opportunity.provider_seed("judge"),
             )
             self._store(judgment)
         ctx.control.check_dispatch()
