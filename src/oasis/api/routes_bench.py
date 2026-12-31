@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 from typing import Any
 
@@ -13,7 +12,7 @@ from oasis.api.schemas import BenchmarkJobRequest, BenchmarkJobResponse
 from oasis.api.spend import require_capacity
 from oasis.bench.population import evaluation_tasks
 from oasis.db.models import Database
-from oasis.eval.stats import compute_metrics_summary
+from oasis.eval.stats import compute_metrics_summary, prepare_analysis_population
 
 router = APIRouter(tags=["Benchmark"])
 logger = logging.getLogger(__name__)
@@ -181,38 +180,7 @@ def get_metrics_summary(
     bootstrap 95% CIs, and paired Wilcoxon p-values against reference_arm.
     """
     db = Database()
-    runs = db.list_runs(job_id=job_id)
-
-    run_dicts: list[dict[str, Any]] = []
-    for r in runs:
-        if r.status not in ("completed", "halted_budget"):
-            continue
-        budget_dict = (
-            json.loads(r.budget_json)
-            if isinstance(r.budget_json, str)
-            else r.budget_json
-        )
-        replacements = db.get_replacement_events(r.run_id)
-        exec_swaps = sum(1 for re in replacements if re.outcome == "executed")
-        denied_swaps = sum(1 for re in replacements if re.denied)
-
-        run_dicts.append({
-            "run_id": r.run_id,
-            "task_id": r.task_id,
-            "job_id": r.job_id,
-            "arm": r.arm,
-            "seed": r.seed,
-            "quality_composite": r.quality_composite,
-            "total_cost_usd": r.total_cost_usd,
-            "total_tokens": r.total_tokens,
-            "wall_ms": r.wall_ms or 0,
-            "supervision_tokens": r.supervision_tokens,
-            "supervision_cost_usd": r.supervision_cost_usd,
-            "compliant_all": r.compliant_all or 0,
-            "replacements": exec_swaps,
-            "replacements_denied": denied_swaps,
-            "budget": budget_dict,
-        })
+    run_dicts = prepare_analysis_population(db, job_id=job_id)
 
     return compute_metrics_summary(
         run_dicts,
