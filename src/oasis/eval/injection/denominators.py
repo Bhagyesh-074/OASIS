@@ -6,11 +6,14 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Final, Literal
 
-from oasis.db.models import Database
+from oasis.db.models import Database, InjectedFailureRecord
+from oasis.eval.injection.detection import MatchResult
 from oasis.eval.injection.injector import InjectionResult
-from oasis.eval.injection.taxonomy import FailureType, Severity
+from oasis.eval.injection.taxonomy import FailureType, InjectedFailure, Severity
 
 ObservationStatus = Literal["detected", "missed", "unevaluated", "inapplicable", "failed"]
+LayerName = Literal["l1_embed", "l2_judge", "l3_verifier", "flag", "reference"]
+DBLayerName = Literal["l1_embed", "l2_judge", "l3_verifier"]
 VALID_OBSERVATIONS: Final[frozenset[str]] = frozenset({
     "detected",
     "missed",
@@ -18,10 +21,17 @@ VALID_OBSERVATIONS: Final[frozenset[str]] = frozenset({
     "inapplicable",
     "failed",
 })
-VALID_LAYERS: Final[tuple[Literal["l1_embed", "l2_judge", "l3_verifier"], ...]] = (
+DB_LAYERS: Final[tuple[DBLayerName, ...]] = (
     "l1_embed",
     "l2_judge",
     "l3_verifier",
+)
+VALID_LAYERS: Final[tuple[LayerName, ...]] = (
+    "l1_embed",
+    "l2_judge",
+    "l3_verifier",
+    "flag",
+    "reference",
 )
 
 
@@ -271,22 +281,32 @@ def observations_from_db(
     *,
     job_id: str,
     detector: str = "oasis",
+    include_superseded: bool = False,
 ) -> list[DetectionObservation]:
-    """Load persisted detection rows for a job; fail closed if any layer label is missing."""
+    """Load persisted detection rows for a job; fail closed on missing labels or duplicate attempts."""
     if not job_id.strip() or not detector.strip():
         raise ValueError("job_id and detector must be non-blank")
+    job_runs = [run for run in db.list_runs() if run.job_id == job_id]
+    superseded = {run.retry_of_run_id for run in job_runs if run.retry_of_run_id is not None}
+    selected = job_runs if include_superseded else [run for run in job_runs if run.run_id not in superseded]
+    if not include_superseded:
+        seen_cells: set[tuple[str, str, int, str]] = set()
+        for run in selected:
+            cell = (run.task_id, run.arm, run.seed, run.framework)
+            if cell in seen_cells:
+                raise ValueError(f"Duplicate active attempts for {cell} in job {job_id!r}")
+            seen_cells.add(cell)
+
     out: list[DetectionObservation] = []
-    for run in db.list_runs():
-        if run.job_id != job_id:
-            continue
+    for run in selected:
         for inj in db.get_injected_failures(run.run_id):
             dets = {row.layer: row.observation for row in db.get_detections(inj.inj_id)}
-            missing = [layer for layer in VALID_LAYERS if layer not in dets]
+            missing = [layer for layer in DB_LAYERS if layer not in dets]
             if missing:
                 raise ValueError(
                     f"Missing persisted detection observations for {inj.inj_id!r}: {missing}"
                 )
-            for layer in VALID_LAYERS:
+            for layer in DB_LAYERS:
                 out.append(DetectionObservation(
                     job_id=job_id,
                     detector=detector,
@@ -296,4 +316,48 @@ def observations_from_db(
                     severity=Severity(inj.severity),
                     observation=dets[layer],
                 ))
+    return out
+
+
+def observations_from_match(
+    ground_truth: Sequence[InjectedFailure | InjectedFailureRecord],
+    result: MatchResult,
+    *,
+    job_id: str,
+    detector: str = "oasis",
+) -> list[DetectionObservation]:
+    """Convert a Step 41 MatchResult into stratified observations across layers, flags and references."""
+    if not job_id.strip() or not detector.strip():
+        raise ValueError("job_id and detector must be non-blank")
+    out: list[DetectionObservation] = []
+    for inj in ground_truth:
+        ft = FailureType(inj.failure_type)
+        sev = Severity(inj.severity)
+        if inj.inj_id not in result.details:
+            raise ValueError(f"Missing match details for {inj.inj_id!r}")
+        if inj.inj_id not in result.flag_matches:
+            raise ValueError(f"Missing flag match for {inj.inj_id!r}")
+        layer_map = result.details[inj.inj_id]
+        for layer in DB_LAYERS:
+            if layer not in layer_map:
+                raise ValueError(f"Missing layer match for ({inj.inj_id!r}, {layer!r})")
+            out.append(DetectionObservation(
+                job_id=job_id, detector=detector, layer=layer,
+                inj_id=inj.inj_id, failure_type=ft, severity=sev,
+                observation=layer_map[layer].observation,
+            ))
+        out.append(DetectionObservation(
+            job_id=job_id, detector=detector, layer="flag",
+            inj_id=inj.inj_id, failure_type=ft, severity=sev,
+            observation="detected" if result.flag_matches[inj.inj_id] is not None else "missed",
+        ))
+        for ref_name, ref_layer in (("random_flag", "reference"), ("drift_only", "l1_embed")):
+            if ref_name not in result.reference_outcomes:
+                continue
+            hit = inj.inj_id in result.reference_outcomes[ref_name].hits
+            out.append(DetectionObservation(
+                job_id=job_id, detector=ref_name, layer=ref_layer,
+                inj_id=inj.inj_id, failure_type=ft, severity=sev,
+                observation="detected" if hit else "missed",
+            ))
     return out

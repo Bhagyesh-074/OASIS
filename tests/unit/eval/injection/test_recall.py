@@ -177,3 +177,7 @@ class TestRecallTableStructure:
                     "inj_typo": {"l1_embed": False, "l2_judge": False, "l3_verifier": False},
                 },
             )
+        with pytest.raises(TypeError, match="Sequence of InjectedFailure"):
+            compute_recall_table(injections="bad", detections={})  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="Mapping from inj_id"):
+            compute_recall_table(injections=[], detections=["bad"])  # type: ignore[arg-type]

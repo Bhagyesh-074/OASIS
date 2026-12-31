@@ -11,10 +11,15 @@ import pytest
 from oasis.db.migrate import apply_migrations
 from oasis.db.models import AgentOutputRecord, Database, TaskRecord
 from oasis.eval.injection.config import InjectionConfig
+from oasis.eval.injection.denominators import (
+    build_denominator_report,
+    observations_from_match,
+)
 from oasis.eval.injection.detection import (
     capture_run_observations,
     evaluate_reference_detectors,
     load_detection_config,
+    match_detections,
 )
 from oasis.eval.injection.taxonomy import FailureType, Severity
 from oasis.eval.monitor import OutputMonitor
@@ -123,9 +128,16 @@ async def test_detector_is_blind_to_ground_truth_and_matches_persist_post_hoc(
 
     # Blinded observation capture and reference detectors see the exact same output IDs.
     cfg = load_detection_config()
-    observations, _, _ = capture_run_observations(db, run.run_id, cfg)
+    observations, _, flagged = capture_run_observations(db, run.run_id, cfg)
     refs = evaluate_reference_detectors(observations, cfg)
     assert set(refs.random_flag) == set(refs.drift_only) == set(by_output)
+    matched = match_detections(injections, observations, cfg, flagged_outputs=flagged, references=refs)
+    report = build_denominator_report(observations_from_match(injections, matched, job_id="blind_job"))
+    assert report.overall_by_stratum[("blind_job", "oasis", "l1_embed")].detected == 3
+    assert report.overall_by_stratum[("blind_job", "oasis", "l2_judge")].detected == 3
+    assert report.overall_by_stratum[("blind_job", "oasis", "l3_verifier")].inapplicable == 3
+    assert report.overall_by_stratum[("blind_job", "drift_only", "l1_embed")].detected == 3
+    assert ("blind_job", "random_flag", "reference") in report.overall_by_stratum
 
     # Decision log carries no injection ground truth records.
     assert all("inj_" not in row.decision for row in db.get_decisions(run.run_id))
