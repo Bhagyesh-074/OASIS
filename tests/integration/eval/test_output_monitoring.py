@@ -100,7 +100,8 @@ async def test_monitor_commits_layers_before_flag_and_isolates_agents(
             published.append(data["score_id"])
 
     monkeypatch.setattr("oasis.eval.monitor.broadcast_run_event", publish)
-    run = await runner.run_task(task, arm="monitor_only", seed=1)
+    # Under opportunity-v1, seed 3 leaves all five above-floor outputs unaudited.
+    run = await runner.run_task(task, arm="monitor_only", seed=3)
     assert run.status == "completed"
     saved = Database(db.db_path)
     outputs = saved.get_agent_outputs(run.run_id)
@@ -199,10 +200,11 @@ async def test_incomplete_judgment_stops_before_window(db: Database, tmp_path: P
 async def test_audit_replay_and_baseline_isolation(db: Database, tmp_path: Path) -> None:
     task = task_for(db)
     runner = BenchmarkRunner(db=db, fake_llm=Script([0.8, 0.9, 0.85]), cache_dir=tmp_path)
-    live = await runner.run_task(task, arm="monitor_only", seed=2)
+    # Under opportunity-v1, seed 7 samples only the third output for audit.
+    live = await runner.run_task(task, arm="monitor_only", seed=7)
     original = (tmp_path / "runs.jsonl").read_bytes()
     replay = await BenchmarkRunner(db=db, mode="replay", cache_dir=tmp_path).run_task(
-        task, arm="monitor_only", seed=2,
+        task, arm="monitor_only", seed=7,
     )
     assert (tmp_path / "runs.jsonl").read_bytes() == original
     for run in (live, replay):
@@ -221,7 +223,7 @@ async def test_audit_replay_and_baseline_isolation(db: Database, tmp_path: Path)
     assert replay.supervision_tokens == live.supervision_tokens
     assert replay.total_cost_usd == live.total_cost_usd
     baseline = await BenchmarkRunner(db=db, fake_llm=Script([0.8, 0.9, 0.85]), cache_dir=tmp_path).run_task(
-        task, arm="vanilla_fixed", seed=2,
+        task, arm="vanilla_fixed", seed=7,
     )
     assert baseline.status == "completed" and baseline.total_calls == 3 and baseline.supervision_tokens == 0
     assert not db.get_scores_for_run(baseline.run_id)
@@ -233,8 +235,8 @@ async def test_halt_ranks_only_complete_monitor_observations(db: Database, tmp_p
     task = task_for(db)
     runner = BenchmarkRunner(db=db, fake_llm=Script([0.8, 0.9]), cache_dir=tmp_path)
     budget = Budget(max_tokens=10000, max_calls=2, max_cost_usd=1, max_wall_seconds=60)
-    # Seed 15 samples the second output for audit.
-    run = await runner.run_task(task, arm="monitor_only", seed=15, budget=budget)
+    # Under opportunity-v1, seed 1 samples the second output for audit.
+    run = await runner.run_task(task, arm="monitor_only", seed=1, budget=budget)
     assert run.status == "halted_budget"
     first, second = db.get_agent_outputs(run.run_id)
     assert len(db.get_scores_for_output(second.output_id)) == 1

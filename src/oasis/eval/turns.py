@@ -12,6 +12,7 @@ from oasis.db.models import (
     ReplacementEventRecord,
 )
 from oasis.gateway.litellm_hooks import validate_model_pinning
+from oasis.opportunities import Opportunity
 from oasis.replacement.events import ReplacementEvent
 from oasis.replacement.templates import AgentTemplate
 
@@ -93,6 +94,12 @@ class TurnSession:
             })
         return {"topology": "hub_and_spoke", "team_size": len(roles), "roles": roles}
 
+    def next_opportunity(self, agent: AgentInstanceRecord) -> Opportunity:
+        """Count committed turns in this slot, including turns by its predecessor."""
+        role = agent.role_slot or agent.role
+        ordinal = 1 + sum(name == role for name, _ in self.history)
+        return Opportunity(self.context.run.seed, self.context.task.task_id, role, ordinal)
+
     def complete_turn(
         self, agent_id: str, subtask: str | None = None, *, handoff: dict[str, Any] | None = None,
         history: list[tuple[str, str]] | None = None,
@@ -116,12 +123,14 @@ class TurnSession:
                 user_content += f"\n\nHandoff:\n{summary}"
             if handoff.get("context") is not None:
                 user_content += "\n" + json.dumps(handoff["context"], sort_keys=True, ensure_ascii=False)
+        opportunity = self.next_opportunity(agent)
         response = ctx.gateway.call(
             model=agent.model, temperature=agent.temperature, agent_id=agent_id,
             messages=[{"role": "system", "content": prompt}, {"role": "user", "content": user_content}],
+            seed=opportunity.provider_seed("productive"),
         )
         return {
-            "agent_id": agent_id, "role_slot": agent.role_slot, "role_context": prompt,
+            "agent_id": agent_id, "role_slot": agent.role_slot, "role_context": prompt, "opportunity": opportunity,
             "call_id": response["_accounting"]["call_id"], "content": response.get("content", ""),
             "accounting": response["_accounting"], "prompt_sha": response["_prompt_sha"],
         }
@@ -144,6 +153,6 @@ class TurnSession:
             cost_usd=accounting["cost_usd"], latency_ms=round(accounting["latency_ms"]),
         )
         self.context.scores.db.insert_agent_output(output)
-        self.history.append((active.role, content))
+        self.history.append((active.role_slot or active.role, content))
         self.last_output = output
         return output

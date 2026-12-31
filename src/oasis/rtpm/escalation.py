@@ -7,6 +7,7 @@ import random
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from oasis.opportunities import Opportunity
 from oasis.rtpm.config import RTPMConfig
 from oasis.xai.decision_log import DecisionLog
 
@@ -30,8 +31,8 @@ class EscalationDecision:
     audit_fraction:
         Configured random audit probability for outputs at or above floor.
     audit_draw:
-        Uniform ``[0.0, 1.0)`` sample drawn from ``rng`` when ``l1_score >= floor``,
-        or ``None`` when escalated directly by ``below_floor``.
+        The matched draw is recorded even when the floor forces escalation.
+        Legacy random.Random callers receive None below the floor.
     """
 
     escalate: bool
@@ -45,7 +46,7 @@ class EscalationDecision:
 def should_escalate(
     l1_score: float,
     cfg: RTPMConfig,
-    rng: random.Random,
+    rng: random.Random | Opportunity,
     decision_log: DecisionLog,
     *,
     output_id: str | None = None,
@@ -66,8 +67,7 @@ def should_escalate(
     cfg:
         Validated :class:`~oasis.rtpm.config.RTPMConfig`.
     rng:
-        Injected seeded :class:`random.Random` instance for deterministic
-        reproducibility.
+        Stable opportunity for study calls or a seeded random.Random for standalone use.
     decision_log:
         Injected :class:`~oasis.xai.decision_log.DecisionLog` for FR-24 logging.
 
@@ -97,17 +97,18 @@ def should_escalate(
     floor = cfg.escalation_floor
     audit_fraction = cfg.audit_fraction
 
+    opportunity = rng if isinstance(rng, Opportunity) else None
     if score < floor:
         escalate = True
         reason: EscalationReason = "below_floor"
         decision_name = "escalate_l2"
-        audit_draw: float | None = None
+        audit_draw: float | None = opportunity.draw("audit") if opportunity else None
         justification = (
             f"Escalated output to L2 judge (reason='below_floor'): "
             f"L1 score {score:.4f} is below escalation floor {floor:.4f}."
         )
     else:
-        audit_draw = float(rng.random())
+        audit_draw = rng.draw("audit") if isinstance(rng, Opportunity) else rng.random()
         if audit_draw < audit_fraction:
             escalate = True
             reason = "audit_sample"
@@ -136,6 +137,8 @@ def should_escalate(
     }
     if output_id is not None:
         inputs["output_id"] = output_id
+    if opportunity is not None:
+        inputs.update(opportunity=opportunity.key, audit_eligible=score >= floor)
     if audit_draw is not None:
         inputs["audit_draw"] = audit_draw
 

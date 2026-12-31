@@ -94,14 +94,14 @@ def judge_messages(task: str, output: str) -> list[dict[str, str]]:
 
 def judge_output(
     gateway: Gateway, *, task: str, output: str, output_id: str, agent_id: str,
-    model: str = DEFAULT_JUDGE_MODEL,
+    model: str = DEFAULT_JUDGE_MODEL, seed: int | None = None,
 ) -> ScoreRecord:
     """Request one L2 judgment. The caller persists the returned layer alongside L1."""
     if not agent_id.strip():
         raise ValueError("A judgment requires the producing agent ID")
     response = gateway.call_supervision(
         "judge", model=model, messages=judge_messages(task, output),
-        trigger_id=output_id, agent_id=agent_id,
+        trigger_id=output_id, agent_id=agent_id, seed=seed,
     )
     if response.get("status") == "halted_budget" and "_accounting" not in response:
         raise GatewayHaltError(response["halt_reason"], call_data=response["budget_event"])

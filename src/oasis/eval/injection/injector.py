@@ -26,6 +26,7 @@ from oasis.eval.injection.mutators import (
 )
 from oasis.eval.injection.sink import InjectionSink
 from oasis.eval.injection.taxonomy import FailureType, InjectedFailure, Severity
+from oasis.opportunities import Opportunity
 
 
 @dataclass
@@ -54,6 +55,9 @@ class InjectionResult:
 
     text: str
     record: InjectedFailure | None
+    opportunity: Opportunity
+    attempt_draw: float
+    status: str
 
 
 class Injector:
@@ -108,7 +112,8 @@ class Injector:
         self,
         text: str,
         *,
-        scope_key: str,
+        scope_key: str | None = None,
+        opportunity: Opportunity | None = None,
         run_id: str,
         agent_id: str,
         step: int,
@@ -116,8 +121,8 @@ class Injector:
     ) -> InjectionResult:
         """Conditionally corrupt agent output according to the six-type taxonomy.
 
-        Draw order (fixed per specification):
-        1. (a) Attempt Bernoulli: evaluated using ``rng.random() < cfg.rate``,
+        Independent sampling streams:
+        1. (a) Attempt Bernoulli: evaluated against the configured rate,
            completely independent of the output text.
         2. (b) Type selection: chosen among configured types that are APPLICABLE
            to this text, ordered by canonical FailureType enum declaration.
@@ -130,8 +135,10 @@ class Injector:
         ----------
         text:
             Original agent output text.
+        opportunity:
+            Stable task, seed, role and turn shared across comparison arms.
         scope_key:
-            Task and seed identifier shared across comparison arms.
+            Legacy task and seed scope for callers that only have a global step.
         run_id:
             Unique identifier for the current run.
         agent_id:
@@ -147,20 +154,19 @@ class Injector:
             Holds the resulting (possibly corrupted) text and the InjectedFailure
             record if an injection occurred.
         """
+        if opportunity is None:
+            if scope_key is None:
+                raise ValueError("An opportunity or legacy scope is required")
+            opportunity = Opportunity(0, scope_key, "output", step + 1)
+        elif scope_key is not None and scope_key != opportunity.key:
+            raise ValueError("The scope key disagrees with the sampling opportunity")
+        else:
+            scope_key = opportunity.key
+        draw = opportunity.draw("injection:attempt")
         if not self._cfg.enabled:
-            return InjectionResult(text=text, record=None)
-
-        # 1. Deterministic RNG seeded strictly from (scope_key, agent_id, step)
-        # Never uses run_id (so same task & seed get identical decisions across arms)
-        # Never uses python builtin hash() or global random
-        seed_payload = json.dumps([scope_key, agent_id, step])
-        seed_bytes = hashlib.sha256(seed_payload.encode("utf-8")).digest()
-        seed_int = int.from_bytes(seed_bytes[:8], "big")
-        rng = Random(seed_int)
-
-        # 2. (a) Bernoulli attempt decision, independent of text
-        if rng.random() >= self._cfg.rate:
-            return InjectionResult(text=text, record=None)
+            return InjectionResult(text, None, opportunity, draw, "disabled")
+        if draw >= self._cfg.rate:
+            return InjectionResult(text, None, opportunity, draw, "not_sampled")
 
         self._stats.attempts += 1
 
@@ -168,7 +174,7 @@ class Injector:
         tokens = text.split()
         if len(tokens) < self._cfg.min_tokens:
             self._stats.gated_min_tokens += 1
-            return InjectionResult(text=text, record=None)
+            return InjectionResult(text, None, opportunity, draw, "too_short")
 
         # 4. Count applicability per configured type over attempts that passed min_tokens
         applicable_types: list[FailureType] = []
@@ -195,30 +201,30 @@ class Injector:
         # 5. If none of the configured types applies to this text
         if not applicable_types:
             self._stats.no_applicable_type += 1
-            return InjectionResult(text=text, record=None)
+            return InjectionResult(text, None, opportunity, draw, "no_applicable_type")
 
         # 6. (b) Type selection: chosen among configured types that are applicable
-        chosen_type = rng.choice(applicable_types)
+        chosen_type = opportunity.rng("injection:type").choice(applicable_types)
 
         # 7. (c) Severity selection by configured weights
         severities = [Severity.SUBTLE, Severity.MODERATE, Severity.GROSS]
         weights = [self._cfg.severity_weights[s] for s in severities]
-        chosen_severity = rng.choices(severities, weights=weights, k=1)[0]
+        chosen_severity = opportunity.rng("injection:severity").choices(severities, weights=weights, k=1)[0]
 
         # 8. Execute pure deterministic mutation
         result = self._execute_mutation(
             chosen_type,
             text,
             chosen_severity,
-            rng,
+            opportunity.rng("injection:mutation"),
             substitution_pool,
         )
 
         if result is None:
             self._stats.no_applicable_type += 1
-            return InjectionResult(text=text, record=None)
+            return InjectionResult(text, None, opportunity, draw, "mutation_unavailable")
 
-        # 6. Primary key inj_id incorporates run_id to avoid primary key collision across arms
+        # Primary key inj_id incorporates run_id to avoid primary key collision across arms
         inj_id_payload = json.dumps([run_id, scope_key, agent_id, step])
         inj_id = f"inj_{hashlib.sha256(inj_id_payload.encode('utf-8')).hexdigest()[:16]}"
 
@@ -240,11 +246,11 @@ class Injector:
             token_overlap=result.token_overlap,
         )
 
-        # 7. Record to sink BEFORE returning corrupted text
+        # Record to sink BEFORE returning corrupted text
         self._sink.write(record)
         self._stats.injected += 1
 
-        return InjectionResult(text=result.corrupted_text, record=record)
+        return InjectionResult(result.corrupted_text, record, opportunity, draw, "injected")
 
     def _execute_mutation(
         self,

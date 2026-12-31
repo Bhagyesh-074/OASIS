@@ -875,7 +875,7 @@ class BenchmarkRunner:
                 output_rec = turns.persist(event)
                 if monitor is None:
                     continue
-                flag = await monitor.observe(output_rec, event["role_context"])
+                flag = await monitor.observe(output_rec, event["role_context"], event["opportunity"])
                 if replacement is None or control.cancelled.is_set():
                     continue
                 replacement.record_post_swap_score(output_rec.agent_id, context.monitor_scores[output_rec.output_id])
