@@ -126,3 +126,54 @@ class TestRecallTableStructure:
         for name in getattr(recall_module, "__all__", []):
             assert "scalar" not in name.lower()
             assert "aggregate" not in name.lower()
+
+    @pytest.mark.parametrize("bad_value", ["false", "true", 0, 1, None])
+    def test_rejects_non_boolean_detection_values(self, bad_value: object) -> None:
+        inj = InjectedFailure(
+            inj_id="inj_bad",
+            run_id="run_1",
+            agent_id="ag",
+            step=1,
+            failure_type=FailureType.NUMERIC_PERTURB,
+            severity=Severity.SUBTLE,
+        )
+        with pytest.raises(TypeError, match="must be bool"):
+            compute_recall_table(
+                injections=[inj],
+                detections={"inj_bad": {"l1_embed": bad_value, "l2_judge": False, "l3_verifier": False}},  # type: ignore[dict-item]
+            )
+
+    def test_rejects_missing_labels_missing_layer_unknown_layer_and_duplicates(self) -> None:
+        inj = InjectedFailure(
+            inj_id="inj_01",
+            run_id="run_1",
+            agent_id="ag",
+            step=1,
+            failure_type=FailureType.NUMERIC_PERTURB,
+            severity=Severity.SUBTLE,
+        )
+        with pytest.raises(ValueError, match="Missing detection labels"):
+            compute_recall_table(injections=[inj], detections={})
+        with pytest.raises(ValueError, match="Missing detection observation"):
+            compute_recall_table(
+                injections=[inj],
+                detections={"inj_01": {"l1_embed": True, "l2_judge": False}},
+            )
+        with pytest.raises(ValueError, match="Unknown detection layers"):
+            compute_recall_table(
+                injections=[inj],
+                detections={"inj_01": {"l1_embed": True, "l2_judge": False, "l3_verifier": False, "bogus": True}},
+            )
+        with pytest.raises(ValueError, match="Duplicate inj_id"):
+            compute_recall_table(
+                injections=[inj, inj],
+                detections={"inj_01": {"l1_embed": True, "l2_judge": False, "l3_verifier": False}},
+            )
+        with pytest.raises(ValueError, match="Unknown injection IDs"):
+            compute_recall_table(
+                injections=[inj],
+                detections={
+                    "inj_01": {"l1_embed": True, "l2_judge": False, "l3_verifier": False},
+                    "inj_typo": {"l1_embed": False, "l2_judge": False, "l3_verifier": False},
+                },
+            )
