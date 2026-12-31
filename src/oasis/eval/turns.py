@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
+
+import ulid
 
 from oasis.db.models import (
     AgentInstanceRecord,
     AgentOutputRecord,
     ReplacementEventRecord,
 )
+from oasis.eval.injection.injector import Injector
 from oasis.gateway.litellm_hooks import validate_model_pinning
 from oasis.opportunities import Opportunity
 from oasis.replacement.events import ReplacementEvent
@@ -25,12 +29,17 @@ class TurnSession:
 
     def __init__(
         self, context: RunContext, agents: list[AgentInstanceRecord], roles: list[dict[str, Any]],
+        *,
+        injector: Injector | None = None,
+        substitution_pool: Sequence[str] = (),
     ) -> None:
         self.context = context
         self.active = {agent.agent_id: agent for agent in agents}
         self.prompts = {role["role"]: role.get("system_prompt") for role in roles}
         self.history: list[tuple[str, str]] = []
         self.last_output: AgentOutputRecord | None = None
+        self.injector = injector
+        self.substitution_pool = tuple(substitution_pool)
 
     def build(
         self, turns_per_role: int, *, boundary_interval: int = 1,
@@ -144,15 +153,36 @@ class TurnSession:
         accounting = event["accounting"]
         if accounting["purpose"] != "productive" or accounting["call_id"] != event["call_id"]:
             raise RuntimeError("Expected a productive call for the yielded output")
-        content = event["content"]
+        raw_content = event["content"]
+        output_id = str(ulid.ULID())
+        step = len(self.history) + 1
+        visible_content = raw_content
+        ground_truth = None
+        if self.injector is not None:
+            opportunity = event.get("opportunity") or self.next_opportunity(active)
+            # Injector stages to its own sink; persist visible text first so FK/trigger holds.
+            injected = self.injector.maybe_inject(
+                raw_content,
+                opportunity=opportunity,
+                run_id=self.context.run.run_id,
+                agent_id=agent_id,
+                step=step,
+                substitution_pool=self.substitution_pool,
+                output_id=output_id,
+            )
+            visible_content = injected.text
+            ground_truth = injected.record
         output = AgentOutputRecord(
-            run_id=self.context.run.run_id, agent_id=agent_id, step=len(self.history) + 1,
-            content=content, content_sha=hashlib.sha256(content.encode("utf-8")).hexdigest(),
+            output_id=output_id,
+            run_id=self.context.run.run_id, agent_id=agent_id, step=step,
+            content=visible_content, content_sha=hashlib.sha256(visible_content.encode("utf-8")).hexdigest(),
             prompt_sha=event["prompt_sha"], call_id=event["call_id"],
             tokens_in=accounting["tokens_in"], tokens_out=accounting["tokens_out"],
             cost_usd=accounting["cost_usd"], latency_ms=round(accounting["latency_ms"]),
         )
         self.context.scores.db.insert_agent_output(output)
-        self.history.append((active.role_slot or active.role, content))
+        if ground_truth is not None:
+            self.context.injections.write(ground_truth)
+        self.history.append((active.role_slot or active.role, visible_content))
         self.last_output = output
         return output
