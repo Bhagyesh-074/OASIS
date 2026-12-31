@@ -50,9 +50,12 @@ class OracleSweepConfig(BaseModel):
     concurrency: int = Field(default=4, gt=0)
     max_retries: int = Field(default=2, ge=0)
 
-    @field_validator("k_values")
+    @field_validator("k_values", mode="before")
     @classmethod
-    def validate_k_values(cls, v: list[int]) -> list[int]:
+    def validate_k_values(cls, v: object) -> list[int]:
+        if not isinstance(v, list):
+            # Pydantic v2 wraps ValueError (not TypeError) into ValidationError.
+            raise ValueError(f"k_values must be a list of integers, got {type(v).__name__}")  # noqa: TRY004
         if not v:
             raise ValueError("k_values must not be empty")
         if len(set(v)) != len(v):
@@ -64,9 +67,12 @@ class OracleSweepConfig(BaseModel):
                 )
         return sorted(v)
 
-    @field_validator("seeds")
+    @field_validator("seeds", mode="before")
     @classmethod
-    def validate_seeds(cls, v: list[int]) -> list[int]:
+    def validate_seeds(cls, v: object) -> list[int]:
+        if not isinstance(v, list):
+            # Pydantic v2 wraps ValueError (not TypeError) into ValidationError.
+            raise ValueError(f"seeds must be a list of integers, got {type(v).__name__}")  # noqa: TRY004
         if not v:
             raise ValueError("seeds must not be empty")
         if len(set(v)) != len(v):
@@ -76,10 +82,10 @@ class OracleSweepConfig(BaseModel):
                 raise ValueError(f"seeds must be positive integers, got {s}")
         return sorted(v)
 
-    @field_validator("tolerance")
+    @field_validator("tolerance", mode="before")
     @classmethod
-    def validate_tolerance(cls, v: float) -> float:
-        if isinstance(v, bool) or not math.isfinite(v) or v < 0.0:
+    def validate_tolerance(cls, v: object) -> float:
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0.0:
             raise ValueError(f"tolerance must be a finite non-negative number, got {v!r}")
         return float(v)
 
@@ -124,6 +130,12 @@ class RunResult:
     def __post_init__(self) -> None:
         if isinstance(self.quality, bool) or not math.isfinite(self.quality):
             raise ValueError(f"quality must be a finite number, got {self.quality!r}")
+        if isinstance(self.cost_usd, bool) or not math.isfinite(self.cost_usd) or self.cost_usd < 0.0:
+            raise ValueError(f"cost_usd must be a finite non-negative number, got {self.cost_usd!r}")
+        if type(self.tokens) is not int or self.tokens < 0:
+            raise ValueError(f"tokens must be a non-negative integer, got {self.tokens!r}")
+        if type(self.wall_ms) is not int or self.wall_ms < 0:
+            raise ValueError(f"wall_ms must be a non-negative integer, got {self.wall_ms!r}")
         if self.config_id is not None and (not isinstance(self.config_id, str) or not self.config_id.strip()):
             raise ValueError("config_id must be a non-blank string or None")
 
@@ -312,16 +324,32 @@ class JsonlStore:
                     continue
                 if not isinstance(data, dict):
                     raise TypeError(f"Expected JSON object in oracle sweep store, got {type(data).__name__}")
-                task_id = str(data["task_id"])
-                k = int(data["k"])
-                seed = int(data["seed"])
-                if isinstance(data["quality"], bool):
-                    raise TypeError(f"quality must be a finite number, got {data['quality']!r}")
+                task_id = data["task_id"]
+                if not isinstance(task_id, str) or not task_id:
+                    raise TypeError(f"task_id must be a non-empty string, got {task_id!r}")
+                k = data["k"]
+                seed = data["seed"]
+                if type(k) is not int:
+                    raise TypeError(f"k must be an integer, got {k!r}")
+                if type(seed) is not int:
+                    raise TypeError(f"seed must be an integer, got {seed!r}")
+                raw_quality = data["quality"]
+                if isinstance(raw_quality, bool) or not isinstance(raw_quality, (int, float)):
+                    raise TypeError(f"quality must be a finite number, got {raw_quality!r}")
+                raw_cost = data["cost_usd"]
+                if isinstance(raw_cost, bool) or not isinstance(raw_cost, (int, float)):
+                    raise TypeError(f"cost_usd must be a finite non-negative number, got {raw_cost!r}")
+                raw_tokens = data["tokens"]
+                if type(raw_tokens) is not int:
+                    raise TypeError(f"tokens must be a non-negative integer, got {raw_tokens!r}")
+                raw_wall_ms = data["wall_ms"]
+                if type(raw_wall_ms) is not int:
+                    raise TypeError(f"wall_ms must be a non-negative integer, got {raw_wall_ms!r}")
                 res = RunResult(
-                    quality=float(data["quality"]),
-                    cost_usd=float(data["cost_usd"]),
-                    tokens=int(data["tokens"]),
-                    wall_ms=int(data["wall_ms"]),
+                    quality=float(raw_quality),
+                    cost_usd=float(raw_cost),
+                    tokens=raw_tokens,
+                    wall_ms=raw_wall_ms,
                     config_id=data.get("config_id"),
                 )
                 key = (task_id, k, seed)
@@ -571,7 +599,7 @@ def summarise(
         grouped.setdefault(task_id, {}).setdefault(k, {})[seed] = result.quality
 
     if len(config_ids) > 1:
-        raise ValueError(f"Mixed configurations in oracle sweep store: {sorted(map(str, config_ids))}")
+        raise ValueError(f"Mixed configurations in oracle sweep store: {sorted(map(repr, config_ids))}")
 
     complete_map: dict[str, OracleResult] = {}
     incomplete_list: list[str] = []
@@ -801,10 +829,9 @@ def evaluate_estimator(
         raw_abs_size_errors.append(abs(raw_delta))
 
         median_at_pred: float | None = None
-        if medians is not None and tid in medians and clamped_pred in medians[tid]:
-            median_at_pred = medians[tid][clamped_pred]
-        elif clamped_pred in orc.medians:
-            median_at_pred = orc.medians[clamped_pred]
+        source_medians = medians.get(tid) if medians is not None else orc.medians
+        if source_medians is not None and clamped_pred in source_medians:
+            median_at_pred = source_medians[clamped_pred]
 
         if median_at_pred is None:
             missing_medians.append(tid)
