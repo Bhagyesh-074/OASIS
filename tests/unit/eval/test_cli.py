@@ -86,6 +86,10 @@ async def test_reproduction_writes_null_quality_and_run_manifest(
             assert run_id == "run-1"
             return [SimpleNamespace(model="gpt-4o-mini-2024-07-18")]
 
+        def get_replacement_events(self, run_id: str) -> list[object]:
+            assert run_id == "run-1"
+            return []
+
     class FakeRunner:
         def __init__(self, *, db: FakeDatabase, mode: str) -> None:
             assert mode == "replay"
