@@ -947,8 +947,16 @@ class SQLiteSweepStore:
     def _validate_and_index(
         self, *, allow_active: bool = False,
     ) -> tuple[dict[tuple[str, int, int], RunResult], dict[tuple[str, int, int], str]]:
+        from oasis.eval.study_design import DESIGN
+
         expected_ks = set(self.config.k_values)
         expected_seeds = set(self.config.seeds)
+        expected_mechanisms = {
+            "sizing": False,
+            "adaptation": False,
+            "monitoring": False,
+            "replacement": False,
+        }
         runs = self.db.list_runs(job_id=self.sweep_id)
         runs_by_id = {}
         latest_attempt: dict[tuple[str, int, int], str] = {}
@@ -960,10 +968,21 @@ class SQLiteSweepStore:
                     f"Oracle sweep manifest mismatch: job {self.sweep_id!r} contains "
                     f"non-oracle run {run.run_id!r} (arm={run.arm!r})"
                 )
-            if run.manifest.get("oracle_config_id") != self.config_id:
+            manifest = run.manifest
+            if manifest.get("oracle_config_id") != self.config_id:
                 raise ValueError(
                     f"Oracle sweep manifest mismatch for run {run.run_id!r}: "
-                    f"expected {self.config_id!r}, got {run.manifest.get('oracle_config_id')!r}"
+                    f"expected {self.config_id!r}, got {manifest.get('oracle_config_id')!r}"
+                )
+            if (
+                manifest.get("mechanisms") != expected_mechanisms
+                or manifest.get("use_memory") is not False
+                or manifest.get("estimator") != "heuristic"
+                or manifest.get("turns_per_slot") != DESIGN.turns_per_slot
+            ):
+                raise ValueError(
+                    f"Oracle sweep manifest mismatch for run {run.run_id!r}: "
+                    "non-oracle mechanism, memory, estimator, or turn schedule"
                 )
             if run.framework != self.framework or run.mode != self.mode:
                 raise ValueError(
@@ -1003,6 +1022,11 @@ class SQLiteSweepStore:
             if linked.status != "completed" or linked.quality_composite is None:
                 raise ValueError(
                     f"Oracle sweep row for run {row.run_id!r} is not backed by a completed scored run"
+                )
+            if not math.isclose(float(row.quality), float(linked.quality_composite), abs_tol=1e-12):
+                raise ValueError(
+                    f"Oracle sweep quality mismatch for run {row.run_id!r}: "
+                    f"{row.quality!r} != {linked.quality_composite!r}"
                 )
             if row.tokens is None or row.wall_ms is None:
                 raise ValueError(
@@ -1071,15 +1095,20 @@ async def run_oracle_sweep(
     on_tranche: Callable[[SweepReport], None] | None = None,
 ) -> OracleSweepOutcome:
     """Execute or safely resume the fixed-size oracle sweep through BenchmarkRunner."""
+    import ulid
+
     from oasis.bench.population import evaluation_tasks
     from oasis.db.models import OracleSweepRecord
     from oasis.eval.runner import load_budget_profile
     from oasis.eval.study_design import validate_framework
+    from oasis.gateway.live import LiveSettings
 
     cfg = config or load_oracle_sweep_config()
     if framework not in ("langgraph", "autogen"):
         raise NotImplementedError(f"The oracle arm requires LangGraph or AutoGen, got {framework!r}")
     validate_framework("oracle", framework)
+    if runner.mode == "live" and runner.fake_llm is None:
+        LiveSettings.load()
     task_list = list(tasks)
     if not task_list:
         raise ValueError("Oracle sweep requires at least one task")
@@ -1102,12 +1131,11 @@ async def run_oracle_sweep(
     )
     # Fail closed before dispatching any work if prior runs belong to another manifest or are active.
     prior_attempts = store.latest_attempts()
+    replay_session_id = str(ulid.ULID()) if runner.mode == "replay" else None
     infeasible_cells: list[tuple[str, int, int, str]] = []
     attempt_lock = asyncio.Lock()
 
     async def run_cell(task_id: str, k: int, seed: int) -> RunResult:
-        import ulid
-
         cell_key = (task_id, k, seed)
         run_id = str(ulid.ULID())
         async with attempt_lock:
@@ -1122,6 +1150,7 @@ async def run_oracle_sweep(
                 job_id=sweep_id,
                 run_id=run_id,
                 retry_of_run_id=retry_of,
+                replay_session_id=replay_session_id,
                 study=True,
                 oracle_k=k,
                 oracle_config_id=config_id,

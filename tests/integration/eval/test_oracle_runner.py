@@ -197,13 +197,21 @@ async def test_oracle_sweep_rejects_mismatched_manifest_active_run_and_invalid_i
     monkeypatch.delenv("OASIS_MODEL_DEFAULT", raising=False)
 
     # Active run in the sweep blocks resume.
+    active_cid = oracle_sweep_config_id("sweep-active", cfg, budget=budget, framework="langgraph", mode="live")
     active_run = RunRecord(
         run_id="active-oracle", task_id=task.task_id, job_id="sweep-active", arm="oracle",
         seed=1, framework="langgraph", mode="live", oracle_k=1, status="running",
-        budget_json=budget.model_dump(), manifest_json={"oracle_config_id": cid_default},
+        budget_json=budget.model_dump(),
+        manifest_json={
+            "oracle_config_id": active_cid,
+            "mechanisms": {"sizing": False, "adaptation": False, "monitoring": False, "replacement": False},
+            "use_memory": False,
+            "estimator": "heuristic",
+            "turns_per_slot": 6,
+        },
     )
     db.create_run(active_run)
-    active_store = SQLiteSweepStore(db, "sweep-active", cid_default, cfg, framework="langgraph", mode="live")
+    active_store = SQLiteSweepStore(db, "sweep-active", active_cid, cfg, framework="langgraph", mode="live")
     with pytest.raises(ValueError, match="active attempt"):
         active_store.latest_attempts()
 
@@ -226,6 +234,61 @@ async def test_oracle_sweep_rejects_mismatched_manifest_active_run_and_invalid_i
     with pytest.raises(ValueError, match="FR-3"):
         await run_oracle_sweep(runner, [calib], cfg, sweep_id="sweep-calib", budget=budget)
 
+    # Non-oracle run sharing sweep_id is rejected.
+    non_oracle = RunRecord(
+        run_id="wrong-arm", task_id=task.task_id, job_id="sweep-mixed-arm", arm="vanilla_fixed",
+        seed=1, framework="langgraph", mode="live", status="completed",
+        budget_json=budget.model_dump(), manifest_json={"oracle_config_id": cid_default},
+    )
+    db.create_run(non_oracle)
+    with pytest.raises(ValueError, match="non-oracle run"):
+        await run_oracle_sweep(runner, [task], cfg, sweep_id="sweep-mixed-arm", budget=budget)
+
+    # Poisoned manifest (matching oracle_config_id, wrong use_memory/turns_per_slot) is rejected.
+    poisoned_cid = oracle_sweep_config_id("sweep-poison", cfg, budget=budget, framework="langgraph", mode="live")
+    poisoned_run = RunRecord(
+        run_id="poison-oracle", task_id=task.task_id, job_id="sweep-poison", arm="oracle",
+        seed=1, framework="langgraph", mode="live", oracle_k=1, status="completed",
+        budget_json=budget.model_dump(),
+        manifest_json={
+            "oracle_config_id": poisoned_cid,
+            "mechanisms": {"sizing": False, "adaptation": False, "monitoring": False, "replacement": False},
+            "use_memory": True,
+            "estimator": "heuristic",
+            "turns_per_slot": 6,
+        },
+    )
+    db.create_run(poisoned_run)
+    with pytest.raises(ValueError, match="non-oracle mechanism, memory, estimator, or turn schedule"):
+        await run_oracle_sweep(runner, [task], cfg, sweep_id="sweep-poison", budget=budget)
+
+    # Drifted oracle_sweep.quality vs run.quality_composite is rejected.
+    from oasis.db.models import OracleSweepRecord
+
+    drifted_cid = oracle_sweep_config_id("sweep-drift", cfg, budget=budget, framework="langgraph", mode="live")
+    drifted_run = RunRecord(
+        run_id="drift-oracle", task_id=task.task_id, job_id="sweep-drift", arm="oracle",
+        seed=1, framework="langgraph", mode="live", oracle_k=1, status="completed",
+        quality_composite=0.80,
+        budget_json=budget.model_dump(),
+        manifest_json={
+            "oracle_config_id": drifted_cid,
+            "mechanisms": {"sizing": False, "adaptation": False, "monitoring": False, "replacement": False},
+            "use_memory": False,
+            "estimator": "heuristic",
+            "turns_per_slot": 6,
+        },
+    )
+    db.create_run(drifted_run)
+    db.insert_oracle_sweep(
+        OracleSweepRecord(
+            task_id=task.task_id, k=1, seed=1, sweep_id="sweep-drift",
+            run_id="drift-oracle", quality=0.95, cost_usd=0.01, tokens=10, wall_ms=5,
+        )
+    )
+    with pytest.raises(ValueError, match="quality mismatch"):
+        await run_oracle_sweep(runner, [task], cfg, sweep_id="sweep-drift", budget=budget)
+
     # Direct runner guards.
     with pytest.raises(ValueError, match="oracle_k"):
         await runner.run_task(task, arm="oracle")
@@ -239,3 +302,65 @@ async def test_oracle_sweep_rejects_mismatched_manifest_active_run_and_invalid_i
         await runner.run_task(task, arm="vanilla_fixed", oracle_k=2)
     with pytest.raises(ValueError, match="run_oracle_sweep"):
         await runner.run_matrix([task], arms=("oracle",))
+
+    # Retry dropping oracle_config_id from non-None to None is rejected.
+    completed_guard = next(r for r in db.list_runs(job_id="sweep-guard", arm="oracle"))
+    with pytest.raises(ValueError, match="Retry mismatch for oracle configuration"):
+        await runner.run_task(
+            task, arm="oracle", seed=1, budget=budget, framework="langgraph",
+            job_id="sweep-guard", oracle_k=1, retry_of_run_id=completed_guard.run_id,
+            oracle_config_id=None,
+        )
+
+
+@pytest.mark.asyncio
+async def test_oracle_sweep_stops_on_spend_ceiling_and_resumes_cleanly(tmp_path: Path) -> None:
+    import unittest.mock
+
+    from oasis.db.spend import Spend
+
+    db, runner, task = _env(tmp_path)
+    cfg = OracleSweepConfig(k_values=[1, 2], seeds=[1], concurrency=1, tranche_size=1)
+    original_run_task = runner.run_task
+    blocked = False
+
+    def snapshot_with_trip(run_id: str = "") -> Spend:
+        return Spend(actual=100 if blocked else 0, held=0, ceiling=100, run_used=0)
+
+    async def trip_after_first(*args, **kwargs):
+        nonlocal blocked
+        res = await original_run_task(*args, **kwargs)
+        blocked = True
+        return res
+
+    with (
+        unittest.mock.patch.object(runner.spend, "snapshot", side_effect=snapshot_with_trip),
+        unittest.mock.patch.object(runner, "run_task", side_effect=trip_after_first),
+    ):
+        stopped = await run_oracle_sweep(runner, [task], cfg, sweep_id="sweep-spend")
+
+    assert stopped.report.stopped_reason == "spend_ceiling_reached"
+    assert stopped.report.completed == 1
+    assert stopped.summary.incomplete == [task.task_id]
+
+    resumed = await run_oracle_sweep(runner, [task], cfg, sweep_id="sweep-spend")
+    assert resumed.report.skipped_existing == 1
+    assert resumed.report.completed == 1
+    assert resumed.summary.incomplete == []
+    assert len(db.get_oracle_sweep("sweep-spend")) == 2
+
+
+@pytest.mark.asyncio
+async def test_oracle_sweep_supports_autogen_framework(tmp_path: Path) -> None:
+    db, runner, task = _env(tmp_path)
+    cfg = OracleSweepConfig(k_values=[1, 2], seeds=[1], concurrency=2)
+    outcome = await run_oracle_sweep(
+        runner, [task], cfg, sweep_id="sweep-autogen", framework="autogen",
+    )
+    assert outcome.report.completed == 2
+    assert outcome.report.failed == []
+    for run in db.list_runs(job_id="sweep-autogen", arm="oracle"):
+        assert run.framework == "autogen"
+        team = db.get_team_config(run.run_id)
+        assert team is not None and team.origin == "oracle" and team.team_size == run.oracle_k
+        assert len(db.get_agent_outputs(run.run_id)) == (run.oracle_k or 0) * 6
