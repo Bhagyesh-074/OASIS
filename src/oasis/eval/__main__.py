@@ -4,14 +4,25 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import json
 import subprocess
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
 
 from oasis.db.models import Database
-from oasis.eval.manifest import REPO_ROOT, capture_environment
+from oasis.eval.manifest import (
+    REPO_ROOT,
+    cache_identity,
+    classify_provenance,
+    manifest_provenance,
+    require_homogeneous_provenance,
+    sha256_text,
+    write_json_atomic,
+    write_result_manifest,
+)
+from oasis.eval.manifest import (
+    build_result_manifest as _build_result_manifest,
+)
 from oasis.eval.runner import BenchmarkRunner
 from oasis.eval.stats import compute_metrics_summary, prepare_analysis_population
 from oasis.eval.study_design import ARMS, DEFAULT_MATRIX_ARMS
@@ -27,21 +38,35 @@ def build_result_manifest(
     run_ids: Sequence[str],
     planned_cells: int,
     observed_models: Sequence[str],
+    provenance_class: str | None = None,
+    attempt_ids: Sequence[str] | None = None,
+    prompts: dict[str, str] | None = None,
+    agent_temperatures: dict[str, float] | None = None,
+    cache_info: dict[str, object] | None = None,
 ) -> dict[str, object]:
     """Capture the code, configuration, model, and dependency versions for a result."""
-    environment = capture_environment(strict=True)
-    environment["model_identifiers"]["observed"] = sorted(set(observed_models))
-    return {
-        "job_id": job_id,
-        "mode": mode,
-        "arms": list(arms),
-        "seeds": list(seeds),
-        "task_ids": list(task_ids),
-        "run_ids": list(run_ids),
-        "planned_cells": planned_cells,
-        "recorded_cells": len(run_ids),
-        **environment,
-    }
+    resolved_prov = provenance_class or classify_provenance(mode)
+    return _build_result_manifest(
+        result_kind="matrix_summary",
+        job_id=job_id,
+        mode=mode,
+        provenance_class=resolved_prov,  # type: ignore[arg-type]
+        input_ids=task_ids,
+        seeds=seeds,
+        attempt_ids=attempt_ids if attempt_ids is not None else run_ids,
+        observed_models=observed_models,
+        prompts=prompts,
+        agent_temperatures=agent_temperatures,
+        cache_info=cache_info,
+        extra={
+            "arms": list(arms),
+            "task_ids": list(task_ids),
+            "run_ids": list(run_ids),
+            "planned_cells": planned_cells,
+            "recorded_cells": len(run_ids),
+        },
+        strict=True,
+    )
 
 
 def require_clean_worktree() -> None:
@@ -119,6 +144,10 @@ async def run_reproduction(
         raise RuntimeError(
             "The matrix produced no run records; no result files were written."
         )
+    provenance_classes = [manifest_provenance(run.manifest) for run in db_runs]
+    resolved_prov = require_homogeneous_provenance(
+        provenance_classes, context=f"reproduction job {job_id!r}",
+    ) or classify_provenance(mode)
     raw_runs = prepare_analysis_population(db, job_id=job_id)
     summary = compute_metrics_summary(raw_runs, expected_seeds=seeds)
     planned_cells = len(tasks) * len(arms) * len(seeds)
@@ -126,8 +155,19 @@ async def run_reproduction(
         "planned_cells": planned_cells,
         "recorded_cells": len(db_runs),
         "complete": len(db_runs) == planned_cells,
+        "provenance_class": resolved_prov,
     }
 
+    prompt_hashes = {task.task_id: sha256_text(task.statement) for task in tasks}
+    temps: dict[str, float] = {}
+    for run in db_runs:
+        raw_temps = run.manifest.get("agent_temperatures")
+        if isinstance(raw_temps, dict):
+            for k, v in raw_temps.items():
+                if isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool):
+                    temps[f"{run.run_id}:{k}"] = float(v)
+    cache_dir = getattr(runner, "cache_dir", None)
+    cache_path = Path(cache_dir) / f"{job_id}.jsonl" if cache_dir is not None else None
     manifest = build_result_manifest(
         job_id=job_id,
         mode=mode,
@@ -135,22 +175,21 @@ async def run_reproduction(
         seeds=seeds,
         task_ids=[task.task_id for task in tasks],
         run_ids=[run.run_id for run in db_runs],
+        attempt_ids=[run.attempt_id or run.run_id for run in db_runs],
         planned_cells=planned_cells,
         observed_models=[
             agent.model
             for run in db_runs
             for agent in db.get_agent_instances(run.run_id)
         ],
+        provenance_class=resolved_prov,
+        prompts=prompt_hashes,
+        agent_temperatures=temps,
+        cache_info=cache_identity(cache_path, role="input_cache" if mode == "replay" else "cache"),
     )
     manifest.update(framework=framework, estimator=estimator)
-    summary_file.write_text(
-        json.dumps(summary, indent=2, allow_nan=False),
-        encoding="utf-8",
-    )
-    manifest_file.write_text(
-        json.dumps(manifest, indent=2, allow_nan=False),
-        encoding="utf-8",
-    )
+    write_json_atomic(summary_file, summary)
+    write_result_manifest(summary_file, manifest, manifest_path=manifest_file)
 
     print(f"Statistical summary written to: {summary_file}")
     print(f"Result manifest written to: {manifest_file}")

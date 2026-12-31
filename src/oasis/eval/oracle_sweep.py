@@ -291,13 +291,86 @@ class JsonlStore:
     to ensure crash recovery resilience.
     """
 
-    def __init__(self, path: str | Path) -> None:
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        job_id: str | None = None,
+        mode: str = "live",
+        provenance_class: str | None = None,
+    ) -> None:
         self.path = Path(path)
+        self.job_id = job_id
+        self.mode = mode
+        self.provenance_class = provenance_class
+        self._config_id: str | None = None
+
+    def write_manifest(
+        self,
+        *,
+        job_id: str | None = None,
+        mode: str | None = None,
+        provenance_class: str | None = None,
+        config_id: str | None = None,
+    ) -> Path:
+        from oasis.eval.manifest import (
+            build_result_manifest,
+            cache_identity,
+            classify_provenance,
+            write_result_manifest,
+        )
+
+        resolved_mode = mode if mode is not None else self.mode
+        resolved_prov = (
+            provenance_class
+            if provenance_class is not None
+            else (self.provenance_class or classify_provenance(resolved_mode))
+        )
+        rows = self.load_all()
+        task_ids = sorted({tid for tid, _, _ in rows})
+        seeds = sorted({seed for _, _, seed in rows})
+        manifest = build_result_manifest(
+            result_kind="oracle_sweep",
+            job_id=job_id or self.job_id or self.path.stem,
+            mode=resolved_mode,
+            provenance_class=resolved_prov,  # type: ignore[arg-type]
+            input_ids=task_ids,
+            seeds=seeds,
+            attempt_ids=sorted(f"{tid}:k{k}:s{seed}" for tid, k, seed in rows),
+            cache_info=cache_identity(self.path, role="oracle_store"),
+            extra={"oracle_config_id": config_id, "record_count": len(rows)},
+            strict=False,
+        )
+        return write_result_manifest(self.path, manifest)
 
     def existing_keys(self) -> set[tuple[str, int, int]]:
         return set(self.load_all().keys())
 
     def save(self, task_id: str, k: int, seed: int, result: RunResult) -> None:
+        if self.provenance_class is not None:
+            from oasis.eval.manifest import manifest_path_for, validate_result_file
+
+            expected_job = self.job_id or self.path.stem
+            if manifest_path_for(self.path).exists():
+                existing_manifest = validate_result_file(
+                    self.path,
+                    expected_kind="oracle_sweep",
+                    expected_job_id=expected_job,
+                    expected_provenance=self.provenance_class,  # type: ignore[arg-type]
+                )
+                prior_cid = existing_manifest.get("oracle_config_id")
+                if self._config_id is None:
+                    self._config_id = prior_cid
+                if prior_cid != result.config_id:
+                    raise ValueError(
+                        f"Mixed configurations in manifested JsonlStore: {prior_cid!r} vs {result.config_id!r}"
+                    )
+            if self._config_id is None:
+                self._config_id = result.config_id
+            elif self._config_id != result.config_id:
+                raise ValueError(
+                    f"Mixed configurations in manifested JsonlStore: {self._config_id!r} vs {result.config_id!r}"
+                )
         self.path.parent.mkdir(parents=True, exist_ok=True)
         payload: dict[str, object] = {
             "task_id": task_id,
@@ -312,6 +385,8 @@ class JsonlStore:
             payload["config_id"] = result.config_id
         with open(self.path, "a", encoding="utf-8", newline="\n") as f:
             f.write(json.dumps(payload) + "\n")
+        if self.provenance_class is not None:
+            self.write_manifest(config_id=result.config_id)
 
     def load_all(self) -> dict[tuple[str, int, int], RunResult]:
         if not self.path.exists():
@@ -888,15 +963,17 @@ def oracle_sweep_config_id(
     budget: Budget,
     framework: str,
     mode: str,
+    provenance_class: str | None = None,
 ) -> str:
     """Compute a deterministic SHA-256 identity over the full oracle sweep manifest."""
     from oasis.eval.final_scoring import POLICY
-    from oasis.eval.manifest import capture_environment
+    from oasis.eval.manifest import capture_environment, classify_provenance
     from oasis.eval.study_design import DESIGN
 
     if not isinstance(sweep_id, str) or not sweep_id.strip():
         raise ValueError("sweep_id must be a non-empty string")
     env = capture_environment(strict=False)
+    resolved_prov = provenance_class or classify_provenance(mode)
     payload: dict[str, Any] = {
         "sweep_id": sweep_id,
         "k_values": config.k_values,
@@ -904,12 +981,18 @@ def oracle_sweep_config_id(
         "tolerance": config.tolerance,
         "framework": framework,
         "mode": mode,
+        "provenance_class": resolved_prov,
+        "git_commit": env["git_commit"],
+        "git_dirty": env["git_dirty"],
+        "git_status_sha256": env["git_status_sha256"],
         "budget": budget.model_dump(),
         "design_version": DESIGN.version,
         "score_policy": POLICY,
         "turns_per_slot": DESIGN.turns_per_slot,
         "configured_models": env["model_identifiers"]["configured"],
         "config_sha256": env["config_sha256"],
+        "scorer_versions": env["scorer_versions"],
+        "config_hash": env["config_hash"],
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
@@ -932,7 +1015,10 @@ class SQLiteSweepStore:
         *,
         framework: str,
         mode: str,
+        provenance_class: str | None = None,
     ) -> None:
+        from oasis.eval.manifest import classify_provenance
+
         if not isinstance(sweep_id, str) or not sweep_id.strip():
             raise ValueError("sweep_id must be a non-empty string")
         if not isinstance(config_id, str) or not config_id.strip():
@@ -943,10 +1029,12 @@ class SQLiteSweepStore:
         self.config = config
         self.framework = framework
         self.mode = mode
+        self.provenance_class = provenance_class or classify_provenance(mode)
 
     def _validate_and_index(
         self, *, allow_active: bool = False,
     ) -> tuple[dict[tuple[str, int, int], RunResult], dict[tuple[str, int, int], str]]:
+        from oasis.eval.manifest import manifest_provenance
         from oasis.eval.study_design import DESIGN
 
         expected_ks = set(self.config.k_values)
@@ -973,6 +1061,12 @@ class SQLiteSweepStore:
                 raise ValueError(
                     f"Oracle sweep manifest mismatch for run {run.run_id!r}: "
                     f"expected {self.config_id!r}, got {manifest.get('oracle_config_id')!r}"
+                )
+            run_prov = manifest_provenance(manifest)
+            if run_prov != self.provenance_class:
+                raise ValueError(
+                    f"Oracle sweep manifest mismatch for run {run.run_id!r}: "
+                    f"provenance_class {run_prov!r} != {self.provenance_class!r}"
                 )
             if (
                 manifest.get("mechanisms") != expected_mechanisms
@@ -1120,14 +1214,19 @@ async def run_oracle_sweep(
                 f"Task '{task.task_id}' has split '{task.split}'. "
                 "Oracle sweep only permits 'eval' split tasks (FR-3)."
             )
+    from oasis.eval.manifest import classify_provenance
+
     approved_tasks = evaluation_tasks(runner.db, task_list)
     by_id = {task.task_id: task for task in approved_tasks}
     run_budget = budget or load_budget_profile("moderate")
+    provenance_class = classify_provenance(runner.mode, using_fake_llm=runner.fake_llm is not None)
     config_id = oracle_sweep_config_id(
         sweep_id, cfg, budget=run_budget, framework=framework, mode=runner.mode,
+        provenance_class=provenance_class,
     )
     store = SQLiteSweepStore(
         runner.db, sweep_id, config_id, cfg, framework=framework, mode=runner.mode,
+        provenance_class=provenance_class,
     )
     # Fail closed before dispatching any work if prior runs belong to another manifest or are active.
     prior_attempts = store.latest_attempts()

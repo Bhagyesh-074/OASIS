@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Final, Literal
+from pathlib import Path
+from typing import Any, Final, Literal
 
 from oasis.db.models import Database, InjectedFailureRecord
 from oasis.eval.injection.detection import MatchResult
@@ -224,6 +225,85 @@ class DenominatorReport:
     overall_by_stratum: dict[tuple[str, str, str], LayerCounts]
     funnel: MutationFunnel | None = None
 
+    def as_dict(self) -> dict[str, Any]:
+        def _counts(c: LayerCounts) -> dict[str, Any]:
+            return {
+                "detected": c.detected,
+                "missed": c.missed,
+                "unevaluated": c.unevaluated,
+                "inapplicable": c.inapplicable,
+                "failed": c.failed,
+                "total": c.total,
+                "recall": c.recall,
+                "lower_bound_recall": c.lower_bound_recall,
+            }
+
+        return {
+            "cells": [
+                {
+                    "job_id": cell.job_id,
+                    "detector": cell.detector,
+                    "layer": cell.layer,
+                    "failure_type": cell.failure_type.value,
+                    "severity": cell.severity.value,
+                    "n_injections": cell.n_injections,
+                    "counts": _counts(cell.counts),
+                }
+                for cell in self.cells.values()
+            ],
+            "overall_by_stratum": [
+                {"job_id": j, "detector": d, "layer": layer, "counts": _counts(cnt)}
+                for (j, d, layer), cnt in self.overall_by_stratum.items()
+            ],
+            "funnel": (
+                {
+                    "total_outputs": self.funnel.total_outputs,
+                    "disabled": self.funnel.disabled,
+                    "not_sampled": self.funnel.not_sampled,
+                    "gated_min_tokens": self.funnel.gated_min_tokens,
+                    "no_applicable_type": self.funnel.no_applicable_type,
+                    "mutation_unavailable": self.funnel.mutation_unavailable,
+                    "succeeded": self.funnel.succeeded,
+                }
+                if self.funnel is not None
+                else None
+            ),
+        }
+
+
+def export_denominator_report(
+    path: Path,
+    report: DenominatorReport,
+    *,
+    job_id: str,
+    mode: str,
+    provenance_class: str,
+    input_ids: Sequence[str],
+    seeds: Sequence[int],
+    attempt_ids: Sequence[str],
+    cache_info: dict[str, Any] | None = None,
+) -> Path:
+    """Atomically write a stratified denominator report together with its bound manifest."""
+    from oasis.eval.manifest import (
+        build_result_manifest,
+        write_json_atomic,
+        write_result_manifest,
+    )
+
+    manifest = build_result_manifest(
+        result_kind="detection_report",
+        job_id=job_id,
+        mode=mode,
+        provenance_class=provenance_class,  # type: ignore[arg-type]
+        input_ids=input_ids,
+        seeds=seeds,
+        attempt_ids=attempt_ids,
+        cache_info=cache_info,
+        strict=False,
+    )
+    write_json_atomic(path, report.as_dict())
+    return write_result_manifest(path, manifest)
+
 
 def build_denominator_report(
     observations: Sequence[DetectionObservation],
@@ -286,9 +366,15 @@ def observations_from_db(
     """Load persisted detection rows for a job; fail closed on missing labels or duplicate attempts."""
     if not job_id.strip() or not detector.strip():
         raise ValueError("job_id and detector must be non-blank")
+    from oasis.eval.manifest import manifest_provenance, require_homogeneous_provenance
+
     job_runs = [run for run in db.list_runs() if run.job_id == job_id]
     superseded = {run.retry_of_run_id for run in job_runs if run.retry_of_run_id is not None}
     selected = job_runs if include_superseded else [run for run in job_runs if run.run_id not in superseded]
+    require_homogeneous_provenance(
+        [manifest_provenance(run.manifest) for run in selected],
+        context=f"detection job {job_id!r}",
+    )
     if not include_superseded:
         seen_cells: set[tuple[str, str, int, str]] = set()
         for run in selected:
