@@ -344,6 +344,56 @@ def test_summarise_rejects_wrong_extra_seeds_extra_k_and_mixed_configs(tmp_path:
     summary = summarise(clean, task, cfg)
     assert summary["t1"].oracle_k == 1 and summary.incomplete == []
 
+    # Duplicate TaskRef in summarise() raises instead of duplicating incomplete.
+    with pytest.raises(ValueError, match="Duplicate task_id"):
+        summarise(clean, [TaskRef("t1", "eval"), TaskRef("t1", "eval")], cfg)
+
+    # Mixed None vs non-None config_id raises.
+    mixed_none = InMemoryStore()
+    mixed_none.save("t1", 1, 1, RunResult(0.8, 0.01, 100, 10, config_id=None))
+    mixed_none.save("t1", 1, 2, RunResult(0.8, 0.01, 100, 10, config_id="cfg-a"))
+    with pytest.raises(ValueError, match="Mixed configurations"):
+        summarise(mixed_none, task, cfg)
+
+    # Overwriting a key with a different config_id fails in both InMemoryStore and JsonlStore.
+    mem_conflict = InMemoryStore()
+    mem_conflict.save("t1", 1, 1, RunResult(0.8, 0.01, 100, 10, config_id="cfg-a"))
+    with pytest.raises(ValueError, match="Mixed configurations"):
+        mem_conflict.save("t1", 1, 1, RunResult(0.8, 0.01, 100, 10, config_id="cfg-b"))
+
+    jsonl_conflict = JsonlStore(tmp_path / "conflict.jsonl")
+    jsonl_conflict.save("t1", 1, 1, RunResult(0.8, 0.01, 100, 10, config_id="cfg-a"))
+    jsonl_conflict.save("t1", 1, 1, RunResult(0.8, 0.01, 100, 10, config_id="cfg-b"))
+    with pytest.raises(ValueError, match="Mixed configurations"):
+        jsonl_conflict.load_all()
+
+    # Valid-JSON corrupt record (NaN quality) fails closed instead of being skipped.
+    corrupt_path = tmp_path / "corrupt.jsonl"
+    corrupt_path.write_text(
+        '{"task_id":"t1","k":1,"seed":1,"quality":NaN,"cost_usd":0.01,"tokens":10,"wall_ms":1}\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="finite number"):
+        JsonlStore(corrupt_path).load_all()
+
+    # compute_oracle_k rejects NaN/negative tolerance and non-positive/bool expected_seeds.
+    with pytest.raises(ValueError, match="tolerance"):
+        compute_oracle_k({1: [0.8, 0.8, 0.8]}, tolerance=float("nan"), expected_seeds=3)
+    with pytest.raises(ValueError, match="tolerance"):
+        compute_oracle_k({1: [0.8, 0.8, 0.8]}, tolerance=-0.01, expected_seeds=3)
+    with pytest.raises(ValueError, match="expected_seeds"):
+        compute_oracle_k({1: [0.8]}, tolerance=0.03, expected_seeds=0)
+    with pytest.raises(ValueError, match="expected_seeds"):
+        compute_oracle_k({1: [0.8]}, tolerance=0.03, expected_seeds=True)
+
+
+def test_out_of_range_prediction_does_not_count_as_exact_match() -> None:
+    oracle = {"t1": OracleResult(oracle_k=5, best_median=0.90, medians={5: 0.90})}
+    report = evaluate_estimator({"t1": 6}, oracle, max_k=5)
+    assert report.clamped_high_count == 1
+    assert report.out_of_range_predictions == {"t1": 6}
+    assert report.exact_match_rate == pytest.approx(0.0)
+
 
 def test_evaluate_estimator_empty_join_opposite_errors_missing_medians_and_low_clamp() -> None:
     oracle = {

@@ -160,6 +160,10 @@ def compute_oracle_k(
     Returns None if any configured k has fewer results than configured seeds,
     reporting the task as incomplete.
     """
+    if isinstance(tolerance, bool) or not math.isfinite(tolerance) or tolerance < 0.0:
+        raise ValueError(f"tolerance must be a finite non-negative number, got {tolerance!r}")
+    if expected_seeds is not None and (type(expected_seeds) is not int or expected_seeds < 1):
+        raise ValueError(f"expected_seeds must be a positive integer, got {expected_seeds!r}")
     if not results_by_k:
         return None
 
@@ -250,7 +254,13 @@ class InMemoryStore:
         return set(self._store.keys())
 
     def save(self, task_id: str, k: int, seed: int, result: RunResult) -> None:
-        self._store[(task_id, k, seed)] = result
+        key = (task_id, k, seed)
+        existing = self._store.get(key)
+        if existing is not None and existing.config_id != result.config_id:
+            raise ValueError(
+                f"Mixed configurations for {key}: {existing.config_id!r} vs {result.config_id!r}"
+            )
+        self._store[key] = result
 
     def load_all(self) -> dict[tuple[str, int, int], RunResult]:
         return dict(self._store)
@@ -297,20 +307,30 @@ class JsonlStore:
                     continue
                 try:
                     data = json.loads(line_str)
-                    task_id = str(data["task_id"])
-                    k = int(data["k"])
-                    seed = int(data["seed"])
-                    res = RunResult(
-                        quality=float(data["quality"]),
-                        cost_usd=float(data["cost_usd"]),
-                        tokens=int(data["tokens"]),
-                        wall_ms=int(data["wall_ms"]),
-                        config_id=data.get("config_id"),
-                    )
-                    results[(task_id, k, seed)] = res
-                except (json.JSONDecodeError, KeyError, ValueError, TypeError):
-                    # Skip truncated or malformed records
+                except json.JSONDecodeError:
+                    # Skip truncated partial append lines for crash recovery.
                     continue
+                if not isinstance(data, dict):
+                    raise TypeError(f"Expected JSON object in oracle sweep store, got {type(data).__name__}")
+                task_id = str(data["task_id"])
+                k = int(data["k"])
+                seed = int(data["seed"])
+                if isinstance(data["quality"], bool):
+                    raise TypeError(f"quality must be a finite number, got {data['quality']!r}")
+                res = RunResult(
+                    quality=float(data["quality"]),
+                    cost_usd=float(data["cost_usd"]),
+                    tokens=int(data["tokens"]),
+                    wall_ms=int(data["wall_ms"]),
+                    config_id=data.get("config_id"),
+                )
+                key = (task_id, k, seed)
+                existing = results.get(key)
+                if existing is not None and existing.config_id != res.config_id:
+                    raise ValueError(
+                        f"Mixed configurations for {key}: {existing.config_id!r} vs {res.config_id!r}"
+                    )
+                results[key] = res
 
         return results
 
@@ -524,7 +544,12 @@ def summarise(
     separately in result.incomplete.
     """
     task_list = list(tasks)
-    task_ids = {task.task_id for task in task_list}
+    seen_task_ids: set[str] = set()
+    for task in task_list:
+        if task.task_id in seen_task_ids:
+            raise ValueError(f"Duplicate task_id {task.task_id!r} in tasks")
+        seen_task_ids.add(task.task_id)
+    task_ids = seen_task_ids
     expected_ks = set(config.k_values)
     expected_seeds = set(config.seeds)
     all_runs = store.load_all()
@@ -788,7 +813,7 @@ def evaluate_estimator(
         else:
             quality_regrets.append(max(0.0, orc.best_median - median_at_pred))
 
-        if clamped_pred == oracle_k:
+        if raw_pred == oracle_k:
             exact_matches += 1
 
     n = len(eval_tasks)
