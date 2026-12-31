@@ -1,6 +1,7 @@
 """Final quality and accounting through the normal runner with offline backends."""
 
 import hashlib
+import json
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +14,7 @@ from oasis.db.models import AgentOutputRecord, Database, TaskRecord
 from oasis.eval.final_scoring import JUDGE_MODEL, POLICY, benchmark_task, evaluate
 from oasis.eval.runner import BenchmarkRunner
 from oasis.gateway.fake_llm import FakeLLM
+from oasis.opportunities import Opportunity
 from oasis.rtpm.l3_verifiers.docker_sandbox import Result
 from oasis.rtpm.rubric_r3 import Stimulus, research_messages
 
@@ -88,6 +90,16 @@ async def test_same_answer_across_arms_and_replay(
         assert bool(db.get_scores_for_run(run.run_id)) == (arm == "monitor_only")
         results.append(result["prompt_sha"])
     assert len(set(results)) == 1
+    final_judges = [
+        json.loads(line)
+        for line in (tmp_path / "runs.jsonl").read_text(encoding="utf-8").splitlines()
+        if '"final_judge"' in line
+    ]
+    assert len(final_judges) == 3
+    assert all(
+        row["seed_control"]["requested"] == Opportunity(1, task.task_id, "final_judge", 1).provider_seed("final_judge")
+        for row in final_judges
+    )
     assert len(db.list_runs()) == len(db.list_runs(arm="final_evaluation")) == 3
     assert llm.call_count == sum(run.total_calls for run in db.list_runs()) + 3
     assert db.get_cumulative_spend() == pytest.approx(sum(run.total_cost_usd for run in db.list_runs()) + 0.069)

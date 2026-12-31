@@ -77,6 +77,7 @@ from oasis.gateway.jsonl_sink import JSONLSink
 from oasis.gateway.litellm_hooks import Gateway, GatewayHaltError
 from oasis.gateway.live import LiveBackend as _LiteLLMBackend
 from oasis.gateway.live import LiveSettings
+from oasis.opportunities import Opportunity
 from oasis.rbe.admission import AdmissionController
 from oasis.rbe.budget import Budget, BudgetState
 from oasis.rbe.reducer import BudgetInfeasibleError, TeamReducer
@@ -724,7 +725,11 @@ class BenchmarkRunner:
         """Return a stored team or the estimate that produced this run's initial roles."""
         task = context.task
         estimator = (
-            partial(estimate_with_planner, gateway=context.gateway)
+            partial(
+                estimate_with_planner,
+                gateway=context.gateway,
+                seed=Opportunity(context.run.seed, task.task_id, "estimator", 1).provider_seed("planning"),
+            )
             if context.estimator == "llm_planner" else estimate_complexity
         )
         if not context.use_memory:
@@ -809,6 +814,7 @@ class BenchmarkRunner:
             response = context.gateway.call(
                 model=agent.model, temperature=agent.temperature, agent_id=agent.agent_id,
                 messages=[{"role": "system", "content": system}, {"role": "user", "content": content}],
+                seed=turns.next_opportunity(agent).provider_seed("productive"),
             )
             accounting = response["_accounting"]
             output = turns.persist({
@@ -818,7 +824,10 @@ class BenchmarkRunner:
             })
             return output.content
 
-        CaptainSession(context.gateway, register_team, respond).run(context.task.statement)
+        CaptainSession(
+            context.gateway, register_team, respond,
+            seed=context.run.seed, task_id=context.task.task_id,
+        ).run(context.task.statement)
 
     def _replacement_engine(
         self, turns: TurnSession, monitor: OutputMonitor, library: TemplateLibrary,

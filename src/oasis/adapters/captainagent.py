@@ -21,6 +21,7 @@ from autogen.agentchat.contrib.captainagent import AgentBuilder, CaptainAgent
 from pydantic import BaseModel, ConfigDict, Field
 
 from oasis.gateway.litellm_hooks import Gateway
+from oasis.opportunities import Opportunity
 
 MODEL: Final = "gpt-4o-mini-2024-07-18"
 MAX_EXPERTS: Final = 3
@@ -76,10 +77,18 @@ class CaptainSession:
     def __init__(
         self, gateway: Gateway, register_team: Callable[[list[ConversableAgent]], None],
         respond: Callable[[str, str, str], str],
+        *,
+        seed: int | None = None,
+        task_id: str | None = None,
     ) -> None:
         self.gateway = gateway
         self.register_team = register_team
         self.respond = respond
+        if (seed is None) != (task_id is None):
+            raise ValueError("CaptainAgent seed and task_id must both be provided")
+        self._seed = seed
+        self._task_id = task_id
+        self._plan_count = 0
         # A placeholder prevents AG2 from constructing an independent provider client.
         self.config = LLMConfig({"model": MODEL, "model_client_cls": "OasisGatewayOnly"})
         self.captain = _Captain(self.config)
@@ -96,9 +105,15 @@ class CaptainSession:
         )
 
     def _plan(self, prompt: str) -> str:
+        self._plan_count += 1
+        seed = (
+            Opportunity(self._seed, self._task_id, "captain", self._plan_count).provider_seed("planning")
+            if self._seed is not None and self._task_id is not None
+            else None
+        )
         response = self.gateway.call_supervision(
             "planning", model=MODEL, messages=[{"role": "user", "content": prompt}],
-            trigger_id=self.gateway.decision_log.run_id,
+            trigger_id=self.gateway.decision_log.run_id, seed=seed,
         )
         text = response["content"]
         if not isinstance(text, str) or not text.strip():
