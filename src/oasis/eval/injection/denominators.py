@@ -366,9 +366,15 @@ def observations_from_db(
     """Load persisted detection rows for a job; fail closed on missing labels or duplicate attempts."""
     if not job_id.strip() or not detector.strip():
         raise ValueError("job_id and detector must be non-blank")
+    from oasis.eval.manifest import manifest_provenance, require_homogeneous_provenance
+
     job_runs = [run for run in db.list_runs() if run.job_id == job_id]
     superseded = {run.retry_of_run_id for run in job_runs if run.retry_of_run_id is not None}
     selected = job_runs if include_superseded else [run for run in job_runs if run.run_id not in superseded]
+    require_homogeneous_provenance(
+        [manifest_provenance(run.manifest) for run in selected],
+        context=f"detection job {job_id!r}",
+    )
     if not include_superseded:
         seen_cells: set[tuple[str, str, int, str]] = set()
         for run in selected:

@@ -399,6 +399,10 @@ def build_result_manifest(
     }
     if extra:
         manifest.update(dict(extra))
+    if "result_file" in manifest and manifest["result_file"] is not None:
+        rf = manifest["result_file"]
+        if not _is_non_empty_str(rf) or Path(rf).name != rf or "/" in rf or "\\" in rf:
+            raise ManifestValidationError(f"result_file must be a plain basename, got {rf!r}")
     if result_path is not None:
         manifest["result_file"] = result_path.name
         manifest["result_sha256"] = result_sha256 if result_sha256 is not None else sha256_file(result_path)
@@ -494,14 +498,22 @@ def validate_result_manifest(
     if mode not in ("live", "replay"):
         raise ManifestValidationError(f"mode must be 'live' or 'replay', got {mode!r}")
 
+    if manifest["git_commit"] is not None and not _is_non_empty_str(manifest["git_commit"]):
+        raise ManifestValidationError(f"git_commit must be a non-empty string or None, got {manifest['git_commit']!r}")
     if manifest["git_dirty"] is not None and type(manifest["git_dirty"]) is not bool:
         raise ManifestValidationError(f"git_dirty must be a bool or None, got {manifest['git_dirty']!r}")
     if type(manifest["git_dirty"]) is bool and not _is_non_empty_str(manifest.get("git_status_sha256")):
         raise ManifestValidationError("git_status_sha256 must be a non-empty string when git_dirty is recorded")
     if not _is_non_empty_str(manifest["python_version"]):
         raise ManifestValidationError("python_version must be a non-empty string")
-    if not isinstance(manifest["library_versions"], Mapping):
-        raise ManifestValidationError("library_versions must be a mapping")
+    if not isinstance(manifest["library_versions"], Mapping) or not all(
+        isinstance(k, str) and (v is None or isinstance(v, str))
+        for k, v in manifest["library_versions"].items()
+    ):
+        raise ManifestValidationError("library_versions must map package names to version strings or None")
+    for ver_key in ("design_version", "opportunity_version"):
+        if not _is_non_empty_str(manifest[ver_key]):
+            raise ManifestValidationError(f"{ver_key} must be a non-empty string")
     if not isinstance(manifest["config_sha256"], Mapping) or not all(
         isinstance(k, str) and _is_non_empty_str(v) for k, v in manifest["config_sha256"].items()
     ):
@@ -562,6 +574,10 @@ def validate_result_manifest(
                 "cache_identity for an existing file must include sha256 and non-negative integer size_bytes"
             )
 
+    if "result_file" in manifest and manifest["result_file"] is not None:
+        rf = manifest["result_file"]
+        if not _is_non_empty_str(rf) or Path(rf).name != rf or "/" in rf or "\\" in rf:
+            raise ManifestValidationError(f"result_file must be a plain basename, got {rf!r}")
     if result_path is not None:
         if not result_path.exists() or not result_path.is_file():
             raise ManifestValidationError(f"Orphaned manifest; result file missing: {result_path}")

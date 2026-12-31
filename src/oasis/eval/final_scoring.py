@@ -129,11 +129,24 @@ def judge_answer(
     backend: Callable[[RunRecord], tuple[Any, Any]], check_dispatch: Callable[[], None],
 ) -> FinalScore:
     """Use a dedicated run for the judge's admission, reservations and settlement."""
+    from oasis.eval.manifest import (
+        SCHEMA_VERSION,
+        capture_environment,
+        manifest_provenance,
+    )
+
+    env = capture_environment(strict=False)
     run = RunRecord(
         task_id=source.task_id, arm="final_evaluation", seed=source.seed, framework=source.framework,
         mode=source.mode, budget_json=JUDGE_BUDGET.model_dump(), status="running",
         started_at=datetime.now(UTC).isoformat(), replay_session_id=source.replay_session_id,
         manifest_json={
+            "schema_version": SCHEMA_VERSION,
+            "result_kind": "run",
+            "provenance_class": manifest_provenance(source.manifest),
+            "input_ids": [source.task_id],
+            "seeds": [source.seed],
+            **env,
             "policy": POLICY, "source_run_id": source.run_id, "output_id": output_id,
             "model": JUDGE_MODEL, "rubric_sha256": RUBRIC_SHA256,
         },

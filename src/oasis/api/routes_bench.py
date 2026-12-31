@@ -12,6 +12,7 @@ from oasis.api.schemas import BenchmarkJobRequest, BenchmarkJobResponse
 from oasis.api.spend import require_capacity
 from oasis.bench.population import evaluation_tasks
 from oasis.db.models import Database
+from oasis.eval.manifest import ManifestValidationError
 from oasis.eval.stats import compute_metrics_summary, prepare_analysis_population
 
 router = APIRouter(tags=["Benchmark"])
@@ -180,10 +181,15 @@ def get_metrics_summary(
     bootstrap 95% CIs, and paired Wilcoxon p-values against reference_arm.
     """
     db = Database()
-    run_dicts = prepare_analysis_population(db, job_id=job_id)
-
-    return compute_metrics_summary(
-        run_dicts,
-        reference_arm=reference_arm,
-        n_resamples=10000,
-    )
+    try:
+        run_dicts = prepare_analysis_population(db, job_id=job_id)
+        return compute_metrics_summary(
+            run_dicts,
+            reference_arm=reference_arm,
+            n_resamples=10000,
+        )
+    except ManifestValidationError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "validation_error", "message": str(exc)},
+        ) from exc

@@ -188,6 +188,18 @@ def test_validator_rejects_orphans_tampering_and_schema_mismatches(tmp_path: Pat
     bad_cache = dict(loaded, cache_identity={"cache_file": "x.jsonl", "exists": True, "sha256": None, "size_bytes": 0})
     with pytest.raises(ManifestValidationError, match="cache_identity"):
         validate_result_manifest(bad_cache)
+    bad_git_commit = dict(loaded, git_commit=123)
+    with pytest.raises(ManifestValidationError, match="git_commit"):
+        validate_result_manifest(bad_git_commit)
+    bad_libs = dict(loaded, library_versions={"oasis": 42})
+    with pytest.raises(ManifestValidationError, match="library_versions"):
+        validate_result_manifest(bad_libs)
+    bad_design = dict(loaded, design_version=" ")
+    with pytest.raises(ManifestValidationError, match="design_version"):
+        validate_result_manifest(bad_design)
+    bad_rf = dict(loaded, result_file="../evil.json")
+    with pytest.raises(ManifestValidationError, match="plain basename"):
+        validate_result_manifest(bad_rf)
 
     # Tampered result bytes rejected.
     write_json_atomic(result_path, {"ok": False})
@@ -208,6 +220,17 @@ def test_writers_and_bundle_reject_cross_provenance_pooling(tmp_path: Path) -> N
     validate_result_file(
         oracle_path, expected_kind="oracle_sweep", expected_job_id="sweep-1", expected_provenance="synthetic",
     )
+    # Re-opening a manifested JsonlStore rejects a different config_id or provenance_class.
+    reopened_diff_cid = JsonlStore(oracle_path, job_id="sweep-1", mode="live", provenance_class="synthetic")
+    with pytest.raises(ValueError, match="Mixed configurations"):
+        reopened_diff_cid.save(
+            "t2", 1, 1, RunResult(quality=0.9, cost_usd=0.02, tokens=100, wall_ms=50, config_id="cid-2"),
+        )
+    reopened_diff_prov = JsonlStore(oracle_path, job_id="sweep-1", mode="live", provenance_class="live")
+    with pytest.raises(ProvenanceMixingError, match="provenance_class mismatch"):
+        reopened_diff_prov.save(
+            "t2", 1, 1, RunResult(quality=0.9, cost_usd=0.02, tokens=100, wall_ms=50, config_id="cid-1"),
+        )
 
     # Unmanifested orphan JSONL is rejected by validator.
     orphan_jsonl = tmp_path / "orphan.jsonl"
@@ -327,6 +350,12 @@ async def test_runner_and_job_ledger_emit_validated_manifests_and_block_cross_cl
     assert rm["cache_identity"]["exists"] is True
     assert rm["cache_identity"]["sha256"]
 
+    # Recorded replay cache sidecar validates cleanly too.
+    cache_file = tmp_path / "cache" / "job-man.jsonl"
+    validate_result_file(
+        cache_file, expected_kind="replay_cache", expected_job_id="job-man", expected_provenance="synthetic",
+    )
+
     # Tampered ledger file rejected.
     raw = json.loads(ledger_path.read_text(encoding="utf-8"))
     raw["retried"] = 99
@@ -348,3 +377,72 @@ async def test_runner_and_job_ledger_emit_validated_manifests_and_block_cross_cl
             task, arm="vanilla_fixed", seed=1, budget=budget, framework="langgraph",
             job_id="retry-guard", retry_of_run_id="live-prior", study=True,
         )
+
+
+def test_git_state_change_invalidates_job_and_oracle_config_ids(monkeypatch: pytest.MonkeyPatch) -> None:
+    from oasis.eval.jobs import job_config_id
+    from oasis.eval.oracle_sweep import OracleSweepConfig, oracle_sweep_config_id
+
+    budget = Budget(max_tokens=100000, max_cost_usd=1.0, max_wall_seconds=120.0, max_calls=40)
+    spec = JobSpec(job_id="git-guard", kind="matrix", task_ids=("t1",), arms=("vanilla_fixed",), seeds=(1,))
+    cfg = OracleSweepConfig(k_values=[1], seeds=[1])
+
+    state = {"commit": "aaa111", "dirty": False, "status": ""}
+    monkeypatch.setattr(
+        "oasis.eval.manifest._capture_git_state",
+        lambda *, strict: {
+            "git_commit": state["commit"],
+            "git_dirty": state["dirty"],
+            "git_status_sha256": state["status"],
+        },
+    )
+    job_a = job_config_id(spec, budget=budget, mode="live", provenance_class="synthetic")
+    orc_a = oracle_sweep_config_id("git-guard", cfg, budget=budget, framework="langgraph", mode="live", provenance_class="synthetic")
+
+    state["dirty"] = True
+    state["status"] = "dirty-sha"
+    assert job_config_id(spec, budget=budget, mode="live", provenance_class="synthetic") != job_a
+    assert oracle_sweep_config_id("git-guard", cfg, budget=budget, framework="langgraph", mode="live", provenance_class="synthetic") != orc_a
+
+    state["commit"] = "bbb222"
+    state["dirty"] = False
+    state["status"] = ""
+    assert job_config_id(spec, budget=budget, mode="live", provenance_class="synthetic") != job_a
+    assert oracle_sweep_config_id("git-guard", cfg, budget=budget, framework="langgraph", mode="live", provenance_class="synthetic") != orc_a
+
+
+def test_detection_observations_and_api_reject_mixed_provenance(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from oasis.api import routes_bench
+    from oasis.eval.injection.denominators import observations_from_db
+
+    db_file = tmp_path / "api_det.db"
+    apply_migrations(db_file)
+    db = Database(db_file)
+    task = TaskRecord(
+        task_id="t-mix", domain="support_triage", source="authored",
+        statement="Triage.", reference_answer="Ref.", split="eval",
+    )
+    db.insert_task(task)
+    db.create_run(RunRecord(
+        run_id="r-live", task_id="t-mix", job_id="mix-job", arm="vanilla_fixed", seed=1,
+        framework="langgraph", mode="live", status="completed", quality_composite=0.5,
+        budget_json={}, manifest_json={"provenance_class": "live"},
+    ))
+    db.create_run(RunRecord(
+        run_id="r-synth", task_id="t-mix", job_id="mix-job", arm="vanilla_fixed", seed=2,
+        framework="langgraph", mode="live", status="completed", quality_composite=0.6,
+        budget_json={}, manifest_json={"provenance_class": "synthetic"},
+    ))
+
+    with pytest.raises(ProvenanceMixingError, match="Cannot mix provenance classes"):
+        observations_from_db(db, job_id="mix-job")
+
+    app = FastAPI()
+    app.include_router(routes_bench.router)
+    monkeypatch.setattr(routes_bench, "Database", lambda: db)
+    resp = TestClient(app).get("/v1/metrics/summary?job_id=mix-job")
+    assert resp.status_code == 422
+    assert "provenance" in resp.text.lower()

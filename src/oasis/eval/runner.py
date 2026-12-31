@@ -72,11 +72,13 @@ from oasis.eval.injection.injector import Injector
 from oasis.eval.injection.sink import InMemoryInjectionSink
 from oasis.eval.lifecycle import RunCancelled, RunConflict, RunControl, own_run
 from oasis.eval.manifest import (
+    build_result_manifest,
     cache_identity,
     classify_provenance,
     manifest_resume_issues,
     run_manifest,
     sha256_text,
+    write_result_manifest,
 )
 from oasis.eval.monitor import OutputMonitor, Verifier
 from oasis.eval.study_design import (
@@ -784,6 +786,22 @@ class BenchmarkRunner:
                 snap = cache_identity(
                     cache_path, role="input_cache" if context.run.mode == "replay" else "cache",
                 )
+                if context.run.mode != "replay" and cache_path.exists():
+                    cache_manifest = build_result_manifest(
+                        result_kind="replay_cache",
+                        job_id=context.run.job_id or "runs",
+                        mode=context.run.mode,
+                        provenance_class=classify_provenance(
+                            context.run.mode, using_fake_llm=self.fake_llm is not None,
+                        ),
+                        input_ids=[task.task_id],
+                        seeds=[context.run.seed],
+                        attempt_ids=[run_id],
+                        prompts=prompt_hashes,
+                        cache_info=snap,
+                        strict=False,
+                    )
+                    write_result_manifest(cache_path, cache_manifest)
             if snap is not None:
                 manifest_update["cache_identity"] = snap
             try:
@@ -1181,10 +1199,16 @@ class BenchmarkRunner:
                             status_detail=f"execution_error: {type(exc).__name__}",
                             ended_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                         )
+                        cache_path = self.cache_dir / f"{job_id or 'runs'}.jsonl"
                         existing.manifest_json = run_manifest(
                             existing,
                             estimator=estimator,
                             provenance_class=classify_provenance(self.mode, using_fake_llm=self.fake_llm is not None),
+                            input_ids=[task_item.task_id],
+                            task_statement_sha256=sha256_text(task_item.statement),
+                            cache_info=cache_identity(
+                                cache_path, role="input_cache" if self.mode == "replay" else "cache",
+                            ),
                         )
                         self.db.create_run(existing)
                     elif existing.status in ("queued", "running"):

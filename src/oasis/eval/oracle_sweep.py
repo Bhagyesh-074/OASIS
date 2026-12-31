@@ -348,6 +348,23 @@ class JsonlStore:
 
     def save(self, task_id: str, k: int, seed: int, result: RunResult) -> None:
         if self.provenance_class is not None:
+            from oasis.eval.manifest import manifest_path_for, validate_result_file
+
+            expected_job = self.job_id or self.path.stem
+            if manifest_path_for(self.path).exists():
+                existing_manifest = validate_result_file(
+                    self.path,
+                    expected_kind="oracle_sweep",
+                    expected_job_id=expected_job,
+                    expected_provenance=self.provenance_class,  # type: ignore[arg-type]
+                )
+                prior_cid = existing_manifest.get("oracle_config_id")
+                if self._config_id is None:
+                    self._config_id = prior_cid
+                if prior_cid != result.config_id:
+                    raise ValueError(
+                        f"Mixed configurations in manifested JsonlStore: {prior_cid!r} vs {result.config_id!r}"
+                    )
             if self._config_id is None:
                 self._config_id = result.config_id
             elif self._config_id != result.config_id:
@@ -965,6 +982,9 @@ def oracle_sweep_config_id(
         "framework": framework,
         "mode": mode,
         "provenance_class": resolved_prov,
+        "git_commit": env["git_commit"],
+        "git_dirty": env["git_dirty"],
+        "git_status_sha256": env["git_status_sha256"],
         "budget": budget.model_dump(),
         "design_version": DESIGN.version,
         "score_policy": POLICY,
