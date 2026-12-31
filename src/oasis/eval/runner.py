@@ -361,6 +361,8 @@ class BenchmarkRunner:
         injection: InjectionPlan | None = None,
         oracle_k: int | None = None,
         oracle_config_id: str | None = None,
+        job_config_id: str | None = None,
+        job_kind: Literal["matrix", "detection", "memory"] | None = None,
     ) -> RunRecord:
         """Execute one run. Memory lookup is opt-in for tce_rbe and required for full."""
         if arm != "oracle" and arm not in ARMS and arm not in _UNAVAILABLE_ARMS:
@@ -373,6 +375,18 @@ class BenchmarkRunner:
         validate_framework(arm, framework)
         if injection is not None and not isinstance(injection, InjectionPlan):
             raise TypeError(f"Expected InjectionPlan or None, got {type(injection).__name__}")
+        if job_config_id is not None and (not isinstance(job_config_id, str) or not job_config_id.strip()):
+            raise ValueError("job_config_id must be a non-blank string or None")
+        if job_kind is not None:
+            if job_kind not in ("matrix", "detection", "memory"):
+                raise ValueError(f"Unknown job_kind {job_kind!r}")
+            has_injection = injection is not None and injection.config.enabled
+            if job_kind == "detection" and (not has_injection or arm != "monitor_only"):
+                raise ValueError("Detection jobs require monitor_only with enabled injection")
+            if job_kind in ("matrix", "memory") and has_injection:
+                raise ValueError(f"{job_kind} jobs forbid failure injection")
+            if job_kind == "memory" and arm != "full":
+                raise ValueError("Memory jobs require the full arm")
         switches = _ORACLE_SWITCHES if arm == "oracle" else ARMS[arm]
         if arm == "oracle":
             if type(oracle_k) is not int or not (1 <= oracle_k <= 5):
@@ -480,10 +494,22 @@ class BenchmarkRunner:
                 and previous.manifest.get("oracle_config_id") != oracle_config_id
             ):
                 raise ValueError("Retry mismatch for oracle configuration")
+            if (
+                retry_of_run_id is not None and previous is not None
+                and (
+                    previous.manifest.get("job_config_id") != job_config_id
+                    or previous.manifest.get("job_kind") != job_kind
+                )
+            ):
+                raise ValueError("Retry mismatch for job configuration")
             manifest = run_manifest(run, use_memory=use_memory, estimator=estimator, memory_scope=memory_scope)
             manifest.update(turns_per_slot=turns_per_slot, study=study)
             if oracle_config_id is not None:
                 manifest["oracle_config_id"] = oracle_config_id
+            if job_config_id is not None:
+                manifest["job_config_id"] = job_config_id
+            if job_kind is not None:
+                manifest["job_kind"] = job_kind
             if injection is not None and injection.config.enabled:
                 manifest.update(injection_enabled=True, detection_version=load_detection_config().version)
             run.manifest_json = manifest
