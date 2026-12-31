@@ -77,6 +77,7 @@ from oasis.eval.study_design import (
     ARMS,
     DEFAULT_MATRIX_ARMS,
     DESIGN,
+    Arm,
     validate_framework,
 )
 from oasis.eval.turns import TurnSession
@@ -105,7 +106,8 @@ from oasis.xai.decision_log import DecisionLog
 
 CONFIG_DIR = Path(__file__).resolve().parent.parent.parent.parent / "config"
 
-_UNAVAILABLE_ARMS = {"oracle": "the oracle team-size sweep is not implemented"}
+_ORACLE_SWITCHES = Arm(sizing=False, adaptation=False, monitoring=False, replacement=False)
+_UNAVAILABLE_ARMS: dict[str, str] = {}
 _CACHE_WRITE_LOCK = Lock()
 logger = logging.getLogger(__name__)
 
@@ -252,16 +254,22 @@ class BenchmarkRunner:
         memory_hit: Neighbour | None = None,
         library: TemplateLibrary | None = None,
         turns_per_slot: int = 1,
+        oracle_k: int | None = None,
     ) -> tuple[list[dict[str, Any]], str, list[dict[str, Any]]]:
         """Configure team roles and pre-execution reductions for the chosen arm."""
         decision_log.require_run(run_id)
         decision_log.require_open()
-        switches = ARMS[arm]
+        switches = _ORACLE_SWITCHES if arm == "oracle" else ARMS[arm]
         roles: list[dict[str, Any]] = []
         origin = "baseline"
         reductions: list[dict[str, Any]] = []
 
-        if arm == "single_agent":
+        if arm == "oracle":
+            if type(oracle_k) is not int or not (1 <= oracle_k <= 5):
+                raise ValueError(f"oracle_k must be an integer between 1 and 5, got {oracle_k!r}")
+            origin = "oracle"
+            roles = roles_for_size(oracle_k, library)
+        elif arm == "single_agent":
             roles = [{
                 "role": "generalist",
                 "template_id": "fast_cheap",
@@ -300,7 +308,28 @@ class BenchmarkRunner:
         # The projection must cover every scheduled productive opportunity.
         for role in roles:
             role["est_calls"] = max(turns_per_slot, role["est_calls"])
-        if switches.adaptation:
+        if arm == "oracle":
+            reducer = TeamReducer(decision_log=decision_log)
+            projected = reducer.project_cost(roles, budget)
+            budget_map = budget.model_dump()
+            exceeded = [
+                dim for dim, value in projected.items()
+                if value > float(budget_map[dim])
+            ]
+            if exceeded:
+                binding = exceeded[0]
+                decision_log.record(
+                    "RBE", "oracle_infeasible",
+                    {"oracle_k": oracle_k, "projected": projected, "budget": budget_map, "exceeded": exceeded},
+                    f"Fixed oracle team size k={oracle_k} exceeds remaining budget ({binding}); refusing to resize.",
+                )
+                raise BudgetInfeasibleError(
+                    f"Oracle team size k={oracle_k} exceeds budget dimension {binding}",
+                    binding_constraint=binding,
+                    projected=projected,
+                    reduced_team=roles,
+                )
+        elif switches.adaptation:
             reducer = TeamReducer(decision_log=decision_log)
             projected = reducer.project_cost(roles, budget)
             roles, reductions = reducer.reduce(roles, budget)
@@ -330,9 +359,11 @@ class BenchmarkRunner:
         memory_scope: MemoryScope | None = None,
         study: bool = False,
         injection: InjectionPlan | None = None,
+        oracle_k: int | None = None,
+        oracle_config_id: str | None = None,
     ) -> RunRecord:
         """Execute one run. Memory lookup is opt-in for tce_rbe and required for full."""
-        if arm not in ARMS and arm not in _UNAVAILABLE_ARMS:
+        if arm != "oracle" and arm not in ARMS and arm not in _UNAVAILABLE_ARMS:
             raise ValueError(f"Unsupported benchmark arm: {arm!r}")
         if arm in _UNAVAILABLE_ARMS:
             raise NotImplementedError(
@@ -342,7 +373,20 @@ class BenchmarkRunner:
         validate_framework(arm, framework)
         if injection is not None and not isinstance(injection, InjectionPlan):
             raise TypeError(f"Expected InjectionPlan or None, got {type(injection).__name__}")
-        switches = ARMS[arm]
+        switches = _ORACLE_SWITCHES if arm == "oracle" else ARMS[arm]
+        if arm == "oracle":
+            if type(oracle_k) is not int or not (1 <= oracle_k <= 5):
+                raise ValueError(f"oracle_k must be an integer between 1 and 5, got {oracle_k!r}")
+            if oracle_config_id is not None and (
+                not isinstance(oracle_config_id, str) or not oracle_config_id.strip()
+            ):
+                raise ValueError("oracle_config_id must be a non-blank string or None")
+            if use_memory or memory_scope is not None:
+                raise ValueError("Oracle runs forbid memory lookup and memory scope")
+            if estimator != "heuristic":
+                raise ValueError("Oracle runs forbid estimator selection")
+        elif oracle_k is not None or oracle_config_id is not None:
+            raise ValueError("oracle_k and oracle_config_id require the oracle arm")
         if use_memory and arm not in ("tce_rbe", "full"):
             raise ValueError("Memory lookup requires the tce_rbe or full arm")
         if estimator not in ("heuristic", "llm_planner"):
@@ -385,6 +429,7 @@ class BenchmarkRunner:
                 run_id=run_id, task_id=stored.task_id, job_id=job_id, arm=arm, seed=seed,
                 framework=framework, mode=self.mode, budget_json=run_budget.model_dump(),
                 retry_of_run_id=retry_of_run_id, replay_session_id=replay_session_id,
+                oracle_k=oracle_k,
                 status="running", started_at=datetime.now(UTC).isoformat(),
             )
             condition = ("task_id", "arm", "seed", "job_id", "framework", "mode", "oracle_k")
@@ -421,7 +466,7 @@ class BenchmarkRunner:
             run = requested
             # Preserve short standalone smoke runs. All study cells use the registered schedule.
             study = study or benchmark is not None or (switches.replacement and arm != "full")
-            study = study or arm in ("captainagent", "tce_rbe_monitor")
+            study = study or arm in ("captainagent", "tce_rbe_monitor", "oracle")
             turns_per_slot = DESIGN.turns_per_slot if study or arm == "full" else 1
             if arm in ("single_agent", "captainagent"):
                 turns_per_slot = 1
@@ -430,8 +475,15 @@ class BenchmarkRunner:
                 and previous.manifest.get("turns_per_slot", turns_per_slot) != turns_per_slot
             ):
                 raise ValueError("Retry mismatch for turn schedule")
+            if (
+                retry_of_run_id is not None and previous is not None
+                and previous.manifest.get("oracle_config_id") != oracle_config_id
+            ):
+                raise ValueError("Retry mismatch for oracle configuration")
             manifest = run_manifest(run, use_memory=use_memory, estimator=estimator, memory_scope=memory_scope)
             manifest.update(turns_per_slot=turns_per_slot, study=study)
+            if oracle_config_id is not None:
+                manifest["oracle_config_id"] = oracle_config_id
             if injection is not None and injection.config.enabled:
                 manifest.update(injection_enabled=True, detection_version=load_detection_config().version)
             run.manifest_json = manifest
@@ -495,7 +547,7 @@ class BenchmarkRunner:
         run_budget = budget_state.budget
         task = context.task
         arm = context.run.arm
-        switches = ARMS[arm]
+        switches = _ORACLE_SWITCHES if arm == "oracle" else ARMS[arm]
         adapter = context.adapter
         t0_orch = time.perf_counter()
         budget_state.start_clock(replay=context.backend_type is _ReplayLLMBackend)
@@ -532,6 +584,7 @@ class BenchmarkRunner:
                     estimate_result=sizing if isinstance(sizing, Estimate) else None,
                     memory_hit=sizing if isinstance(sizing, Neighbour) else None,
                     library=library, turns_per_slot=context.turns_per_slot if context.run.manifest["study"] else 1,
+                    oracle_k=context.run.oracle_k,
                 )
                 control.check_dispatch()
                 agents = self._prepare_team(context, roles, origin, sizing)
@@ -893,7 +946,7 @@ class BenchmarkRunner:
         task_prompt = context.task.statement
         monitor = None
         replacement = None
-        switches = ARMS[context.run.arm]
+        switches = _ORACLE_SWITCHES if context.run.arm == "oracle" else ARMS[context.run.arm]
         if switches.monitoring:
             verifier = self.verifiers.get(context.task.verifier_type or "")
             monitor = OutputMonitor(context, verifier)
@@ -988,6 +1041,8 @@ class BenchmarkRunner:
         if len(set(seeds)) != len(seeds):
             raise ValueError("Benchmark matrix seeds must be unique")
 
+        if "oracle" in arms:
+            raise ValueError("Use run_oracle_sweep for the oracle arm")
         unknown = [arm for arm in arms if arm not in ARMS and arm not in _UNAVAILABLE_ARMS]
         if unknown:
             raise ValueError(f"Unsupported benchmark arm(s): {unknown}")

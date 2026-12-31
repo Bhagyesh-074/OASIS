@@ -14,13 +14,19 @@ Key Requirements and Architecture Citations:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import math
 import statistics
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Final, Protocol
+from typing import TYPE_CHECKING, Any, Final, Protocol
+
+if TYPE_CHECKING:
+    from oasis.db.models import Database, TaskRecord
+    from oasis.eval.runner import BenchmarkRunner
+    from oasis.rbe.budget import Budget
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -368,6 +374,10 @@ class JsonlStore:
 # ============================================================================
 
 
+class NonRetryableSweepError(RuntimeError):
+    """Raised when retrying a cell cannot succeed (e.g. infeasible fixed team size)."""
+
+
 @dataclass
 class FailedRun:
     """Representation of an unrecoverable run that exceeded max_retries."""
@@ -502,6 +512,9 @@ async def run_sweep(
                         report.completed += 1
                         report.cumulative_cost_usd += result.cost_usd
                     success = True
+                    break
+                except NonRetryableSweepError as exc:
+                    last_error = str(exc)
                     break
                 except Exception as exc:  # noqa: BLE001
                     last_error = str(exc)
@@ -860,4 +873,345 @@ def evaluate_estimator(
         out_of_range_predictions=out_of_range,
         missing_median_tasks=tuple(missing_medians),
         oracle_tolerance=oracle_tolerance,
+    )
+
+
+# ============================================================================
+# 8. Real Runner Integration & Manifest-Aware SQLite Resume (Step 44)
+# ============================================================================
+
+
+def oracle_sweep_config_id(
+    sweep_id: str,
+    config: OracleSweepConfig,
+    *,
+    budget: Budget,
+    framework: str,
+    mode: str,
+) -> str:
+    """Compute a deterministic SHA-256 identity over the full oracle sweep manifest."""
+    from oasis.eval.final_scoring import POLICY
+    from oasis.eval.manifest import capture_environment
+    from oasis.eval.study_design import DESIGN
+
+    if not isinstance(sweep_id, str) or not sweep_id.strip():
+        raise ValueError("sweep_id must be a non-empty string")
+    env = capture_environment(strict=False)
+    payload: dict[str, Any] = {
+        "sweep_id": sweep_id,
+        "k_values": config.k_values,
+        "seeds": config.seeds,
+        "tolerance": config.tolerance,
+        "framework": framework,
+        "mode": mode,
+        "budget": budget.model_dump(),
+        "design_version": DESIGN.version,
+        "score_policy": POLICY,
+        "turns_per_slot": DESIGN.turns_per_slot,
+        "configured_models": env["model_identifiers"]["configured"],
+        "config_sha256": env["config_sha256"],
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+class SQLiteSweepStore:
+    """Manifest-verified SQLite SweepStore backed by run + oracle_sweep tables.
+
+    Validates every persisted attempt under ``job_id = sweep_id`` so old,
+    mixed, non-oracle, orphan, or currently active runs fail closed on resume
+    without deleting rejected or failed attempts.
+    """
+
+    def __init__(
+        self,
+        db: Database,
+        sweep_id: str,
+        config_id: str,
+        config: OracleSweepConfig,
+        *,
+        framework: str,
+        mode: str,
+    ) -> None:
+        if not isinstance(sweep_id, str) or not sweep_id.strip():
+            raise ValueError("sweep_id must be a non-empty string")
+        if not isinstance(config_id, str) or not config_id.strip():
+            raise ValueError("config_id must be a non-empty string")
+        self.db = db
+        self.sweep_id = sweep_id
+        self.config_id = config_id
+        self.config = config
+        self.framework = framework
+        self.mode = mode
+
+    def _validate_and_index(
+        self, *, allow_active: bool = False,
+    ) -> tuple[dict[tuple[str, int, int], RunResult], dict[tuple[str, int, int], str]]:
+        from oasis.eval.study_design import DESIGN
+
+        expected_ks = set(self.config.k_values)
+        expected_seeds = set(self.config.seeds)
+        expected_mechanisms = {
+            "sizing": False,
+            "adaptation": False,
+            "monitoring": False,
+            "replacement": False,
+        }
+        runs = self.db.list_runs(job_id=self.sweep_id)
+        runs_by_id = {}
+        latest_attempt: dict[tuple[str, int, int], str] = {}
+
+        # Sort chronologically so latest_attempt points to the newest finished run per cell.
+        for run in sorted(runs, key=lambda r: (r.started_at or "", r.run_id)):
+            if run.arm != "oracle":
+                raise ValueError(
+                    f"Oracle sweep manifest mismatch: job {self.sweep_id!r} contains "
+                    f"non-oracle run {run.run_id!r} (arm={run.arm!r})"
+                )
+            manifest = run.manifest
+            if manifest.get("oracle_config_id") != self.config_id:
+                raise ValueError(
+                    f"Oracle sweep manifest mismatch for run {run.run_id!r}: "
+                    f"expected {self.config_id!r}, got {manifest.get('oracle_config_id')!r}"
+                )
+            if (
+                manifest.get("mechanisms") != expected_mechanisms
+                or manifest.get("use_memory") is not False
+                or manifest.get("estimator") != "heuristic"
+                or manifest.get("turns_per_slot") != DESIGN.turns_per_slot
+            ):
+                raise ValueError(
+                    f"Oracle sweep manifest mismatch for run {run.run_id!r}: "
+                    "non-oracle mechanism, memory, estimator, or turn schedule"
+                )
+            if run.framework != self.framework or run.mode != self.mode:
+                raise ValueError(
+                    f"Oracle sweep manifest mismatch for run {run.run_id!r}: "
+                    f"framework/mode {run.framework!r}/{run.mode!r} != {self.framework!r}/{self.mode!r}"
+                )
+            if run.oracle_k not in expected_ks or run.seed not in expected_seeds:
+                raise ValueError(
+                    f"Oracle sweep manifest mismatch for run {run.run_id!r}: "
+                    f"(k={run.oracle_k!r}, seed={run.seed!r}) outside configured grid"
+                )
+            if run.status in ("queued", "running"):
+                if not allow_active:
+                    raise ValueError(
+                        f"Oracle sweep {self.sweep_id!r} has active attempt {run.run_id!r} ({run.status})"
+                    )
+                continue
+            runs_by_id[run.run_id] = run
+            latest_attempt[(run.task_id, run.oracle_k, run.seed)] = run.run_id
+
+        results: dict[tuple[str, int, int], RunResult] = {}
+        for row in self.db.get_oracle_sweep(self.sweep_id):
+            if row.run_id is None:
+                raise ValueError(
+                    f"Oracle sweep {self.sweep_id!r} contains unlinked legacy row "
+                    f"({row.task_id!r}, k={row.k}, seed={row.seed})"
+                )
+            linked = runs_by_id.get(row.run_id)
+            if linked is None:
+                raise ValueError(
+                    f"Oracle sweep {self.sweep_id!r} contains orphan row for run {row.run_id!r}"
+                )
+            if (row.task_id, row.k, row.seed) != (linked.task_id, linked.oracle_k, linked.seed):
+                raise ValueError(
+                    f"Oracle sweep row identity mismatch for run {row.run_id!r}"
+                )
+            if linked.status != "completed" or linked.quality_composite is None:
+                raise ValueError(
+                    f"Oracle sweep row for run {row.run_id!r} is not backed by a completed scored run"
+                )
+            if not math.isclose(float(row.quality), float(linked.quality_composite), abs_tol=1e-12):
+                raise ValueError(
+                    f"Oracle sweep quality mismatch for run {row.run_id!r}: "
+                    f"{row.quality!r} != {linked.quality_composite!r}"
+                )
+            if row.tokens is None or row.wall_ms is None:
+                raise ValueError(
+                    f"Oracle sweep row for run {row.run_id!r} is missing tokens or wall_ms"
+                )
+            key = (row.task_id, row.k, row.seed)
+            if key in results:
+                raise ValueError(
+                    f"Duplicate completed oracle sweep cell {key} in sweep {self.sweep_id!r}"
+                )
+            results[key] = RunResult(
+                quality=float(row.quality),
+                cost_usd=float(row.cost_usd),
+                tokens=row.tokens,
+                wall_ms=row.wall_ms,
+                config_id=self.config_id,
+            )
+
+        return results, latest_attempt
+
+    def existing_keys(self) -> set[tuple[str, int, int]]:
+        return set(self.load_all().keys())
+
+    def latest_attempts(self) -> dict[tuple[str, int, int], str]:
+        _, attempts = self._validate_and_index()
+        return attempts
+
+    def save(self, task_id: str, k: int, seed: int, result: RunResult) -> None:
+        if result.config_id != self.config_id:
+            raise ValueError(
+                f"Mixed configurations for ({task_id!r}, {k}, {seed}): "
+                f"{self.config_id!r} vs {result.config_id!r}"
+            )
+        # Sibling workers may be running concurrently in run_oracle_sweep().
+        results, _ = self._validate_and_index(allow_active=True)
+        if (task_id, k, seed) not in results:
+            raise RuntimeError(
+                f"Missing persisted oracle_sweep row for ({task_id!r}, k={k}, seed={seed})"
+            )
+
+    def load_all(self) -> dict[tuple[str, int, int], RunResult]:
+        results, _ = self._validate_and_index()
+        return results
+
+
+@dataclass(frozen=True)
+class OracleSweepOutcome:
+    """Result bundle returned by run_oracle_sweep."""
+
+    sweep_id: str
+    config_id: str
+    report: SweepReport
+    store: SQLiteSweepStore
+    summary: SummaryResult
+    infeasible: tuple[tuple[str, int, int, str], ...] = ()
+
+
+async def run_oracle_sweep(
+    runner: BenchmarkRunner,
+    tasks: Sequence[TaskRecord],
+    config: OracleSweepConfig | None = None,
+    *,
+    sweep_id: str,
+    budget: Budget | None = None,
+    framework: str = "langgraph",
+    on_tranche: Callable[[SweepReport], None] | None = None,
+) -> OracleSweepOutcome:
+    """Execute or safely resume the fixed-size oracle sweep through BenchmarkRunner."""
+    import ulid
+
+    from oasis.bench.population import evaluation_tasks
+    from oasis.db.models import OracleSweepRecord
+    from oasis.eval.runner import load_budget_profile
+    from oasis.eval.study_design import validate_framework
+    from oasis.gateway.live import LiveSettings
+
+    cfg = config or load_oracle_sweep_config()
+    if framework not in ("langgraph", "autogen"):
+        raise NotImplementedError(f"The oracle arm requires LangGraph or AutoGen, got {framework!r}")
+    validate_framework("oracle", framework)
+    if runner.mode == "live" and runner.fake_llm is None:
+        LiveSettings.load()
+    task_list = list(tasks)
+    if not task_list:
+        raise ValueError("Oracle sweep requires at least one task")
+    if len({task.task_id for task in task_list}) != len(task_list):
+        raise ValueError("Oracle sweep tasks must have unique task IDs")
+    for task in task_list:
+        if task.split != "eval":
+            raise ValueError(
+                f"Task '{task.task_id}' has split '{task.split}'. "
+                "Oracle sweep only permits 'eval' split tasks (FR-3)."
+            )
+    approved_tasks = evaluation_tasks(runner.db, task_list)
+    by_id = {task.task_id: task for task in approved_tasks}
+    run_budget = budget or load_budget_profile("moderate")
+    config_id = oracle_sweep_config_id(
+        sweep_id, cfg, budget=run_budget, framework=framework, mode=runner.mode,
+    )
+    store = SQLiteSweepStore(
+        runner.db, sweep_id, config_id, cfg, framework=framework, mode=runner.mode,
+    )
+    # Fail closed before dispatching any work if prior runs belong to another manifest or are active.
+    prior_attempts = store.latest_attempts()
+    replay_session_id = str(ulid.ULID()) if runner.mode == "replay" else None
+    infeasible_cells: list[tuple[str, int, int, str]] = []
+    attempt_lock = asyncio.Lock()
+
+    async def run_cell(task_id: str, k: int, seed: int) -> RunResult:
+        cell_key = (task_id, k, seed)
+        run_id = str(ulid.ULID())
+        async with attempt_lock:
+            retry_of = prior_attempts.get(cell_key)
+        try:
+            run = await runner.run_task(
+                by_id[task_id],
+                arm="oracle",
+                seed=seed,
+                budget=run_budget,
+                framework=framework,
+                job_id=sweep_id,
+                run_id=run_id,
+                retry_of_run_id=retry_of,
+                replay_session_id=replay_session_id,
+                study=True,
+                oracle_k=k,
+                oracle_config_id=config_id,
+            )
+        finally:
+            recorded = runner.db.get_run(run_id)
+            if recorded is not None and recorded.status not in ("queued", "running"):
+                async with attempt_lock:
+                    prior_attempts[cell_key] = run_id
+        if run.status != "completed":
+            detail = run.status_detail or run.status
+            if run.status == "halted_budget" and detail.startswith("Team budget infeasible."):
+                async with attempt_lock:
+                    infeasible_cells.append((task_id, k, seed, detail))
+                raise NonRetryableSweepError(
+                    f"Oracle cell ({task_id}, k={k}, seed={seed}) infeasible: {detail}"
+                )
+            raise RuntimeError(
+                f"Oracle cell ({task_id}, k={k}, seed={seed}) ended with {run.status}: {detail}"
+            )
+        if run.quality_composite is None:
+            raise RuntimeError(
+                f"Oracle cell ({task_id}, k={k}, seed={seed}) completed without final quality"
+            )
+        result = RunResult(
+            quality=float(run.quality_composite),
+            cost_usd=float(run.total_cost_usd),
+            tokens=int(run.total_tokens),
+            wall_ms=int(run.wall_ms or 0),
+            config_id=config_id,
+        )
+        runner.db.insert_oracle_sweep(
+            OracleSweepRecord(
+                task_id=task_id,
+                k=k,
+                seed=seed,
+                sweep_id=sweep_id,
+                run_id=run.run_id,
+                quality=result.quality,
+                cost_usd=result.cost_usd,
+                tokens=result.tokens,
+                wall_ms=result.wall_ms,
+            )
+        )
+        return result
+
+    task_refs = [TaskRef(task_id=task.task_id, split=task.split) for task in approved_tasks]
+    report = await run_sweep(
+        tasks=task_refs,
+        run_fn=run_cell,
+        store=store,
+        config=cfg,
+        spend_check=lambda: runner.spend.snapshot().blocked,
+        on_tranche=on_tranche,
+    )
+    summary = summarise(store, task_refs, cfg)
+    return OracleSweepOutcome(
+        sweep_id=sweep_id,
+        config_id=config_id,
+        report=report,
+        store=store,
+        summary=summary,
+        infeasible=tuple(infeasible_cells),
     )

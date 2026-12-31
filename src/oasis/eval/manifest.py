@@ -91,7 +91,11 @@ def run_manifest(
         "estimator": estimator,
         "design_version": DESIGN.version,
         "opportunity_version": OPPORTUNITY_VERSION,
-        "mechanisms": ARMS[run.arm].model_dump() if run.arm in ARMS else None,
+        "mechanisms": (
+            {"sizing": False, "adaptation": False, "monitoring": False, "replacement": False}
+            if run.arm == "oracle"
+            else ARMS[run.arm].model_dump() if run.arm in ARMS else None
+        ),
         "comparison": "planner" if estimator == "llm_planner" else "standard",
         "budget_json": json.loads(run.budget_json) if isinstance(run.budget_json, str) else run.budget_json,
         "agent_temperatures": {},
