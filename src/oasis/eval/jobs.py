@@ -5,8 +5,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import os
-import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,6 +15,15 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from oasis.cm.scope import MemoryScope
 from oasis.eval.injection.detection import load_detection_config
+from oasis.eval.manifest import (
+    build_result_manifest,
+    cache_identity,
+    classify_provenance,
+    manifest_provenance,
+    sha256_text,
+    write_json_atomic,
+    write_result_manifest,
+)
 from oasis.eval.study_design import ARMS, DESIGN, validate_framework
 
 if TYPE_CHECKING:
@@ -215,21 +222,26 @@ def job_config_id(
     budget: Budget,
     mode: str,
     injection: InjectionPlan | None = None,
+    provenance_class: str | None = None,
 ) -> str:
     """Compute a deterministic SHA-256 identity over the full job manifest."""
     from oasis.eval.final_scoring import POLICY
     from oasis.eval.manifest import capture_environment
 
     env = capture_environment(strict=False)
+    resolved_prov = provenance_class or classify_provenance(mode)
     payload: dict[str, Any] = {
         "spec": spec.model_dump(mode="json"),
         "budget": budget.model_dump(),
         "mode": mode,
+        "provenance_class": resolved_prov,
         "design_version": DESIGN.version,
         "score_policy": POLICY,
         "turns_per_slot": DESIGN.turns_per_slot,
         "configured_models": env["model_identifiers"]["configured"],
         "config_sha256": env["config_sha256"],
+        "scorer_versions": env["scorer_versions"],
+        "config_hash": env["config_hash"],
     }
     if spec.kind == "detection":
         if injection is None or not injection.config.enabled:
@@ -297,10 +309,12 @@ def _validate_and_read_runs(
     mode: str,
     cells: tuple[JobCell, ...],
     *,
+    provenance_class: str | None = None,
     allow_active: bool = False,
 ) -> tuple[list[RunRecord], dict[CellKey, RunRecord], dict[CellKey, list[RunRecord]]]:
     cells_by_key = {cell.key: cell for cell in cells}
     expected_injection = spec.kind == "detection"
+    expected_prov = provenance_class or classify_provenance(mode)
     raw_runs = sorted(db.list_runs(job_id=spec.job_id), key=lambda r: (r.started_at or "", r.run_id))
     by_cell: dict[CellKey, list[RunRecord]] = {}
     latest_finished: dict[CellKey, RunRecord] = {}
@@ -310,6 +324,12 @@ def _validate_and_read_runs(
         if manifest.get("job_config_id") != config_id or manifest.get("job_kind") != spec.kind:
             raise ValueError(
                 f"Job manifest mismatch for run {run.run_id!r} in job {spec.job_id!r}"
+            )
+        run_prov = manifest_provenance(manifest)
+        if run_prov != expected_prov:
+            raise ValueError(
+                f"Job manifest mismatch for run {run.run_id!r} in job {spec.job_id!r}: "
+                f"provenance_class {run_prov!r} != {expected_prov!r}"
             )
         if run.oracle_k is not None:
             raise ValueError(
@@ -358,13 +378,14 @@ def build_job_ledger(
     config_id: str,
     mode: str,
     *,
+    provenance_class: str | None = None,
     stopped_reason: str | None = None,
     allow_active: bool = False,
 ) -> JobLedger:
     """Reconcile scheduled cells and every persisted attempt in SQLite."""
     cells = schedule_cells(spec)
     raw_runs, latest_finished, by_cell = _validate_and_read_runs(
-        db, spec, config_id, mode, cells, allow_active=allow_active,
+        db, spec, config_id, mode, cells, provenance_class=provenance_class, allow_active=allow_active,
     )
     succeeded: list[CellKey] = []
     halted: list[CellKey] = []
@@ -414,21 +435,16 @@ def build_job_ledger(
     )
 
 
-def write_ledger_atomic(path: Path, ledger: JobLedger) -> None:
-    """Atomically write the job ledger JSON file via temp file + os.replace."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    data = json.dumps(ledger.as_dict(), indent=2, sort_keys=True) + "\n"
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(data)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_name, path)
-    except Exception:
-        if os.path.exists(tmp_name):
-            os.unlink(tmp_name)
-        raise
+def write_ledger_atomic(
+    path: Path,
+    ledger: JobLedger,
+    *,
+    manifest: dict[str, Any] | None = None,
+) -> None:
+    """Atomically write the job ledger JSON file and optional bound manifest sidecar."""
+    write_json_atomic(path, ledger.as_dict())
+    if manifest is not None:
+        write_result_manifest(path, manifest)
 
 
 async def run_job(
@@ -458,12 +474,17 @@ async def run_job(
     approved = evaluation_tasks(runner.db, task_list)
     by_id = {task.task_id: task for task in approved}
     run_budget = budget or load_budget_profile("moderate")
-    config_id = job_config_id(spec, budget=run_budget, mode=runner.mode, injection=injection)
+    provenance_class = classify_provenance(runner.mode, using_fake_llm=runner.fake_llm is not None)
+    config_id = job_config_id(
+        spec, budget=run_budget, mode=runner.mode, injection=injection,
+        provenance_class=provenance_class,
+    )
     cells = schedule_cells(spec)
 
     # Validate existing attempts up front before dispatching any new work.
     _, latest_finished, by_cell = _validate_and_read_runs(
-        runner.db, spec, config_id, runner.mode, cells, allow_active=False,
+        runner.db, spec, config_id, runner.mode, cells,
+        provenance_class=provenance_class, allow_active=False,
     )
     completed_keys = {
         key for key, history in by_cell.items() if any(run.status == "completed" for run in history)
@@ -474,14 +495,32 @@ async def run_job(
     state_lock = asyncio.Lock()
     replay_session_id = str(ulid.ULID()) if runner.mode == "replay" else None
     stopped_reason: str | None = None
+    prompt_hashes = {task.task_id: sha256_text(task.statement) for task in approved}
+    cache_path = runner.cache_dir / f"{spec.job_id}.jsonl"
+
+    def _ledger_manifest(ledger: JobLedger) -> dict[str, Any]:
+        return build_result_manifest(
+            result_kind="job_ledger",
+            job_id=spec.job_id,
+            mode=runner.mode,
+            provenance_class=provenance_class,
+            input_ids=list(spec.task_ids),
+            seeds=list(spec.seeds),
+            attempt_ids=[entry.run_id for entry in ledger.attempts],
+            prompts=prompt_hashes,
+            cache_info=cache_identity(cache_path, role="input_cache" if runner.mode == "replay" else "cache"),
+            extra={"job_kind": spec.kind, "job_config_id": config_id},
+            strict=False,
+        )
 
     def _checkpoint(reason: str | None = None, *, allow_active: bool = True) -> JobLedger:
         ledger = build_job_ledger(
             runner.db, spec, config_id, runner.mode,
+            provenance_class=provenance_class,
             stopped_reason=reason, allow_active=allow_active,
         )
         if progress_path is not None:
-            write_ledger_atomic(progress_path, ledger)
+            write_ledger_atomic(progress_path, ledger, manifest=_ledger_manifest(ledger))
         return ledger
 
     def _memory_scope(cell: JobCell) -> MemoryScope | None:
@@ -593,11 +632,13 @@ async def run_job(
         if progress_path is not None:
             ledger = build_job_ledger(
                 runner.db, spec, config_id, runner.mode,
+                provenance_class=provenance_class,
                 stopped_reason=stopped_reason, allow_active=True,
             )
-            write_ledger_atomic(progress_path, ledger)
+            write_ledger_atomic(progress_path, ledger, manifest=_ledger_manifest(ledger))
 
     return build_job_ledger(
         runner.db, spec, config_id, runner.mode,
+        provenance_class=provenance_class,
         stopped_reason=stopped_reason, allow_active=False,
     )

@@ -621,6 +621,7 @@ class Database:
         quality_policy: str | None = None,
         final_evaluation: dict[str, Any] | None = None,
         detection_summary: dict[str, Any] | None = None,
+        manifest_update: dict[str, Any] | None = None,
     ) -> bool:
         """Commit final totals once and report whether this caller won the transition."""
         if status not in ("completed", "cancelled", "halted_budget", "failed"):
@@ -684,6 +685,16 @@ class Database:
                     "WHERE run_id = ?",
                     (json.dumps(detection_summary, allow_nan=False), run_id),
                 )
+            if manifest_update:
+                allowed = frozenset({"prompts", "cache_identity"})
+                for key, value in manifest_update.items():
+                    if key not in allowed:
+                        raise ValueError(f"Invalid manifest_update key: {key!r}")
+                    conn.execute(
+                        f"UPDATE run SET manifest_json = json_set(manifest_json, '$.{key}', json(?)) "
+                        "WHERE run_id = ?",
+                        (json.dumps(value, allow_nan=False), run_id),
+                    )
             if final_config is not None or quality_policy is not None:
                 conn.execute(
                     """UPDATE run SET manifest_json = json_set(

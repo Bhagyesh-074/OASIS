@@ -71,7 +71,13 @@ from oasis.eval.injection.detection import (
 from oasis.eval.injection.injector import Injector
 from oasis.eval.injection.sink import InMemoryInjectionSink
 from oasis.eval.lifecycle import RunCancelled, RunConflict, RunControl, own_run
-from oasis.eval.manifest import run_manifest
+from oasis.eval.manifest import (
+    cache_identity,
+    classify_provenance,
+    manifest_resume_issues,
+    run_manifest,
+    sha256_text,
+)
 from oasis.eval.monitor import OutputMonitor, Verifier
 from oasis.eval.study_design import (
     ARMS,
@@ -502,7 +508,24 @@ class BenchmarkRunner:
                 )
             ):
                 raise ValueError("Retry mismatch for job configuration")
-            manifest = run_manifest(run, use_memory=use_memory, estimator=estimator, memory_scope=memory_scope)
+            provenance = classify_provenance(self.mode, using_fake_llm=self.fake_llm is not None)
+            cache_path = self.cache_dir / f"{job_id or 'runs'}.jsonl"
+            manifest = run_manifest(
+                run,
+                use_memory=use_memory,
+                estimator=estimator,
+                memory_scope=memory_scope,
+                provenance_class=provenance,
+                input_ids=[stored.task_id],
+                task_statement_sha256=sha256_text(stored.statement),
+                cache_info=cache_identity(cache_path, role="input_cache" if self.mode == "replay" else "cache"),
+            )
+            if retry_of_run_id is not None and previous is not None:
+                resume_issues = manifest_resume_issues(previous.manifest, manifest)
+                if resume_issues:
+                    raise ValueError(
+                        "Retry manifest incompatible with prior attempt: " + "; ".join(resume_issues)
+                    )
             manifest.update(turns_per_slot=turns_per_slot, study=study)
             if oracle_config_id is not None:
                 manifest["oracle_config_id"] = oracle_config_id
@@ -747,6 +770,22 @@ class BenchmarkRunner:
                 "supervision_tokens": budget_state.supervision_tokens,
                 "supervision_cost_usd": budget_state.supervision_cost_usd,
             }
+            manifest_update: dict[str, Any] = {}
+            prompt_hashes: dict[str, str] = {"task_statement_sha256": sha256_text(task.statement)}
+            if final_config is not None:
+                for role_cfg in final_config.get("roles", ()):
+                    slot = role_cfg.get("role_slot") or role_cfg.get("role")
+                    prompt_text = role_cfg.get("system_prompt")
+                    if isinstance(slot, str) and isinstance(prompt_text, str):
+                        prompt_hashes[slot] = sha256_text(prompt_text)
+            manifest_update["prompts"] = prompt_hashes
+            cache_path = self.cache_dir / f"{context.run.job_id or 'runs'}.jsonl"
+            with _CACHE_WRITE_LOCK:
+                snap = cache_identity(
+                    cache_path, role="input_cache" if context.run.mode == "replay" else "cache",
+                )
+            if snap is not None:
+                manifest_update["cache_identity"] = snap
             try:
                 committed = self.db.finalize_run(
                     run_id=run_id, totals=totals, compliant_all=compliant_all,
@@ -756,6 +795,7 @@ class BenchmarkRunner:
                     detection_summary=context.detection_summary or None,
                     terminal=terminal, status=status, status_detail=status_detail,
                     wall_ms=wall_ms, orchestration_ms=orch_ms, observed_models=observed_models,
+                    manifest_update=manifest_update,
                 )
             except Exception as exc:  # Preserve usage after a rolled-back terminal write.
                 if terminal is None:
@@ -767,6 +807,7 @@ class BenchmarkRunner:
                     final_evaluation=final_evaluation,
                     detection_summary=context.detection_summary or None,
                     wall_ms=wall_ms, orchestration_ms=orch_ms, observed_models=observed_models,
+                    manifest_update=manifest_update,
                 )
 
         if committed:
@@ -1140,7 +1181,11 @@ class BenchmarkRunner:
                             status_detail=f"execution_error: {type(exc).__name__}",
                             ended_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                         )
-                        existing.manifest_json = run_manifest(existing, estimator=estimator)
+                        existing.manifest_json = run_manifest(
+                            existing,
+                            estimator=estimator,
+                            provenance_class=classify_provenance(self.mode, using_fake_llm=self.fake_llm is not None),
+                        )
                         self.db.create_run(existing)
                     elif existing.status in ("queued", "running"):
                         if not self.db.update_run_status(

@@ -114,6 +114,7 @@ async def test_reproduction_writes_null_quality_and_run_manifest(
                 framework=framework,
                 mode="replay",
                 budget_json={},
+                manifest_json={"provenance_class": "replay"},
                 status="completed",
                 quality_composite=None,
                 compliant_all=1,
@@ -153,6 +154,7 @@ async def test_reproduction_writes_null_quality_and_run_manifest(
         "planned_cells": 1,
         "recorded_cells": 1,
         "complete": True,
+        "provenance_class": "replay",
     }
     assert manifest["git_commit"] == "commit-sha"
     assert manifest["task_ids"] == ["eval-1"]
@@ -164,6 +166,15 @@ async def test_reproduction_writes_null_quality_and_run_manifest(
         "gpt-4o-mini-2024-07-18"
     ]
     assert manifest["config_sha256"]
+    from oasis.eval.manifest import validate_result_file
+
+    validate_result_file(
+        tmp_path / "manifest-job_summary.json",
+        manifest_path=tmp_path / "manifest-job_manifest.json",
+        expected_kind="matrix_summary",
+        expected_job_id="manifest-job",
+        expected_provenance="replay",
+    )
 
 
 @pytest.mark.asyncio

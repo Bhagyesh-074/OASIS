@@ -20,6 +20,7 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
+from oasis.eval.manifest import manifest_provenance, require_homogeneous_provenance
 from oasis.eval.study_design import DESIGN, Factor
 
 if TYPE_CHECKING:
@@ -350,6 +351,7 @@ def prepare_analysis_population(
             "retried_attempts": sum(1 for r in attempts if r.retry_of_run_id is not None),
             "first_attempt_status": attempts[0].status,
             "cumulative_cost_usd": sum(float(r.total_cost_usd) for r in attempts),
+            "provenance_class": manifest_provenance(selected.manifest),
             "budget": budget_dict,
         })
 
@@ -571,11 +573,33 @@ def compute_metrics_summary(
     Holm-Bonferroni families across quality, cost, tokens, and interactions.
     """
     if not runs:
-        return {"analysis_unit": "task", "arms": {}, "reference_arm": reference_arm, "interactions": {}}
+        return {
+            "analysis_unit": "task",
+            "provenance_class": None,
+            "arms": {},
+            "reference_arm": reference_arm,
+            "interactions": {},
+        }
+
+    present_prov = any("provenance_class" in row for row in runs)
+    resolved_prov = (
+        require_homogeneous_provenance(
+            [row.get("provenance_class") for row in runs],
+            context="metrics summary",
+        )
+        if present_prov
+        else None
+    )
 
     df = pd.DataFrame(runs)
     if "arm" not in df.columns:
-        return {"analysis_unit": "task", "arms": {}, "reference_arm": reference_arm, "interactions": {}}
+        return {
+            "analysis_unit": "task",
+            "provenance_class": resolved_prov,
+            "arms": {},
+            "reference_arm": reference_arm,
+            "interactions": {},
+        }
 
     has_task_seed = "task_id" in df.columns and "seed" in df.columns
     if has_task_seed:
@@ -596,6 +620,7 @@ def compute_metrics_summary(
     arms = sorted(df["arm"].unique().tolist())
     summary: dict[str, Any] = {
         "analysis_unit": "task",
+        "provenance_class": resolved_prov,
         "reference_arm": reference_arm,
         "arms": {},
         "comparisons": {"quality_composite": {}, "total_cost_usd": {}, "total_tokens": {}},

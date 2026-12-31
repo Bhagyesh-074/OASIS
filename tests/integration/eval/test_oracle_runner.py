@@ -197,13 +197,17 @@ async def test_oracle_sweep_rejects_mismatched_manifest_active_run_and_invalid_i
     monkeypatch.delenv("OASIS_MODEL_DEFAULT", raising=False)
 
     # Active run in the sweep blocks resume.
-    active_cid = oracle_sweep_config_id("sweep-active", cfg, budget=budget, framework="langgraph", mode="live")
+    active_cid = oracle_sweep_config_id(
+        "sweep-active", cfg, budget=budget, framework="langgraph", mode="live",
+        provenance_class="synthetic",
+    )
     active_run = RunRecord(
         run_id="active-oracle", task_id=task.task_id, job_id="sweep-active", arm="oracle",
         seed=1, framework="langgraph", mode="live", oracle_k=1, status="running",
         budget_json=budget.model_dump(),
         manifest_json={
             "oracle_config_id": active_cid,
+            "provenance_class": "synthetic",
             "mechanisms": {"sizing": False, "adaptation": False, "monitoring": False, "replacement": False},
             "use_memory": False,
             "estimator": "heuristic",
@@ -211,7 +215,10 @@ async def test_oracle_sweep_rejects_mismatched_manifest_active_run_and_invalid_i
         },
     )
     db.create_run(active_run)
-    active_store = SQLiteSweepStore(db, "sweep-active", active_cid, cfg, framework="langgraph", mode="live")
+    active_store = SQLiteSweepStore(
+        db, "sweep-active", active_cid, cfg, framework="langgraph", mode="live",
+        provenance_class="synthetic",
+    )
     with pytest.raises(ValueError, match="active attempt"):
         active_store.latest_attempts()
 
@@ -245,13 +252,17 @@ async def test_oracle_sweep_rejects_mismatched_manifest_active_run_and_invalid_i
         await run_oracle_sweep(runner, [task], cfg, sweep_id="sweep-mixed-arm", budget=budget)
 
     # Poisoned manifest (matching oracle_config_id, wrong use_memory/turns_per_slot) is rejected.
-    poisoned_cid = oracle_sweep_config_id("sweep-poison", cfg, budget=budget, framework="langgraph", mode="live")
+    poisoned_cid = oracle_sweep_config_id(
+        "sweep-poison", cfg, budget=budget, framework="langgraph", mode="live",
+        provenance_class="synthetic",
+    )
     poisoned_run = RunRecord(
         run_id="poison-oracle", task_id=task.task_id, job_id="sweep-poison", arm="oracle",
         seed=1, framework="langgraph", mode="live", oracle_k=1, status="completed",
         budget_json=budget.model_dump(),
         manifest_json={
             "oracle_config_id": poisoned_cid,
+            "provenance_class": "synthetic",
             "mechanisms": {"sizing": False, "adaptation": False, "monitoring": False, "replacement": False},
             "use_memory": True,
             "estimator": "heuristic",
@@ -265,7 +276,10 @@ async def test_oracle_sweep_rejects_mismatched_manifest_active_run_and_invalid_i
     # Drifted oracle_sweep.quality vs run.quality_composite is rejected.
     from oasis.db.models import OracleSweepRecord
 
-    drifted_cid = oracle_sweep_config_id("sweep-drift", cfg, budget=budget, framework="langgraph", mode="live")
+    drifted_cid = oracle_sweep_config_id(
+        "sweep-drift", cfg, budget=budget, framework="langgraph", mode="live",
+        provenance_class="synthetic",
+    )
     drifted_run = RunRecord(
         run_id="drift-oracle", task_id=task.task_id, job_id="sweep-drift", arm="oracle",
         seed=1, framework="langgraph", mode="live", oracle_k=1, status="completed",
@@ -273,6 +287,7 @@ async def test_oracle_sweep_rejects_mismatched_manifest_active_run_and_invalid_i
         budget_json=budget.model_dump(),
         manifest_json={
             "oracle_config_id": drifted_cid,
+            "provenance_class": "synthetic",
             "mechanisms": {"sizing": False, "adaptation": False, "monitoring": False, "replacement": False},
             "use_memory": False,
             "estimator": "heuristic",

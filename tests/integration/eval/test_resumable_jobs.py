@@ -322,7 +322,7 @@ async def test_detection_job_is_isolated_from_primary_quality_and_guards_mismatc
         job_id="mem-scope-guard", kind="memory", task_ids=(tasks[0].task_id,),
         arms=("full",), seeds=(1,), memory_conditions=("warm",),
     )
-    mem_cid = job_config_id(mem_spec, budget=budget, mode="live")
+    mem_cid = job_config_id(mem_spec, budget=budget, mode="live", provenance_class="synthetic")
     db.create_run(
         RunRecord(
             run_id="wrong-scope-run", task_id=tasks[0].task_id, job_id="mem-scope-guard",
@@ -331,6 +331,7 @@ async def test_detection_job_is_isolated_from_primary_quality_and_guards_mismatc
             manifest_json={
                 "job_config_id": mem_cid,
                 "job_kind": "memory",
+                "provenance_class": "synthetic",
                 "memory_scope": {
                     "session_id": "tampered-session",
                     "condition": "warm",
@@ -344,13 +345,17 @@ async def test_detection_job_is_isolated_from_primary_quality_and_guards_mismatc
         await run_job(runner, [tasks[0]], mem_spec, budget=budget)
 
     # Active run in a job blocks resume.
-    cid = job_config_id(matrix_spec, budget=budget, mode="live")
+    cid = job_config_id(matrix_spec, budget=budget, mode="live", provenance_class="synthetic")
     db.create_run(
         RunRecord(
             run_id="active-job-run", task_id=tasks[0].task_id, job_id="clean-matrix",
             arm="monitor_only", seed=1, framework="langgraph", mode="live", status="running",
             budget_json=budget.model_dump(),
-            manifest_json={"job_config_id": cid, "job_kind": "matrix"},
+            manifest_json={
+                "job_config_id": cid,
+                "job_kind": "matrix",
+                "provenance_class": "synthetic",
+            },
         )
     )
     with pytest.raises(ValueError, match="active attempt"):
