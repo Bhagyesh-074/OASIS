@@ -100,16 +100,51 @@ def compute_recall_table(
             f"detections must be a Mapping from inj_id to layer detections, got {type(detections).__name__}"
         )
 
-    # Group injections by (failure_type, severity)
+    # Group injections by (failure_type, severity) with strict label validation.
     grouped: dict[tuple[FailureType, Severity], list[InjectedFailure]] = {
         (ft, sev): [] for ft in FailureType for sev in Severity
     }
+    seen_ids: set[str] = set()
+    validated: dict[str, dict[str, bool]] = {}
     for inj in injections:
         if not isinstance(inj, InjectedFailure):
             raise TypeError(
                 f"injections entries must be InjectedFailure, got {type(inj).__name__}"
             )
+        if inj.inj_id in seen_ids:
+            raise ValueError(f"Duplicate inj_id {inj.inj_id!r} in injections")
+        seen_ids.add(inj.inj_id)
+        if inj.inj_id not in detections:
+            raise ValueError(f"Missing detection labels for inj_id {inj.inj_id!r}")
+        entry = detections[inj.inj_id]
+        if not isinstance(entry, Mapping):
+            raise TypeError(
+                f"Detection entry for {inj.inj_id!r} must be a Mapping, got {type(entry).__name__}"
+            )
+        unknown_layers = set(entry) - set(VALID_DETECTION_LAYERS)
+        if unknown_layers:
+            raise ValueError(
+                f"Unknown detection layers for {inj.inj_id!r}: {sorted(unknown_layers)}"
+            )
+        row: dict[str, bool] = {}
+        for layer in VALID_DETECTION_LAYERS:
+            if layer not in entry:
+                raise ValueError(
+                    f"Missing detection observation for ({inj.inj_id!r}, {layer!r})"
+                )
+            value = entry[layer]
+            if type(value) is not bool:
+                raise TypeError(
+                    f"Detection value for ({inj.inj_id!r}, {layer!r}) must be bool, "
+                    f"got {type(value).__name__} ({value!r})"
+                )
+            row[layer] = value
+        validated[inj.inj_id] = row
         grouped[(inj.failure_type, inj.severity)].append(inj)
+
+    extra_ids = set(detections) - seen_ids
+    if extra_ids:
+        raise ValueError(f"Unknown injection IDs in detections: {sorted(extra_ids)}")
 
     cells: dict[tuple[FailureType, Severity], RecallCell] = {}
     total_detected_any = 0
@@ -128,20 +163,13 @@ def compute_recall_table(
 
         layer_recalls: dict[str, float | None] = {}
         for layer in VALID_DETECTION_LAYERS:
-            count = sum(
-                1
-                for inj in cell_injections
-                if detections.get(inj.inj_id, {}).get(layer, False)
-            )
+            count = sum(1 for inj in cell_injections if validated[inj.inj_id][layer])
             layer_recalls[layer] = count / n
 
         detected_any_cell = sum(
             1
             for inj in cell_injections
-            if any(
-                detections.get(inj.inj_id, {}).get(layer, False)
-                for layer in VALID_DETECTION_LAYERS
-            )
+            if any(validated[inj.inj_id][layer] for layer in VALID_DETECTION_LAYERS)
         )
         total_detected_any += detected_any_cell
 
