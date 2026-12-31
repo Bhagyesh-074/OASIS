@@ -185,6 +185,7 @@ class RunContext:
     benchmark: BenchmarkTask | None = None
     turns_per_slot: int = 1
     injection: InjectionPlan | None = None
+    detection_summary: dict[str, Any] = field(default_factory=dict)
 
 
 class BenchmarkRunner:
@@ -339,6 +340,8 @@ class BenchmarkRunner:
             )
 
         validate_framework(arm, framework)
+        if injection is not None and not isinstance(injection, InjectionPlan):
+            raise TypeError(f"Expected InjectionPlan or None, got {type(injection).__name__}")
         switches = ARMS[arm]
         if use_memory and arm not in ("tce_rbe", "full"):
             raise ValueError("Memory lookup requires the tce_rbe or full arm")
@@ -671,6 +674,7 @@ class BenchmarkRunner:
                     quality_composite=quality, final_config=final_config if arm == "full" else None,
                     quality_policy=quality_policy if status == "completed" else None,
                     final_evaluation=final_evaluation,
+                    detection_summary=context.detection_summary or None,
                     terminal=terminal, status=status, status_detail=status_detail,
                     wall_ms=wall_ms, orchestration_ms=orch_ms, observed_models=observed_models,
                 )
@@ -682,6 +686,7 @@ class BenchmarkRunner:
                     run_id=run_id, totals=totals, compliant_all=compliant_all,
                     status=status, status_detail=f"finalization_error: {type(exc).__name__}",
                     final_evaluation=final_evaluation,
+                    detection_summary=context.detection_summary or None,
                     wall_ms=wall_ms, orchestration_ms=orch_ms, observed_models=observed_models,
                 )
 
@@ -938,15 +943,16 @@ class BenchmarkRunner:
             finally:
                 if replacement is not None:
                     replacement.expire_pending_swaps()
-        if injector is not None and monitor is not None and not control.cancelled.is_set():
-            detection_cfg = load_detection_config()
-            observations, _, flagged = capture_run_observations(self.db, context.run.run_id, detection_cfg)
-            ground_truth = self.db.get_injected_failures(context.run.run_id)
-            if ground_truth:
-                persist_match_result(
-                    self.db,
-                    match_detections(ground_truth, observations, detection_cfg, flagged_outputs=flagged),
-                )
+                if injector is not None and monitor is not None:
+                    detection_cfg = load_detection_config()
+                    observations, _, flagged = capture_run_observations(self.db, context.run.run_id, detection_cfg)
+                    ground_truth = self.db.get_injected_failures(context.run.run_id)
+                    if ground_truth:
+                        match_result = match_detections(
+                            ground_truth, observations, detection_cfg, flagged_outputs=flagged,
+                        )
+                        persist_match_result(self.db, match_result)
+                        context.detection_summary.update(match_result.summary())
         return turns.final_config()
 
     async def run_matrix(

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Sequence
+from dataclasses import asdict
 from typing import TYPE_CHECKING, Any
 
 import ulid
@@ -12,6 +13,7 @@ import ulid
 from oasis.db.models import (
     AgentInstanceRecord,
     AgentOutputRecord,
+    InjectedFailureRecord,
     ReplacementEventRecord,
 )
 from oasis.eval.injection.injector import Injector
@@ -180,9 +182,12 @@ class TurnSession:
             tokens_in=accounting["tokens_in"], tokens_out=accounting["tokens_out"],
             cost_usd=accounting["cost_usd"], latency_ms=round(accounting["latency_ms"]),
         )
-        self.context.scores.db.insert_agent_output(output)
         if ground_truth is not None:
-            self.context.injections.write(ground_truth)
+            self.context.injections.check_run(ground_truth.run_id)
+            inj_row = InjectedFailureRecord(**asdict(ground_truth))
+            self.context.scores.db.insert_output_with_injection(output, inj_row)
+        else:
+            self.context.scores.db.insert_agent_output(output)
         self.history.append((active.role_slot or active.role, visible_content))
         self.last_output = output
         return output

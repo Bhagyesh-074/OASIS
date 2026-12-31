@@ -2,15 +2,29 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from pydantic import ValidationError
 
+from oasis.db.migrate import apply_migrations
+from oasis.db.models import (
+    AgentInstanceRecord,
+    AgentOutputRecord,
+    Database,
+    InjectedFailureRecord,
+    RunRecord,
+    ScoreRecord,
+    TaskRecord,
+)
 from oasis.eval.injection.detection import (
     DetectionConfig,
     LayerObservation,
+    capture_run_observations,
     evaluate_reference_detectors,
     load_detection_config,
     match_detections,
+    persist_match_result,
 )
 from oasis.eval.injection.taxonomy import FailureType, InjectedFailure, Severity
 from oasis.opportunities import Opportunity, random_flag
@@ -160,3 +174,93 @@ class TestMatchingAndReferenceDetectors:
             match_detections([_inj("inj_bad", "missing_out", "a", 1)], obs, cfg)
         with pytest.raises(ValueError, match="Duplicate observation"):
             match_detections([], obs + obs, cfg)
+
+    def test_one_to_one_matching_prevents_double_crediting_single_flag(self) -> None:
+        cfg = _cfg(layer_match_window_steps=1, flag_match_window_steps=1)
+        observations = [
+            _obs("o1", "a", 1, "l1_embed", 0.9),
+            _obs("o2", "a", 2, "l1_embed", 0.1),
+        ]
+        result = match_detections(
+            [_inj("inj_1", "o1", "a", 1), _inj("inj_2", "o2", "a", 2)],
+            observations,
+            cfg,
+            flagged_outputs={"o2"},
+        )
+        # Exact step match (inj_2 -> o2) wins; inj_1 cannot reuse o2.
+        assert result.details["inj_2"]["l1_embed"].observation == "detected"
+        assert result.details["inj_2"]["l1_embed"].delay_steps == 0
+        assert result.details["inj_1"]["l1_embed"].observation == "missed"
+        assert result.flag_matches == {"inj_1": None, "inj_2": "o2"}
+        assert result.false_positives_by_layer["l1_embed"] == ()
+
+    def test_sqlite_persist_partial_output_abstained_l3_and_atomic_boundary_write(
+        self, tmp_path: Path,
+    ) -> None:
+        db_path = tmp_path / "det.db"
+        apply_migrations(db_path)
+        db = Database(db_path)
+        db.insert_task(TaskRecord(
+            task_id="t_num", domain="quant_analysis", split="eval", source="gsm8k",
+            statement="Compute 2+2", verifier_type="numeric_consistency",
+        ))
+        db.create_run(RunRecord(
+            run_id="r_det", task_id="t_num", arm="monitor_only", seed=1, framework="langgraph",
+            mode="live", budget_json={"max_tokens": 1000, "max_cost_usd": 1.0, "max_wall_seconds": 30, "max_calls": 5},
+            status="running",
+        ))
+        db.insert_agent_instance(AgentInstanceRecord(
+            agent_id="a1", run_id="r_det", role="researcher", role_slot="researcher",
+            template_id="fast_cheap", model="gpt-4o-mini-2024-07-18", temperature=0.2, active_from_step=1,
+        ))
+        # Atomic mismatch rejects both writes.
+        bad_out = AgentOutputRecord(
+            output_id="out_bad", run_id="r_det", agent_id="a1", step=1,
+            content="bad", content_sha="0" * 64, prompt_sha="0" * 64,
+        )
+        bad_inj = InjectedFailureRecord(
+            inj_id="inj_bad", run_id="r_det", output_id="other_out", agent_id="a1",
+            step=1, failure_type="numeric_perturb", severity="subtle",
+        )
+        with pytest.raises(ValueError, match="must match"):
+            db.insert_output_with_injection(bad_out, bad_inj)
+        assert not db.get_agent_outputs("r_det")
+
+        # Persist two outputs: out_1 has abstained L3 (no decision_log opportunity row -> derived!).
+        out_1 = AgentOutputRecord(
+            output_id="out_1", run_id="r_det", agent_id="a1", step=1,
+            content="answer one", content_sha="1" * 64, prompt_sha="1" * 64,
+        )
+        inj_1 = InjectedFailureRecord(
+            inj_id="inj_1", run_id="r_det", output_id="out_1", agent_id="a1",
+            step=1, failure_type="numeric_perturb", severity="subtle",
+        )
+        out_2 = AgentOutputRecord(
+            output_id="out_2", run_id="r_det", agent_id="a1", step=2,
+            content="answer two", content_sha="2" * 64, prompt_sha="2" * 64,
+        )
+        db.insert_output_with_injection(out_1, inj_1)
+        db.insert_output_with_injection(out_2, None)
+        db.insert_score(ScoreRecord(
+            score_id="s1", output_id="out_1", layer="l1_embed", relevance=0.9, composite=0.9,
+        ), run_id="r_det")
+        db.insert_score(ScoreRecord(
+            score_id="s2", output_id="out_1", layer="l3_verifier", composite=None,
+            details_json={"outcome": "unsupported"},
+        ), run_id="r_det")
+        db.insert_score(ScoreRecord(
+            score_id="s3", output_id="out_2", layer="l3_verifier", composite=None,
+            details_json={"outcome": "unavailable"},
+        ), run_id="r_det")
+
+        cfg = _cfg(layer_match_window_steps=0)
+        observations, _, flagged = capture_run_observations(db, "r_det", cfg)
+        by_key = {(o.output_id, o.layer): o for o in observations}
+        assert by_key[("out_1", "l3_verifier")].failed is False
+        assert by_key[("out_1", "l3_verifier")].raw_outcome == "unsupported"
+        assert by_key[("out_2", "l3_verifier")].failed is True
+
+        result = match_detections(db.get_injected_failures("r_det"), observations, cfg, flagged_outputs=flagged)
+        persist_match_result(db, result)
+        dets = {d.layer: d.observation for d in db.get_detections("inj_1")}
+        assert dets == {"l1_embed": "missed", "l2_judge": "unevaluated", "l3_verifier": "unevaluated"}

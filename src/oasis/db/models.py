@@ -620,6 +620,7 @@ class Database:
         final_config: dict[str, Any] | None = None,
         quality_policy: str | None = None,
         final_evaluation: dict[str, Any] | None = None,
+        detection_summary: dict[str, Any] | None = None,
     ) -> bool:
         """Commit final totals once and report whether this caller won the transition."""
         if status not in ("completed", "cancelled", "halted_budget", "failed"):
@@ -676,6 +677,12 @@ class Database:
                     "UPDATE run SET manifest_json = json_set(manifest_json, '$.final_evaluation', json(?)) "
                     "WHERE run_id = ?",
                     (json.dumps(final_evaluation, allow_nan=False), run_id),
+                )
+            if detection_summary is not None:
+                conn.execute(
+                    "UPDATE run SET manifest_json = json_set(manifest_json, '$.detection_summary', json(?)) "
+                    "WHERE run_id = ?",
+                    (json.dumps(detection_summary, allow_nan=False), run_id),
                 )
             if final_config is not None or quality_policy is not None:
                 conn.execute(
@@ -884,6 +891,67 @@ class Database:
                     output.call_id,
                 ),
             )
+
+    def insert_output_with_injection(
+        self,
+        output: AgentOutputRecord,
+        inj: InjectedFailureRecord | None = None,
+    ) -> None:
+        """Persist visible productive output and any ground-truth injection atomically."""
+        if inj is not None and (inj.run_id != output.run_id or inj.output_id != output.output_id):
+            raise ValueError("Injected failure must match the persisted output and run")
+        with self._write_lock, self.get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO agent_output (
+                    output_id, run_id, agent_id, step, content, content_sha,
+                    prompt_sha, purpose, tokens_in, tokens_out, cost_usd, latency_ms,
+                    call_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    output.output_id,
+                    output.run_id,
+                    output.agent_id,
+                    output.step,
+                    output.content,
+                    output.content_sha,
+                    output.prompt_sha,
+                    output.purpose,
+                    output.tokens_in,
+                    output.tokens_out,
+                    output.cost_usd,
+                    output.latency_ms,
+                    output.call_id,
+                ),
+            )
+            if inj is not None:
+                conn.execute(
+                    """
+                    INSERT INTO injected_failure (
+                        inj_id, run_id, output_id, agent_id, step, failure_type,
+                        severity, detected, detected_at_step, detected_by_layer,
+                        scope_key, original_sha256, corrupted_sha256, mutation_detail, token_overlap
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    (
+                        inj.inj_id,
+                        inj.run_id,
+                        inj.output_id,
+                        inj.agent_id,
+                        inj.step,
+                        inj.failure_type,
+                        inj.severity,
+                        1 if inj.detected else 0,
+                        inj.detected_at_step,
+                        inj.detected_by_layer,
+                        inj.scope_key,
+                        inj.original_sha256,
+                        inj.corrupted_sha256,
+                        _to_json_str(inj.mutation_detail) if inj.mutation_detail is not None else None,
+                        inj.token_overlap,
+                    ),
+                )
 
     def get_agent_outputs(self, run_id: str) -> list[AgentOutputRecord]:
         """Fetch all outputs for a run ordered by step."""

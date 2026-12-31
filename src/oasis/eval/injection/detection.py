@@ -7,7 +7,7 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final, Literal
+from typing import Any, Final, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, model_validator
@@ -24,6 +24,15 @@ from oasis.opportunities import Opportunity, random_flag
 Layer = Literal["l1_embed", "l2_judge", "l3_verifier"]
 Observation = Literal["detected", "missed", "unevaluated", "inapplicable", "failed"]
 LAYERS: Final[tuple[Layer, ...]] = ("l1_embed", "l2_judge", "l3_verifier")
+_L3_ABSTAINED_OUTCOMES: Final[frozenset[str]] = frozenset({
+    "unsupported",
+    "abstained",
+    "malformed",
+    "ambiguous",
+    "invalid_reference",
+    "offline_miss",
+    "unreachable",
+})
 DETECTION_PATH: Final = Path(__file__).resolve().parents[4] / "config" / "detection.yaml"
 
 
@@ -74,6 +83,7 @@ class LayerObservation:
     flagged: bool
     applicable: bool = True
     failed: bool = False
+    raw_outcome: str | None = None
 
     def __post_init__(self) -> None:
         if type(self.flagged) is not bool or type(self.applicable) is not bool or type(self.failed) is not bool:
@@ -125,6 +135,23 @@ class MatchResult:
     reference_outcomes: dict[str, ReferenceOutcome]
 
 
+    def summary(self) -> dict[str, Any]:
+        """Return non-identifying aggregate counts suitable for post-hoc manifests."""
+        return {
+            "layer_false_positives": {layer: len(fps) for layer, fps in self.false_positives_by_layer.items()},
+            "flag_matched": sum(1 for val in self.flag_matches.values() if val is not None),
+            "flag_false_positives": len(self.flag_false_positives),
+            "reference_outcomes": {
+                name: {
+                    "hits": len(outcome.hits),
+                    "false_positives": len(outcome.false_positives),
+                    "evaluated_outputs": outcome.evaluated_outputs,
+                }
+                for name, outcome in self.reference_outcomes.items()
+            },
+        }
+
+
 def _parse_opportunity(raw: str) -> Opportunity:
     version, seed, task_id, role, ordinal = json.loads(raw)
     if version != "opportunity-v1":
@@ -145,9 +172,14 @@ def capture_run_observations(
     l3_applicable = bool(task is not None and task.verifier_type)
     agents = {agent.agent_id: agent for agent in db.get_agent_instances(run_id)}
     outputs = db.get_agent_outputs(run_id)
-    scores_by_output: dict[str, dict[str, float | None]] = {}
+    scores_by_output: dict[str, dict[str, tuple[float | None, str | None]]] = {}
     for row in db.get_scores_for_run(run_id):
-        scores_by_output.setdefault(row.output_id, {})[row.layer] = row.composite
+        raw_outcome: str | None = None
+        if row.details_json is not None:
+            parsed = json.loads(row.details_json) if isinstance(row.details_json, str) else row.details_json
+            if isinstance(parsed, dict) and isinstance(parsed.get("outcome"), str):
+                raw_outcome = parsed["outcome"]
+        scores_by_output.setdefault(row.output_id, {})[row.layer] = (row.composite, raw_outcome)
 
     decisions = db.get_decisions(run_id)
     opps_by_output: dict[str, Opportunity] = {}
@@ -161,12 +193,16 @@ def capture_run_observations(
 
     observations: list[LayerObservation] = []
     output_pairs: list[tuple[AgentOutputRecord, Opportunity]] = []
+    slot_counts: dict[str, int] = {}
     for output in outputs:
         agent = agents[output.agent_id]
         role_slot = agent.role_slot or agent.role
-        opportunity = opps_by_output.get(output.output_id)
-        if opportunity is None:
-            raise ValueError(f"Missing opportunity metadata for output {output.output_id!r}")
+        slot_counts[role_slot] = slot_counts.get(role_slot, 0) + 1
+        derived = Opportunity(run.seed, run.task_id, role_slot, slot_counts[role_slot])
+        recorded = opps_by_output.get(output.output_id)
+        if recorded is not None and recorded != derived:
+            raise ValueError(f"Opportunity mismatch for output {output.output_id!r}")
+        opportunity = recorded or derived
         output_pairs.append((output, opportunity))
         layer_scores = scores_by_output.get(output.output_id, {})
         for layer in LAYERS:
@@ -183,18 +219,21 @@ def capture_run_observations(
                     score=None, flagged=False, applicable=True,
                 ))
             else:
-                score = layer_scores[layer]
+                score, outcome = layer_scores[layer]
                 if score is None:
+                    is_abstained = layer == "l3_verifier" and outcome in _L3_ABSTAINED_OUTCOMES
                     observations.append(LayerObservation(
                         output_id=output.output_id, agent_id=output.agent_id, role_slot=role_slot,
                         step=output.step, opportunity=opportunity, layer=layer,
-                        score=None, flagged=False, applicable=True, failed=True,
+                        score=None, flagged=False, applicable=True,
+                        failed=not is_abstained, raw_outcome=outcome,
                     ))
                 else:
                     observations.append(LayerObservation(
                         output_id=output.output_id, agent_id=output.agent_id, role_slot=role_slot,
                         step=output.step, opportunity=opportunity, layer=layer,
                         score=score, flagged=score < cfg.layer_thresholds[layer], applicable=True,
+                        raw_outcome=outcome,
                     ))
     return observations, output_pairs, flagged_outputs
 
@@ -227,15 +266,48 @@ def _match_flag_window(
     inj_step: int,
     agent_flags: Mapping[str, list[tuple[int, str]]],
     window_steps: int,
+    consumed: set[str],
 ) -> str | None:
     candidates = [
         (step, out_id)
         for step, out_id in agent_flags.get(inj_agent, [])
-        if inj_step <= step <= inj_step + window_steps
+        if out_id not in consumed and inj_step <= step <= inj_step + window_steps
     ]
     if not candidates:
         return None
     return min(candidates)[1]
+
+
+def _match_one_to_one_flags(
+    ground_truth: Sequence[InjectedFailure | InjectedFailureRecord],
+    outputs_by_id: Mapping[str, tuple[str, int]],
+    agent_flags: Mapping[str, list[tuple[int, str]]],
+    window_steps: int,
+) -> tuple[dict[str, str | None], set[str]]:
+    """Assign exact-step matches first, then delayed matches, consuming each flag once."""
+    matches: dict[str, str | None] = {inj.inj_id: None for inj in ground_truth}
+    consumed: set[str] = set()
+    ordered = sorted(
+        ground_truth,
+        key=lambda inj: (outputs_by_id[inj.output_id or ""][1], inj.inj_id),
+    )
+    for inj in ordered:
+        assert inj.output_id is not None
+        inj_agent, inj_step = outputs_by_id[inj.output_id]
+        hit = _match_flag_window(inj_agent, inj_step, agent_flags, 0, consumed)
+        if hit is not None:
+            matches[inj.inj_id] = hit
+            consumed.add(hit)
+    for inj in ordered:
+        if matches[inj.inj_id] is not None:
+            continue
+        assert inj.output_id is not None
+        inj_agent, inj_step = outputs_by_id[inj.output_id]
+        hit = _match_flag_window(inj_agent, inj_step, agent_flags, window_steps, consumed)
+        if hit is not None:
+            matches[inj.inj_id] = hit
+            consumed.add(hit)
+    return matches, consumed
 
 
 def _score_reference(
@@ -251,18 +323,11 @@ def _score_reference(
             raise ValueError(f"Reference flag references unknown output {out_id!r}")
         agent_id, step = outputs_by_id[out_id]
         agent_flags.setdefault(agent_id, []).append((step, out_id))
-    hits: list[str] = []
-    matched_outputs: set[str] = set()
-    for inj in ground_truth:
-        assert inj.output_id is not None
-        inj_agent, inj_step = outputs_by_id[inj.output_id]
-        match_id = _match_flag_window(inj_agent, inj_step, agent_flags, window_steps)
-        if match_id is not None:
-            hits.append(inj.inj_id)
-            matched_outputs.add(match_id)
+    matches, matched_outputs = _match_one_to_one_flags(ground_truth, outputs_by_id, agent_flags, window_steps)
+    hits = tuple(inj.inj_id for inj in ground_truth if matches[inj.inj_id] is not None)
     false_positives = tuple(out_id for out_id in flagged_ids if out_id not in matched_outputs)
     return ReferenceOutcome(
-        hits=tuple(hits),
+        hits=hits,
         false_positives=false_positives,
         evaluated_outputs=len(flags),
     )
@@ -293,7 +358,7 @@ def match_detections(
 
     refs = references if references is not None else evaluate_reference_detectors(observations, cfg)
     records: list[DetectionRecord] = []
-    details: dict[str, dict[Layer, LayerMatch]] = {}
+    details: dict[str, dict[Layer, LayerMatch]] = {inj.inj_id: {} for inj in ground_truth}
     matched_layer_outputs: dict[Layer, set[str]] = {layer: set() for layer in LAYERS}
 
     for inj in ground_truth:
@@ -301,47 +366,57 @@ def match_detections(
             raise ValueError(f"InjectedFailure {inj.inj_id!r} requires output_id before matching")
         if inj.output_id not in outputs_by_id:
             raise ValueError(f"InjectedFailure {inj.inj_id!r} references unknown output {inj.output_id!r}")
-        inj_agent, inj_step = outputs_by_id[inj.output_id]
-        inj_details: dict[Layer, LayerMatch] = {}
-        for layer in LAYERS:
+
+    ordered_truth = sorted(
+        ground_truth,
+        key=lambda inj: (outputs_by_id[inj.output_id or ""][1], inj.inj_id),
+    )
+    for layer in LAYERS:
+        layer_flagged: dict[str, list[tuple[int, str]]] = {}
+        for (agent_id, item_layer), entries in obs_by_agent_layer.items():
+            if item_layer != layer:
+                continue
+            for item in entries:
+                if item.flagged:
+                    layer_flagged.setdefault(agent_id, []).append((item.step, item.output_id))
+        layer_hits, consumed = _match_one_to_one_flags(
+            ordered_truth, outputs_by_id, layer_flagged, cfg.layer_match_window_steps,
+        )
+        matched_layer_outputs[layer] = consumed
+        for inj in ground_truth:
+            assert inj.output_id is not None
+            _, inj_step = outputs_by_id[inj.output_id]
             direct = by_output.get(inj.output_id, {}).get(layer)
-            candidates = [
-                item
-                for item in obs_by_agent_layer.get((inj_agent, layer), [])
-                if inj_step <= item.step <= inj_step + cfg.layer_match_window_steps
-            ]
-            flagged_match = next((item for item in candidates if item.flagged), None)
-            if flagged_match is not None:
-                delay = flagged_match.step - inj_step
-                matched_layer_outputs[layer].add(flagged_match.output_id)
-                inj_details[layer] = LayerMatch(
+            hit_output_id = layer_hits[inj.inj_id]
+            if hit_output_id is not None:
+                matched_step = outputs_by_id[hit_output_id][1]
+                delay = matched_step - inj_step
+                details[inj.inj_id][layer] = LayerMatch(
                     inj_id=inj.inj_id, layer=layer, observation="detected",
-                    matched_output_id=flagged_match.output_id,
-                    matched_step=flagged_match.step, delay_steps=delay,
+                    matched_output_id=hit_output_id, matched_step=matched_step, delay_steps=delay,
                 )
                 records.append(DetectionRecord(
-                    inj_id=inj.inj_id, layer=layer, observation="detected", step=flagged_match.step,
+                    inj_id=inj.inj_id, layer=layer, observation="detected", step=matched_step,
                 ))
             elif direct is None or (not direct.failed and direct.applicable and direct.score is None):
                 status: Observation = "inapplicable" if (direct is not None and not direct.applicable) else "unevaluated"
-                inj_details[layer] = LayerMatch(inj_id=inj.inj_id, layer=layer, observation=status)
+                details[inj.inj_id][layer] = LayerMatch(inj_id=inj.inj_id, layer=layer, observation=status)
                 records.append(DetectionRecord(inj_id=inj.inj_id, layer=layer, observation=status, step=None))
             elif not direct.applicable:
-                inj_details[layer] = LayerMatch(inj_id=inj.inj_id, layer=layer, observation="inapplicable")
+                details[inj.inj_id][layer] = LayerMatch(inj_id=inj.inj_id, layer=layer, observation="inapplicable")
                 records.append(DetectionRecord(inj_id=inj.inj_id, layer=layer, observation="inapplicable", step=None))
             elif direct.failed:
-                inj_details[layer] = LayerMatch(
+                details[inj.inj_id][layer] = LayerMatch(
                     inj_id=inj.inj_id, layer=layer, observation="failed",
                     matched_output_id=direct.output_id, matched_step=direct.step,
                 )
                 records.append(DetectionRecord(inj_id=inj.inj_id, layer=layer, observation="failed", step=direct.step))
             else:
-                inj_details[layer] = LayerMatch(
+                details[inj.inj_id][layer] = LayerMatch(
                     inj_id=inj.inj_id, layer=layer, observation="missed",
                     matched_output_id=direct.output_id, matched_step=direct.step, delay_steps=0,
                 )
                 records.append(DetectionRecord(inj_id=inj.inj_id, layer=layer, observation="missed", step=direct.step))
-        details[inj.inj_id] = inj_details
 
     false_positives_by_layer: dict[Layer, tuple[str, ...]] = {}
     for layer in LAYERS:
@@ -359,15 +434,9 @@ def match_detections(
             raise ValueError(f"Flag references unknown output {out_id!r}")
         agent_id, step = outputs_by_id[out_id]
         agent_flags.setdefault(agent_id, []).append((step, out_id))
-    flag_matches: dict[str, str | None] = {}
-    matched_flag_ids: set[str] = set()
-    for inj in ground_truth:
-        assert inj.output_id is not None
-        inj_agent, inj_step = outputs_by_id[inj.output_id]
-        hit = _match_flag_window(inj_agent, inj_step, agent_flags, cfg.flag_match_window_steps)
-        flag_matches[inj.inj_id] = hit
-        if hit is not None:
-            matched_flag_ids.add(hit)
+    flag_matches, matched_flag_ids = _match_one_to_one_flags(
+        ground_truth, outputs_by_id, agent_flags, cfg.flag_match_window_steps,
+    )
     flag_fps = tuple(sorted(flag_set - matched_flag_ids))
 
     reference_outcomes = {
