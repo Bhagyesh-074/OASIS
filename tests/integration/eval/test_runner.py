@@ -320,7 +320,7 @@ async def test_unknown_and_oracle_arms_are_rejected(
 
     with pytest.raises(ValueError, match="Unsupported benchmark arm"):
         await runner.run_task(task, arm="unknown_arm")
-    with pytest.raises(NotImplementedError, match="oracle team-size sweep"):
+    with pytest.raises(ValueError, match="oracle_k must be an integer between 1 and 5"):
         await runner.run_task(task, arm="oracle")
 
     assert db.list_runs() == []

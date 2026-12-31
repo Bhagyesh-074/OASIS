@@ -7,7 +7,7 @@ from collections import Counter
 from typing import Any
 
 from oasis.db.models import AgentOutputRecord, Database, RunRecord
-from oasis.eval.study_design import ARMS, DESIGN
+from oasis.eval.study_design import ARMS, DESIGN, Arm
 from oasis.rtpm.config import load_rtpm_config
 
 
@@ -28,9 +28,12 @@ def _audit_flags(outputs: list[AgentOutputRecord], decisions: dict[str, list[dic
         raise ValueError("Missing or unexpected sustained breach decision")
 
 
+_ORACLE_ARM = Arm(sizing=False, adaptation=False, monitoring=False, replacement=False)
+
+
 def audit_condition(db: Database, run: RunRecord, *, calls: int) -> None:
     """Check the persisted execution before a comparison can contribute quality or memory."""
-    arm = ARMS[run.arm]
+    arm = _ORACLE_ARM if run.arm == "oracle" else ARMS[run.arm]
     run_id = run.run_id
     team = db.get_team_config(run_id)
     agents = db.get_agent_instances(run_id)
@@ -63,7 +66,12 @@ def audit_condition(db: Database, run: RunRecord, *, calls: int) -> None:
         raise ValueError("Unexpected baseline or topology")
 
     estimates = by_name.get("estimate_mvts", [])
-    if arm.sizing:
+    if run.arm == "oracle":
+        if estimates or team.origin != "oracle" or any(row.component == "TCE" for row in decisions):
+            raise ValueError("Forbidden sizing decision")
+        if run.oracle_k is None or team.team_size != run.oracle_k:
+            raise ValueError("Unexpected oracle team size")
+    elif arm.sizing:
         if team.origin == "memory":
             if estimates or not team.memory_mem_id or "retrieve_seed_hit" not in by_name:
                 raise ValueError("Missing memory provenance")
@@ -73,7 +81,7 @@ def audit_condition(db: Database, run: RunRecord, *, calls: int) -> None:
             raise ValueError("Invalid sizing decision or planner fallback")
     elif estimates or team.origin != "baseline" or any(row.component == "TCE" for row in decisions):
         raise ValueError("Forbidden sizing decision")
-    if run.arm != "captainagent" and not arm.sizing:
+    if run.arm not in ("captainagent", "oracle") and not arm.sizing:
         expected = 1 if run.arm == "single_agent" else DESIGN.fixed_team_size
         if team.team_size != expected - len(by_name.get("reduce_merge", [])):
             raise ValueError("Unexpected fixed team size")
