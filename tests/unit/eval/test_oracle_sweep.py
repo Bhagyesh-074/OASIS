@@ -16,16 +16,20 @@ from pathlib import Path
 import pytest
 
 from oasis.eval.oracle_sweep import (
+    H1_RELATIVE_QUALITY_THRESHOLD,
+    ORACLE_TOLERANCE,
     InMemoryStore,
     JsonlStore,
     OracleResult,
     OracleSweepConfig,
     RunResult,
+    TaskRef,
     compute_oracle_k,
     evaluate_estimator,
     load_oracle_sweep_config,
     pearson_correlation,
     spearman_correlation,
+    summarise,
 )
 
 # ============================================================================
@@ -276,10 +280,253 @@ def test_evaluate_estimator_clamping_and_regret() -> None:
 
     # Exact match: t2 matches (5 == 5). Rate = 1/3
     assert report.exact_match_rate == pytest.approx(1.0 / 3.0)
+    assert report.mean_signed_bias == pytest.approx(1.0 / 3.0)
+    assert report.mean_abs_size_error == pytest.approx(1.0)
+    assert report.raw_mean_signed_bias == pytest.approx(2.0 / 3.0)
+    assert report.raw_mean_abs_size_error == pytest.approx(4.0 / 3.0)
+    assert report.clamped_low_count == 0
+    assert report.clamped_high_count == 1
+    assert report.out_of_range_predictions == {"t1": 6}
+    assert report.missing_median_tasks == ()
+    assert report.oracle_tolerance == ORACLE_TOLERANCE
+    assert ORACLE_TOLERANCE != pytest.approx(1.0 - H1_RELATIVE_QUALITY_THRESHOLD)
 
     # Properties
     assert report.pearson_correlation == report.pearson
     assert report.spearman_correlation == report.spearman
+
+
+def test_summarise_rejects_wrong_extra_seeds_extra_k_and_mixed_configs(tmp_path: Path) -> None:
+    cfg = OracleSweepConfig(k_values=[1, 2], seeds=[1, 2, 3], tolerance=0.03)
+    task = [TaskRef(task_id="t1", split="eval")]
+
+    # Seeds 1, 2, 99 must be rejected when 1, 2, 3 are required.
+    wrong = InMemoryStore()
+    for k in (1, 2):
+        for s in (1, 2, 99):
+            wrong.save("t1", k, s, RunResult(0.8, 0.01, 100, 10, config_id="cfg-a"))
+    with pytest.raises(ValueError, match="Unexpected seed 99"):
+        summarise(wrong, task, cfg)
+
+    # Extra seed 4 must not silently alter a median.
+    extra = InMemoryStore()
+    for k in (1, 2):
+        for s in (1, 2, 3, 4):
+            extra.save("t1", k, s, RunResult(0.9 if s == 4 else 0.5, 0.01, 100, 10, config_id="cfg-a"))
+    with pytest.raises(ValueError, match="Unexpected seed 4"):
+        summarise(extra, task, cfg)
+    with pytest.raises(ValueError, match="Unexpected extra seeds"):
+        compute_oracle_k({1: [0.5, 0.5, 0.5, 0.9]}, tolerance=0.03, expected_seeds=3)
+
+    # Extra k must be rejected.
+    extra_k = InMemoryStore()
+    for k in (1, 2, 3):
+        for s in (1, 2, 3):
+            extra_k.save("t1", k, s, RunResult(0.8, 0.01, 100, 10, config_id="cfg-a"))
+    with pytest.raises(ValueError, match="Unexpected team size k=3"):
+        summarise(extra_k, task, cfg)
+
+    # Mixed configurations (including config_id vs None) must be rejected.
+    mixed = JsonlStore(tmp_path / "mixed.jsonl")
+    mixed.save("t1", 1, 1, RunResult(0.8, 0.01, 100, 10, config_id="cfg-a"))
+    mixed.save("t1", 1, 2, RunResult(0.8, 0.01, 100, 10, config_id="cfg-b"))
+    mixed.save("t1", 1, 3, RunResult(0.8, 0.01, 100, 10, config_id="cfg-a"))
+    for s in (1, 2, 3):
+        mixed.save("t1", 2, s, RunResult(0.8, 0.01, 100, 10, config_id="cfg-a"))
+    with pytest.raises(ValueError, match="Mixed configurations"):
+        summarise(mixed, task, cfg)
+
+    # Identical config_id round-trips through JsonlStore cleanly.
+    clean = JsonlStore(tmp_path / "clean.jsonl")
+    for k in (1, 2):
+        for s in (1, 2, 3):
+            clean.save("t1", k, s, RunResult(0.8 if k == 1 else 0.82, 0.01, 100, 10, config_id="cfg-a"))
+    summary = summarise(clean, task, cfg)
+    assert summary["t1"].oracle_k == 1 and summary.incomplete == []
+
+    # Duplicate TaskRef in summarise() raises instead of duplicating incomplete.
+    with pytest.raises(ValueError, match="Duplicate task_id"):
+        summarise(clean, [TaskRef("t1", "eval"), TaskRef("t1", "eval")], cfg)
+
+    # Mixed None vs non-None config_id raises.
+    mixed_none = InMemoryStore()
+    mixed_none.save("t1", 1, 1, RunResult(0.8, 0.01, 100, 10, config_id=None))
+    mixed_none.save("t1", 1, 2, RunResult(0.8, 0.01, 100, 10, config_id="cfg-a"))
+    with pytest.raises(ValueError, match="Mixed configurations"):
+        summarise(mixed_none, task, cfg)
+
+    # Overwriting a key with a different config_id fails in both InMemoryStore and JsonlStore.
+    mem_conflict = InMemoryStore()
+    mem_conflict.save("t1", 1, 1, RunResult(0.8, 0.01, 100, 10, config_id="cfg-a"))
+    with pytest.raises(ValueError, match="Mixed configurations"):
+        mem_conflict.save("t1", 1, 1, RunResult(0.8, 0.01, 100, 10, config_id="cfg-b"))
+
+    jsonl_conflict = JsonlStore(tmp_path / "conflict.jsonl")
+    jsonl_conflict.save("t1", 1, 1, RunResult(0.8, 0.01, 100, 10, config_id="cfg-a"))
+    jsonl_conflict.save("t1", 1, 1, RunResult(0.8, 0.01, 100, 10, config_id="cfg-b"))
+    with pytest.raises(ValueError, match="Mixed configurations"):
+        jsonl_conflict.load_all()
+
+    # Valid-JSON corrupt record (NaN quality) fails closed instead of being skipped.
+    corrupt_path = tmp_path / "corrupt.jsonl"
+    corrupt_path.write_text(
+        '{"task_id":"t1","k":1,"seed":1,"quality":NaN,"cost_usd":0.01,"tokens":10,"wall_ms":1}\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="finite number"):
+        JsonlStore(corrupt_path).load_all()
+
+    # compute_oracle_k rejects extra k when k_values is provided.
+    with pytest.raises(ValueError, match="Unexpected k values"):
+        compute_oracle_k(
+            {1: [0.8, 0.8, 0.8], 2: [0.8, 0.8, 0.8], 3: [0.9, 0.9, 0.9]},
+            tolerance=0.03,
+            expected_seeds=3,
+            k_values=[1, 2],
+        )
+
+    # compute_oracle_k rejects NaN/negative tolerance and non-positive/bool expected_seeds.
+    with pytest.raises(ValueError, match="tolerance"):
+        compute_oracle_k({1: [0.8, 0.8, 0.8]}, tolerance=float("nan"), expected_seeds=3)
+    with pytest.raises(ValueError, match="tolerance"):
+        compute_oracle_k({1: [0.8, 0.8, 0.8]}, tolerance=-0.01, expected_seeds=3)
+    with pytest.raises(ValueError, match="expected_seeds"):
+        compute_oracle_k({1: [0.8]}, tolerance=0.03, expected_seeds=0)
+    with pytest.raises(ValueError, match="expected_seeds"):
+        compute_oracle_k({1: [0.8]}, tolerance=0.03, expected_seeds=True)
+
+    # Missing seed on a present task stays in summary.incomplete.
+    missing_seed = InMemoryStore()
+    for s in (1, 2, 3):
+        missing_seed.save("t1", 1, s, RunResult(0.8, 0.01, 100, 10, config_id="cfg-a"))
+    for s in (1, 2):
+        missing_seed.save("t1", 2, s, RunResult(0.85, 0.01, 100, 10, config_id="cfg-a"))
+    incomplete_summary = summarise(missing_seed, task, cfg)
+    assert "t1" not in incomplete_summary
+    assert incomplete_summary.incomplete == ["t1"]
+
+    # Mixed None vs literal "None" config_id formats unambiguously via repr.
+    mixed_repr = InMemoryStore()
+    mixed_repr.save("t1", 1, 1, RunResult(0.8, 0.01, 100, 10, config_id=None))
+    mixed_repr.save("t1", 1, 2, RunResult(0.8, 0.01, 100, 10, config_id="None"))
+    with pytest.raises(ValueError, match=r"\[.*'None'.*None.*\]|\[.*None.*'None'.*\]"):
+        summarise(mixed_repr, task, cfg)
+
+
+def test_jsonl_store_and_run_result_reject_bad_types_and_values(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="cost_usd"):
+        RunResult(0.8, float("nan"), 10, 1)
+    with pytest.raises(ValueError, match="cost_usd"):
+        RunResult(0.8, -0.01, 10, 1)
+    with pytest.raises(ValueError, match="tokens"):
+        RunResult(0.8, 0.01, True, 1)
+    with pytest.raises(ValueError, match="tokens"):
+        RunResult(0.8, 0.01, -1, 1)
+    with pytest.raises(ValueError, match="wall_ms"):
+        RunResult(0.8, 0.01, 10, False)
+    with pytest.raises(ValueError, match="wall_ms"):
+        RunResult(0.8, 0.01, 10, -5)
+    with pytest.raises(ValueError, match="config_id"):
+        RunResult(0.8, 0.01, 10, 1, config_id="   ")
+
+    bad_rows = [
+        ("[1, 2, 3]\n", TypeError, "JSON object"),
+        (
+            '{"task_id":"t1","k":1,"seed":1,"quality":true,"cost_usd":0.01,"tokens":10,"wall_ms":1}\n',
+            TypeError,
+            "quality",
+        ),
+        (
+            '{"task_id":"t1","k":true,"seed":1,"quality":0.8,"cost_usd":0.01,"tokens":10,"wall_ms":1}\n',
+            TypeError,
+            "k must be",
+        ),
+        (
+            '{"task_id":"t1","k":1,"seed":1.9,"quality":0.8,"cost_usd":0.01,"tokens":10,"wall_ms":1}\n',
+            TypeError,
+            "seed must be",
+        ),
+        (
+            '{"task_id":"t1","k":1,"seed":1,"quality":0.8,"cost_usd":false,"tokens":10,"wall_ms":1}\n',
+            TypeError,
+            "cost_usd",
+        ),
+        (
+            '{"task_id":"t1","k":1,"seed":1,"quality":0.8,"cost_usd":0.01,"tokens":true,"wall_ms":1}\n',
+            TypeError,
+            "tokens",
+        ),
+        (
+            '{"task_id":"t1","k":1,"seed":1,"quality":0.8,"cost_usd":0.01,"tokens":10,"wall_ms":true}\n',
+            TypeError,
+            "wall_ms",
+        ),
+    ]
+    for idx, (line, exc_type, match) in enumerate(bad_rows):
+        bad_path = tmp_path / f"bad_{idx}.jsonl"
+        bad_path.write_text(line, encoding="utf-8")
+        with pytest.raises(exc_type, match=match):
+            JsonlStore(bad_path).load_all()
+
+
+def test_out_of_range_prediction_does_not_count_as_exact_match() -> None:
+    oracle = {"t1": OracleResult(oracle_k=5, best_median=0.90, medians={5: 0.90})}
+    report = evaluate_estimator({"t1": 6}, oracle, max_k=5)
+    assert report.clamped_high_count == 1
+    assert report.out_of_range_predictions == {"t1": 6}
+    assert report.exact_match_rate == pytest.approx(0.0)
+
+
+def test_evaluate_estimator_empty_join_opposite_errors_missing_medians_and_low_clamp() -> None:
+    oracle = {
+        "t1": OracleResult(oracle_k=3, best_median=0.90, medians={1: 0.50, 3: 0.90, 5: 0.90}),
+        "t2": OracleResult(oracle_k=3, best_median=0.90, medians={1: 0.50, 3: 0.90, 5: 0.90}),
+    }
+    # Empty join keeps every metric undefined (None), never 0.0.
+    empty = evaluate_estimator({"other": 2}, oracle)
+    assert empty.task_count == 0
+    assert empty.mean_size_regret is None
+    assert empty.mean_signed_bias is None
+    assert empty.mean_abs_size_error is None
+    assert empty.mean_quality_regret is None
+    assert empty.exact_match_rate is None
+
+    # Opposite errors (-2 and +2) cancel in signed bias but NOT in absolute size error.
+    opp = evaluate_estimator({"t1": 1, "t2": 5}, oracle)
+    assert opp.mean_signed_bias == pytest.approx(0.0)
+    assert opp.mean_abs_size_error == pytest.approx(2.0)
+    assert opp.exact_match_rate == pytest.approx(0.0)
+
+    # Out-of-range low (0) and high (7) predictions are both clamped and reported;
+    # missing median at k=2 stays undefined instead of becoming 0.0.
+    missing_med = evaluate_estimator(
+        {"t1": 0, "t2": 7},
+        {
+            "t1": OracleResult(oracle_k=3, best_median=0.90, medians={3: 0.90}),
+            "t2": OracleResult(oracle_k=3, best_median=0.90, medians={3: 0.90}),
+        },
+        max_k=5,
+    )
+    assert missing_med.clamped_low_count == 1
+    assert missing_med.clamped_high_count == 1
+    assert missing_med.clamped_count == 2
+    assert missing_med.out_of_range_predictions == {"t1": 0, "t2": 7}
+    assert missing_med.missing_median_tasks == ("t1", "t2")
+    assert missing_med.mean_quality_regret is None
+
+    # Explicit medians mapping is authoritative (no silent fallback to orc.medians),
+    # and partial missing medians average only present entries.
+    partial_med = evaluate_estimator(
+        {"t1": 2, "t2": 2},
+        {
+            "t1": OracleResult(oracle_k=3, best_median=0.90, medians={2: 0.80, 3: 0.90}),
+            "t2": OracleResult(oracle_k=3, best_median=0.90, medians={2: 0.50, 3: 0.90}),
+        },
+        medians={"t1": {2: 0.85}, "t2": {3: 0.90}},
+        max_k=5,
+    )
+    assert partial_med.missing_median_tasks == ("t2",)
+    assert partial_med.mean_quality_regret == pytest.approx(0.05)
 
 
 # ============================================================================
@@ -307,9 +554,24 @@ def test_oracle_sweep_config_validation() -> None:
     with pytest.raises(ValueError, match="seeds must be positive"):
         OracleSweepConfig(seeds=[0, 1])
 
-    # Negative tolerance
+    # Duplicate seeds/k rejected
+    with pytest.raises(ValueError, match="duplicates"):
+        OracleSweepConfig(seeds=[1, 1, 2])
+    with pytest.raises(ValueError, match="duplicates"):
+        OracleSweepConfig(k_values=[1, 1, 2])
+
+    # Negative, NaN and bool tolerance
     with pytest.raises(ValueError):
         OracleSweepConfig(tolerance=-0.01)
+    with pytest.raises(ValueError, match="tolerance"):
+        OracleSweepConfig(tolerance=float("nan"))
+    with pytest.raises(ValueError):
+        OracleSweepConfig(tolerance=True)
+    # bool rejected in k_values and seeds (strict Pydantic rejects too)
+    with pytest.raises(ValueError):
+        OracleSweepConfig(k_values=[True])
+    with pytest.raises(ValueError):
+        OracleSweepConfig(seeds=[True])
 
 
 def test_load_oracle_sweep_config_file(tmp_path: Path) -> None:
