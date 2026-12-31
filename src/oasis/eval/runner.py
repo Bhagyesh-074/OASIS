@@ -771,16 +771,17 @@ class BenchmarkRunner:
         observed_models.update(record["model"] for record in gw.accounting_log)
         if context.run.mode == "live" and observed_models:
             cache_path = self.cache_dir / f"{context.run.job_id or 'runs'}.jsonl"
-            JSONLSink(cache_path).write_metadata(
-                verifiers={
-                    name: {"registered": True}
-                    for name in sorted(self.verifiers)
-                },
-                model_metadata={
-                    model: {"observed": True, "mode": context.run.mode}
-                    for model in sorted(observed_models)
-                },
-            )
+            with _CACHE_WRITE_LOCK:
+                JSONLSink(cache_path).write_metadata(
+                    verifiers={
+                        name: {"registered": True}
+                        for name in sorted(self.verifiers)
+                    },
+                    model_metadata={
+                        model: {"observed": True, "mode": context.run.mode}
+                        for model in sorted(observed_models)
+                    },
+                )
         tot_tokens = budget_state.consumed("max_tokens")
         tot_cost = budget_state.consumed("max_cost_usd")
         tot_calls = budget_state.consumed("max_calls")

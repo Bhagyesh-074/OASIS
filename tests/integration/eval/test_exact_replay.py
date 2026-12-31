@@ -142,7 +142,7 @@ def test_repeated_requests_preserve_order_and_fail_closed(tmp_path: Path) -> Non
     with pytest.raises(ReplayCacheMissError, match="No cached response"):
         backend.complete(model, [{"role": "user", "content": "never recorded"}], 0.0, None)
 
-    # Multi-run ambiguity fails closed instead of silently choosing the wrong run.
+    # Multi-run ambiguity fails closed when distinct source runs disagree.
     sink.write(
         prompt_sha=sha,
         model=model,
@@ -159,6 +159,19 @@ def test_repeated_requests_preserve_order_and_fail_closed(tmp_path: Path) -> Non
     ambiguous = _ReplayLLMBackend(sink, run_id="run-replay-new")
     with pytest.raises(ReplayCacheMissError, match="Ambiguous replay cache"):
         ambiguous.complete(model, messages, 0.0, None)
+
+    # Identical sequences across distinct source runs replay cleanly.
+    same_path = tmp_path / "same_multi.jsonl"
+    same_sink = JSONLSink(same_path)
+    same_resp = {"content": "deterministic judge", "model": model, "usage": {}, "cost_usd": 0.0, "latency_ms": 0.0}
+    for rid in ("run-x", "run-y"):
+        same_sink.write(
+            prompt_sha=sha, model=model, messages=messages, temperature=0.0,
+            tool_schema=None, response=same_resp, tokens_in=1, tokens_out=1,
+            cost_usd=0.0, latency_ms=0.0, run_id=rid,
+        )
+    shared = _ReplayLLMBackend(same_sink, run_id="run-replay-z")
+    assert shared.complete(model, messages, 0.0, None)["content"] == "deterministic judge"
 
 
 def test_isolated_subprocess_replay_no_credentials_no_network(tmp_path: Path) -> None:
@@ -300,3 +313,51 @@ async def test_runner_replay_missing_response_records_explicit_cache_error(tmp_p
     assert run.status == "failed"
     assert run.status_detail is not None
     assert run.status_detail.startswith("cache_miss_in_replay: ReplayCacheMissError:")
+
+
+def test_gateway_call_failed_redacts_exception_secrets_in_decision_log(tmp_path: Path) -> None:
+    from oasis.db.models import AgentInstanceRecord, RunRecord
+    from oasis.db.sinks import SQLiteDecisionSink
+    from oasis.gateway.litellm_hooks import Gateway
+    from oasis.rbe.budget import Budget, BudgetState
+    from oasis.xai.decision_log import DecisionLog
+
+    class FailingLLM:
+        def complete(self, *args, **kwargs):
+            raise RuntimeError(f"upstream failed with {PLANTED_OPENAI} and {PLANTED_AWS}")
+
+    db_file = tmp_path / "exc.db"
+    apply_migrations(db_file)
+    db = Database(db_file)
+    db.insert_task(
+        TaskRecord(task_id="exc-t1", domain="support_triage", source="authored", statement="Test", split="eval")
+    )
+    db.create_run(
+        RunRecord(
+            run_id="exc-run", task_id="exc-t1", arm="single_agent", seed=1,
+            framework="langgraph", mode="live", status="running",
+            budget_json={"max_tokens": 1000, "max_cost_usd": 1.0, "max_wall_seconds": 30, "max_calls": 5},
+        )
+    )
+    db.insert_agent_instance(
+        AgentInstanceRecord(
+            agent_id="exc-a", run_id="exc-run", role="generalist", template_id="fast_cheap",
+            model="gpt-4o-mini-2024-07-18", temperature=0.0, active_from_step=1,
+        )
+    )
+    gw = Gateway(
+        sink=JSONLSink(tmp_path / "exc.jsonl"),
+        llm=FailingLLM(),
+        decision_log=DecisionLog("exc-run", SQLiteDecisionSink(db, "exc-run")),
+        budget_state=BudgetState(Budget(max_tokens=1000, max_cost_usd=1.0, max_wall_seconds=30, max_calls=5)),
+        run_id="exc-run",
+    )
+    with pytest.raises(RuntimeError):
+        gw.call(model="gpt-4o-mini-2024-07-18", messages=[{"role": "user", "content": "hi"}], agent_id="exc-a")
+
+    failed = [d for d in db.get_decisions("exc-run") if d.decision == "call_failed"]
+    assert len(failed) == 1
+    raw = str(failed[0].inputs_json)
+    assert PLANTED_OPENAI not in raw
+    assert PLANTED_AWS not in raw
+    assert "[REDACTED]" in raw
