@@ -91,17 +91,43 @@ def is_pinned_model(model: str) -> bool:
     """Return True if model is a pinned version string, False if unpinned alias (NFR-5)."""
     if not model or not isinstance(model, str) or not model.strip():
         return False
-    match = re.fullmatch(
+    if "latest" in model.lower():
+        return False
+    date_match = re.fullmatch(
         r"(?:[a-zA-Z0-9_.-]+/)?[a-zA-Z0-9][a-zA-Z0-9_.-]*-(\d{4}-\d{2}-\d{2}|\d{8})",
         model,
     )
-    if match is None or "latest" in model.lower():
-        return False
-    try:
-        date.fromisoformat(match.group(1))
-    except ValueError:
-        return False
-    return True
+    if date_match is not None:
+        try:
+            date.fromisoformat(date_match.group(1))
+        except ValueError:
+            return False
+        return True
+    # Provider-pinned numbered releases (e.g. gemini/gemini-2.0-flash-001)
+    if re.fullmatch(
+        r"gemini/[a-zA-Z0-9][a-zA-Z0-9_.-]*-\d{3}",
+        model,
+    ):
+        return True
+    # Gemini dated preview tags (e.g. gemini/gemini-2.5-flash-preview-09-2025 or -preview-05-20)
+    preview_my = re.fullmatch(
+        r"gemini/[a-zA-Z0-9][a-zA-Z0-9_.-]*-preview-(\d{2})-(\d{4})",
+        model,
+    )
+    if preview_my is not None:
+        month = int(preview_my.group(1))
+        return 1 <= month <= 12
+    preview_md = re.fullmatch(
+        r"gemini/[a-zA-Z0-9][a-zA-Z0-9_.-]*-preview-(\d{2})-(\d{2})",
+        model,
+    )
+    if preview_md is not None:
+        try:
+            date(2024, int(preview_md.group(1)), int(preview_md.group(2)))
+        except ValueError:
+            return False
+        return True
+    return False
 
 
 def validate_model_pinning(model: str) -> None:

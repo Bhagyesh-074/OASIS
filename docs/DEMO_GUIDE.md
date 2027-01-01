@@ -125,7 +125,7 @@ docker compose up
 
 ## 7. Known Limitations
 
-- **Live provider status:** `src/oasis/gateway/live.py` currently supports pinned OpenAI text models only; Gemini free-tier (`GEMINI_API_KEY`) support is planned before Step 54 (`docs/PILOT_APPROVAL.md`).
+- **Live provider status:** `src/oasis/gateway/live.py` supports fail-closed pinned OpenAI (`OPENAI_API_KEY`) and Gemini (`GEMINI_API_KEY`, pinned `gemini/` IDs) text calls; live Step 54 remains deferred pending owner selection of active pinned Gemini model IDs and quota/terms check (`docs/PILOT_APPROVAL.md`).
 - **Concurrency:** SQLite WAL with a single writer supports moderate local concurrency (`<= 8`); it is not hardened for public multi-tenant hosting.
 - **Content scrubbing:** JSONL caches redact API keys and secrets (`scan_secrets()`), not task prompt/response text. Never submit private or PII text.
 - **LangGraph checkpoint warning:** `Deserializing unregistered type oasis.opportunities.Opportunity` is a non-blocking warning in the current LangGraph release.
