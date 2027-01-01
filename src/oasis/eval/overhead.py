@@ -23,6 +23,7 @@ from oasis.db.migrate import apply_migrations
 from oasis.db.models import Database, RunRecord, TaskRecord
 from oasis.db.sinks import SQLiteDecisionSink
 from oasis.eval.manifest import (
+    ManifestValidationError,
     build_result_manifest,
     manifest_provenance,
     require_homogeneous_provenance,
@@ -105,7 +106,7 @@ class OverheadSample:
             val = getattr(self, name)
             if isinstance(val, bool) or not math.isfinite(val) or val < 0.0:
                 raise ValueError(f"{name} must be finite and non-negative, got {val!r}")
-        if not math.isfinite(self.raw_residual_ms):
+        if isinstance(self.raw_residual_ms, bool) or not math.isfinite(self.raw_residual_ms):
             raise ValueError(f"raw_residual_ms must be finite, got {self.raw_residual_ms!r}")
         if type(self.peak_memory_bytes) is not int or self.peak_memory_bytes < 0:
             raise ValueError(f"peak_memory_bytes must be a non-negative int, got {self.peak_memory_bytes!r}")
@@ -115,6 +116,12 @@ class OverheadSample:
             raise ValueError(f"total_tokens must be a non-negative int, got {self.total_tokens!r}")
         if self.supervision_tokens > self.total_tokens:
             raise ValueError("supervision_tokens cannot exceed total_tokens")
+        if self.supervision_share is not None and (
+            isinstance(self.supervision_share, bool)
+            or not math.isfinite(self.supervision_share)
+            or not 0.0 <= self.supervision_share <= 1.0
+        ):
+            raise ValueError(f"supervision_share must be in [0, 1] or None, got {self.supervision_share!r}")
 
 
 def _total_ram_bytes() -> int | None:
@@ -180,7 +187,9 @@ def decompose_overhead(
     total_tokens = 0
 
     for rec in accounting_log:
-        purpose = str(rec.get("purpose", "productive"))
+        purpose = rec.get("purpose", "productive")
+        if purpose not in ("productive", "supervision"):
+            raise ValueError(f"Invalid call purpose: {purpose!r}; must be 'productive' or 'supervision'")
         raw_lat = rec.get("latency_ms", 0.0)
         if isinstance(raw_lat, bool) or not isinstance(raw_lat, (int, float)) or not math.isfinite(raw_lat) or raw_lat < 0.0:
             raise ValueError(f"Invalid call latency_ms: {raw_lat!r}")
@@ -277,6 +286,24 @@ def summarise_samples(
     }
 
 
+def _row_provenance(row: Mapping[str, Any]) -> str:
+    """Resolve provenance from top-level or nested manifest fields, failing closed on conflict."""
+    candidates: list[str] = []
+    if "provenance_class" in row:
+        candidates.append(manifest_provenance(row))
+    for key in ("manifest", "manifest_json"):
+        nested = row.get(key)
+        if nested is not None:
+            if not isinstance(nested, Mapping):
+                raise ManifestValidationError(f"{key} must be a mapping when provided")
+            if "provenance_class" in nested:
+                candidates.append(manifest_provenance(nested))
+    if not candidates:
+        return "historical_placeholder"
+    resolved = require_homogeneous_provenance(candidates, context="H6 token share row")
+    return resolved if resolved is not None else "historical_placeholder"
+
+
 def evaluate_token_share_hypothesis(
     runs: Sequence[Mapping[str, Any]],
     *,
@@ -300,10 +327,7 @@ def evaluate_token_share_hypothesis(
             "passes_limit": None,
         }
 
-    prov_classes = [
-        manifest_provenance(row) if "provenance_class" in row else "historical_placeholder"
-        for row in runs
-    ]
+    prov_classes = [_row_provenance(row) for row in runs]
     resolved_prov = require_homogeneous_provenance(prov_classes, context="H6 token share")
     if resolved_prov != "live":
         return {
@@ -418,10 +442,12 @@ def _run_single_repeat(
     )
 
     own_tracer = not tracemalloc.is_tracing()
+    before_cur = 0
+    before_peak = 0
     if own_tracer:
         tracemalloc.start()
     else:
-        tracemalloc.reset_peak()
+        before_cur, before_peak = tracemalloc.get_traced_memory()
     t0_wall = time.perf_counter_ns()
     t0_cpu = time.process_time_ns()
 
@@ -470,7 +496,11 @@ def _run_single_repeat(
 
         end_to_end_wall_ms = (time.perf_counter_ns() - t0_wall) / 1_000_000.0
         cpu_time_ms = (time.process_time_ns() - t0_cpu) / 1_000_000.0
-        _, peak_memory_bytes = tracemalloc.get_traced_memory()
+        after_cur, after_peak = tracemalloc.get_traced_memory()
+        if own_tracer:
+            peak_memory_bytes = after_peak
+        else:
+            peak_memory_bytes = max(0, after_cur - before_cur, after_peak - before_peak)
     finally:
         if own_tracer:
             tracemalloc.stop()
@@ -557,17 +587,25 @@ def run_overhead_protocol(
         finally:
             gc.collect()
 
+    observed_runs = [
+        {
+            "provenance_class": "synthetic",
+            "total_tokens": sample["total_tokens"],
+            "supervision_tokens": sample["supervision_tokens"],
+        }
+        for sc in scenarios.values()
+        for sample in sc["samples"]
+    ]
     return {
         "protocol": "step51-overhead-v1",
         "provenance_class": "synthetic",
         "embedder_mode": "deterministic_stub",
         "nfr1_limit_ms": NFR1_COMPUTE_LIMIT_MS,
         "tolerance_ms": tolerance_ms,
+        "tracemalloc_mode": "shared_delta" if tracemalloc.is_tracing() else "isolated",
         "host_profile": host_profile(),
         "scenarios": scenarios,
-        "h6_token_share": evaluate_token_share_hypothesis(
-            [{"provenance_class": "synthetic", "total_tokens": 100, "supervision_tokens": 10}],
-        ),
+        "h6_token_share": evaluate_token_share_hypothesis(observed_runs),
     }
 
 
@@ -578,12 +616,12 @@ def export_overhead_report(
     job_id: str = "overhead-protocol",
 ) -> Path:
     """Atomically export the overhead report together with a validated Step 47 manifest."""
-    prov = str(report.get("provenance_class", "synthetic"))
+    prov = manifest_provenance(report) if "provenance_class" in report else "synthetic"
     manifest = build_result_manifest(
         result_kind="api_export",
         job_id=job_id,
         mode="replay",
-        provenance_class=prov,  # type: ignore[arg-type]
+        provenance_class=prov,
         input_ids=list(report.get("scenarios", {}).keys()),
         seeds=[1],
         attempt_ids=[job_id],
