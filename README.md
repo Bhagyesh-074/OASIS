@@ -76,6 +76,7 @@ cd frontend && npm ci && npm test && npm run build
 `docs/` holds the nine spec documents (PRD, ARCHITECTURE, REQUIREMENTS,
 API_SPEC, DATABASE, DEVELOPMENT_PLAN, TESTING, DEPLOYMENT, DECISIONS) —
 these are the source of truth, not this README.
+See [docs/DEMO_GUIDE.md](docs/DEMO_GUIDE.md) for the Step 64 operator workflows, recovery, and troubleshooting guide.
 See [docs/PILOT_APPROVAL.md](docs/PILOT_APPROVAL.md) for the Step 53 pilot gate and provider plan.
 
 ## Antigravity
