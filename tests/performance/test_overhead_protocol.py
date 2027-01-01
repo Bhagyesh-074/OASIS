@@ -1,0 +1,132 @@
+"""Step 51 performance protocol tests: 50 repeats, decomposition, NFR-1, and H6 separation."""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+
+import pytest
+
+from oasis.eval.manifest import ProvenanceMixingError, validate_result_file
+from oasis.eval.overhead import (
+    DEFAULT_TOLERANCE_MS,
+    H6_TOKEN_SHARE_LIMIT,
+    NFR1_COMPUTE_LIMIT_MS,
+    decompose_overhead,
+    evaluate_token_share_hypothesis,
+    export_overhead_report,
+    host_profile,
+    run_overhead_protocol,
+)
+
+
+def test_50_repeat_overhead_protocol_and_export(tmp_path: Path) -> None:
+    report = run_overhead_protocol(repeats=50, warmup=2, tolerance_ms=DEFAULT_TOLERANCE_MS)
+    assert report["protocol"] == "step51-overhead-v1"
+    assert report["provenance_class"] == "synthetic"
+    assert report["nfr1_limit_ms"] == NFR1_COMPUTE_LIMIT_MS
+    assert report["tolerance_ms"] == DEFAULT_TOLERANCE_MS
+
+    prof = report["host_profile"]
+    assert prof["python_version"]
+    assert prof["platform"]
+    assert isinstance(prof["cpu_count"], int) and prof["cpu_count"] >= 1
+
+    for name in ("baseline", "worst_case_full"):
+        sc = report["scenarios"][name]
+        assert sc["repeats"] == 50
+        assert len(sc["samples"]) == 50
+        assert sc["passes_with_tolerance"] is True, (
+            f"{name} median supervisor_compute_ms={sc['median_supervisor_compute_ms']} "
+            f">= {NFR1_COMPUTE_LIMIT_MS} + {DEFAULT_TOLERANCE_MS}"
+        )
+        for metric_key in (
+            "supervisor_compute_ms",
+            "productive_latency_ms",
+            "judge_latency_ms",
+            "bookkeeping_ms",
+            "end_to_end_wall_ms",
+            "cpu_time_ms",
+            "peak_memory_bytes",
+            "supervision_tokens",
+            "total_tokens",
+        ):
+            m = sc["metrics"][metric_key]
+            assert m["n"] == 50
+            assert len(m["raw"]) == 50
+            assert math.isfinite(m["median"]) and m["median"] >= 0.0
+
+    # Synthetic benchmark must never claim a live H6 token-share verdict.
+    assert report["h6_token_share"]["live_eligible"] is False
+    assert report["h6_token_share"]["status"] == "not_evaluated_non_live"
+    assert report["h6_token_share"]["passes_limit"] is None
+
+    # Export binds a validated Step 47 manifest sidecar.
+    out_path = tmp_path / "overhead_report.json"
+    export_overhead_report(out_path, report, job_id="step51-test")
+    manifest = validate_result_file(
+        out_path, expected_kind="api_export", expected_job_id="step51-test", expected_provenance="synthetic",
+    )
+    assert manifest["provenance_class"] == "synthetic"
+
+
+def test_decompose_overhead_separates_provider_judge_and_bookkeeping() -> None:
+    sample = decompose_overhead(
+        repeat=0,
+        scenario="worst_case_full",
+        accounting_log=[
+            {"purpose": "productive", "latency_ms": 120.0, "tokens_in": 400, "tokens_out": 100},
+            {"purpose": "supervision", "latency_ms": 80.0, "tokens_in": 80, "tokens_out": 20},
+        ],
+        end_to_end_wall_ms=245.0,
+        bookkeeping_ms=5.0,
+        cpu_time_ms=12.0,
+        peak_memory_bytes=4096,
+    )
+    assert sample.productive_latency_ms == 120.0
+    assert sample.judge_latency_ms == 80.0
+    assert sample.bookkeeping_ms == 5.0
+    assert sample.supervisor_compute_ms == 40.0
+    assert sample.raw_residual_ms == 40.0
+    assert sample.supervision_tokens == 100
+    assert sample.total_tokens == 600
+    assert sample.supervision_share == pytest.approx(100 / 600, rel=1e-4)
+
+
+def test_h6_token_share_enforces_live_only_and_zero_token_undefined() -> None:
+    # Mixed provenance rejected.
+    with pytest.raises(ProvenanceMixingError):
+        evaluate_token_share_hypothesis([
+            {"provenance_class": "live", "total_tokens": 1000, "supervision_tokens": 100},
+            {"provenance_class": "synthetic", "total_tokens": 1000, "supervision_tokens": 100},
+        ])
+
+    # Non-live classes refused.
+    for cls in ("synthetic", "replay", "historical_placeholder"):
+        res = evaluate_token_share_hypothesis([
+            {"provenance_class": cls, "total_tokens": 1000, "supervision_tokens": 50},
+        ])
+        assert res["live_eligible"] is False
+        assert res["passes_limit"] is None
+
+    # Homogeneous live runs exclude zero-token/unmeasured runs and disclose counts.
+    live_ok = evaluate_token_share_hypothesis([
+        {"provenance_class": "live", "total_tokens": 1000, "supervision_tokens": 100},
+        {"provenance_class": "live", "total_tokens": 2000, "supervision_tokens": 240},
+        {"provenance_class": "live", "total_tokens": 0, "supervision_tokens": 0},
+    ])
+    assert live_ok["live_eligible"] is True
+    assert live_ok["scheduled_count"] == 3
+    assert live_ok["eligible_count"] == 2
+    assert live_ok["undefined_count"] == 1
+    assert live_ok["median_supervision_share"] == pytest.approx(0.11, rel=1e-4)
+    assert live_ok["passes_limit"] is True
+
+    # Median >= 15% fails H6.
+    live_fail = evaluate_token_share_hypothesis([
+        {"provenance_class": "live", "total_tokens": 1000, "supervision_tokens": 200},
+    ], limit=H6_TOKEN_SHARE_LIMIT)
+    assert live_fail["passes_limit"] is False
+
+    # Host profile always returns a dict with python_version.
+    assert "python_version" in host_profile()
