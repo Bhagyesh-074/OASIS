@@ -8,6 +8,7 @@ import math
 import os
 import platform
 import statistics
+import sys
 import tempfile
 import time
 import tracemalloc
@@ -117,7 +118,7 @@ class OverheadSample:
 
 
 def _total_ram_bytes() -> int | None:
-    if platform.system() == "Windows":
+    if sys.platform == "win32":
         class _MemoryStatusEx(ctypes.Structure):
             _fields_ = [
                 ("dwLength", ctypes.c_ulong),
