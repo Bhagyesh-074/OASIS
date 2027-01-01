@@ -1,4 +1,12 @@
-import { BenchmarkSummary, DecisionRecord, RunDetail, RunEventData, RunStatus, SpendStatus } from './types';
+import {
+  BenchmarkSummary,
+  CreateRunPayload,
+  DecisionRecord,
+  RunDetail,
+  RunEventData,
+  RunStatus,
+  SpendStatus,
+} from './types';
 
 const API_BASE = ''; // Relative path, handled by Vite proxy in dev or Nginx in docker
 const API_KEY = import.meta.env.VITE_OASIS_API_KEY || 'dev-local-key';
@@ -6,8 +14,37 @@ const API_HEADERS = { 'X-API-Key': API_KEY };
 
 async function assertOk(res: Response, action: string): Promise<void> {
   if (!res.ok) {
-    throw new Error(`${action} failed (${res.status}${res.statusText ? ` ${res.statusText}` : ''})`);
+    let detail = '';
+    try {
+      const body = await res.clone().json();
+      if (body?.error?.message) {
+        detail = `: ${body.error.message}`;
+      }
+    } catch {
+      // Ignore non-JSON error bodies.
+    }
+    throw new Error(`${action} failed (${res.status}${res.statusText ? ` ${res.statusText}` : ''})${detail}`);
   }
+}
+
+export async function fetchRuns(limit = 25): Promise<RunDetail[]> {
+  const res = await fetch(`${API_BASE}/v1/runs?limit=${limit}`, {
+    headers: API_HEADERS,
+  });
+  await assertOk(res, 'Fetching run history');
+  return res.json();
+}
+
+export async function createRun(
+  payload: CreateRunPayload,
+): Promise<{ run_id: string; status: RunStatus; events_url: string }> {
+  const res = await fetch(`${API_BASE}/v1/runs`, {
+    method: 'POST',
+    headers: { ...API_HEADERS, 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  await assertOk(res, 'Starting run');
+  return res.json();
 }
 
 export async function fetchRun(runId: string): Promise<RunDetail> {

@@ -34,6 +34,12 @@ export const TeamComposition: React.FC<TeamCompositionProps> = ({ run }) => {
             </span>
           </div>
         </div>
+        {teamConfig?.justification && (
+          <p className="mt-2 rounded-lg border border-white/[0.06] bg-slate-950/30 px-3 py-2 text-xs text-slate-400">
+            <span className="font-semibold text-slate-300">Origin rationale: </span>
+            {teamConfig.justification}
+          </p>
+        )}
 
       </div>
 

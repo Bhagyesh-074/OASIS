@@ -76,7 +76,20 @@ export interface RunDetail {
   replacements_denied: number;
   replacements_pending?: number;
   final_output_ref?: string | null;
+  best_output?: { output_id?: string; content?: string } | null;
   created_at?: string;
+}
+
+export interface CreateRunPayload {
+  statement: string;
+  domain: 'code_generation' | 'research_qa' | 'quant_analysis' | 'support_triage' | 'content_generation';
+  arm: string;
+  framework: 'langgraph' | 'autogen';
+  mode: 'replay' | 'live';
+  seed: number;
+  budget: BudgetLimits;
+  use_memory?: boolean;
+  estimator?: 'heuristic' | 'llm_planner';
 }
 
 export interface DecisionRecord {

@@ -7,8 +7,10 @@ import { ReplacementTimeline } from './components/ReplacementTimeline';
 import { ExplainabilityLog } from './components/ExplainabilityLog';
 import { BenchmarkView } from './components/BenchmarkView';
 import { RunOverview } from './components/RunOverview';
+import { RunHistory } from './components/RunHistory';
 import {
   BenchmarkSummary,
+  CreateRunPayload,
   DecisionRecord,
   ReplacementEvent,
   RunDetail,
@@ -18,9 +20,11 @@ import {
 } from './types';
 import {
   cancelRun,
+  createRun,
   fetchDecisions,
   fetchMetricsSummary,
   fetchRun,
+  fetchRuns,
   fetchSpend,
   subscribeToRunEvents,
 } from './api';
@@ -33,10 +37,15 @@ export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<'run' | 'benchmark'>('run');
   const [runIdInput, setRunIdInput] = useState('');
   const [currentRunId, setCurrentRunId] = useState('');
+  const [streamKey, setStreamKey] = useState(0);
   const [isLoading, setIsLoading] = useState(false);
+  const [isStarting, setIsStarting] = useState(false);
   const [isLiveConnected, setIsLiveConnected] = useState(false);
   const [runError, setRunError] = useState<string | null>(null);
   const [spendError, setSpendError] = useState<string | null>(null);
+  const [history, setHistory] = useState<RunDetail[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
   const [benchmarkSummary, setBenchmarkSummary] = useState<BenchmarkSummary | null>(null);
   const [benchmarkLoading, setBenchmarkLoading] = useState(false);
   const [benchmarkError, setBenchmarkError] = useState<string | null>(null);
@@ -47,6 +56,21 @@ export const App: React.FC = () => {
   const [replacements, setReplacements] = useState<ReplacementEvent[]>([]);
   const [scores, setScores] = useState<ScoreRecord[]>([]);
   const loadSequence = useRef(0);
+  const runTabRef = useRef<HTMLButtonElement>(null);
+  const benchTabRef = useRef<HTMLButtonElement>(null);
+
+  const loadHistory = useCallback(async () => {
+    setHistoryLoading(true);
+    setHistoryError(null);
+    try {
+      const items = await fetchRuns(25);
+      setHistory(items);
+    } catch (error) {
+      setHistoryError(errorMessage(error));
+    } finally {
+      setHistoryLoading(false);
+    }
+  }, []);
 
   const loadRunData = useCallback(async (runId: string, preserveLiveEvents = false) => {
     if (!runId) return;
@@ -96,6 +120,10 @@ export const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    void loadHistory();
+  }, [loadHistory]);
+
+  useEffect(() => {
     if (currentRunId) {
       void loadRunData(currentRunId, true);
     } else {
@@ -103,7 +131,7 @@ export const App: React.FC = () => {
         .then(setSpend)
         .catch((error: unknown) => setSpendError(errorMessage(error)));
     }
-  }, [currentRunId, loadRunData]);
+  }, [currentRunId, streamKey, loadRunData]);
 
   useEffect(() => {
     if (!currentRunId) return;
@@ -113,18 +141,28 @@ export const App: React.FC = () => {
       (type, data: RunEventData) => {
         setIsLiveConnected(true);
         if (type === 'budget_event') {
-          setDecisions((previous) => [
-            {
-              decision_id: data.event_id || `dec_${Date.now()}`,
-              run_id: currentRunId,
-              component: 'rbe',
-              decision: `Budget Action: ${data.action ?? 'unknown'} (${data.dimension ?? 'unknown'})`,
-              inputs: data,
-              justification: data.justification || 'Budget event recorded.',
-              ts: new Date().toISOString(),
-            },
-            ...previous,
-          ]);
+          const id = data.event_id || `dec_${Date.now()}`;
+          const callId = (data as Record<string, unknown>).call_id;
+          setDecisions((previous) => {
+            if (
+              callId &&
+              previous.some((item) => item.inputs && item.inputs.call_id === callId)
+            ) {
+              return previous;
+            }
+            return [
+              {
+                decision_id: id,
+                run_id: currentRunId,
+                component: 'rbe',
+                decision: `Budget Action: ${data.action ?? 'unknown'} (${data.dimension ?? 'unknown'})`,
+                inputs: data,
+                justification: data.justification || 'Budget event recorded.',
+                ts: new Date().toISOString(),
+              },
+              ...previous.filter((item) => item.decision_id !== id),
+            ];
+          });
         } else if (type === 'replacement' || type === 'replacement_denied') {
           if (!data.event_id || !data.outcome || data.run_id !== currentRunId) return;
           const event = data as ReplacementEvent;
@@ -142,7 +180,8 @@ export const App: React.FC = () => {
           if (data.status) {
             setRun((previous) => (previous ? { ...previous, status: data.status! } : null));
           }
-          void loadRunData(currentRunId);
+          void loadRunData(currentRunId, true);
+          void loadHistory();
         }
       },
       (error) => {
@@ -151,7 +190,7 @@ export const App: React.FC = () => {
       },
       () => setIsLiveConnected(true),
     );
-  }, [currentRunId, loadRunData]);
+  }, [currentRunId, streamKey, loadRunData, loadHistory]);
 
   useEffect(() => {
     if (activeTab !== 'benchmark') return;
@@ -180,7 +219,8 @@ export const App: React.FC = () => {
     setRunError(null);
     try {
       const status = await cancelRun(currentRunId);
-      setRun((previous) => previous?.run_id === currentRunId ? { ...previous, status } : previous);
+      setRun((previous) => (previous?.run_id === currentRunId ? { ...previous, status } : previous));
+      void loadHistory();
     } catch (error) {
       setRunError(`Cancelling run: ${errorMessage(error)}`);
     }
@@ -188,10 +228,58 @@ export const App: React.FC = () => {
 
   const handleLoadRun = (runId: string) => {
     setRunIdInput(runId);
+    setReplacements([]);
+    setScores([]);
     if (runId === currentRunId) {
-      void loadRunData(runId);
+      setStreamKey((key) => key + 1);
     } else {
       setCurrentRunId(runId);
+    }
+  };
+
+  const handleReplayRun = (runId: string) => {
+    setActiveTab('run');
+    setRunIdInput(runId);
+    setReplacements([]);
+    setScores([]);
+    if (runId === currentRunId) {
+      setStreamKey((key) => key + 1);
+    } else {
+      setCurrentRunId(runId);
+    }
+  };
+
+  const handleStartRun = async (payload: CreateRunPayload): Promise<boolean> => {
+    setIsStarting(true);
+    setRunError(null);
+    try {
+      const created = await createRun(payload);
+      setActiveTab('run');
+      handleLoadRun(created.run_id);
+      void loadHistory();
+      return true;
+    } catch (error) {
+      setRunError(errorMessage(error));
+      return false;
+    } finally {
+      setIsStarting(false);
+    }
+  };
+
+  const handleTabKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+      event.preventDefault();
+      const next = activeTab === 'run' ? 'benchmark' : 'run';
+      setActiveTab(next);
+      (next === 'run' ? runTabRef : benchTabRef).current?.focus();
+    } else if (event.key === 'Home') {
+      event.preventDefault();
+      setActiveTab('run');
+      runTabRef.current?.focus();
+    } else if (event.key === 'End') {
+      event.preventDefault();
+      setActiveTab('benchmark');
+      benchTabRef.current?.focus();
     }
   };
 
@@ -236,10 +324,22 @@ export const App: React.FC = () => {
         </section>
 
         <div className="flex flex-col justify-between gap-3 border-b border-white/[0.07] pb-3 sm:flex-row sm:items-center">
-          <div className="flex items-center gap-1 rounded-xl border border-white/[0.06] bg-white/[0.025] p-1">
+          <div
+            role="tablist"
+            aria-label="Workspace views"
+            onKeyDown={handleTabKeyDown}
+            className="flex items-center gap-1 rounded-xl border border-white/[0.06] bg-white/[0.025] p-1"
+          >
             <button
+              ref={runTabRef}
+              id="tab-run"
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'run'}
+              aria-controls="panel-run"
+              tabIndex={activeTab === 'run' ? 0 : -1}
               onClick={() => setActiveTab('run')}
-              className={`flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
+              className={`flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/70 ${
                 activeTab === 'run'
                   ? 'border border-sky-300/10 bg-sky-300/[0.08] text-sky-100 shadow-sm'
                   : 'border border-transparent text-slate-500 hover:text-slate-200'
@@ -249,8 +349,15 @@ export const App: React.FC = () => {
               <span>Run monitor</span>
             </button>
             <button
+              ref={benchTabRef}
+              id="tab-benchmark"
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'benchmark'}
+              aria-controls="panel-benchmark"
+              tabIndex={activeTab === 'benchmark' ? 0 : -1}
               onClick={() => setActiveTab('benchmark')}
-              className={`flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
+              className={`flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/70 ${
                 activeTab === 'benchmark'
                   ? 'border border-sky-300/10 bg-sky-300/[0.08] text-sky-100 shadow-sm'
                   : 'border border-transparent text-slate-500 hover:text-slate-200'
@@ -260,11 +367,10 @@ export const App: React.FC = () => {
               <span>Benchmark analysis</span>
             </button>
           </div>
-
         </div>
 
         {activeTab === 'run' ? (
-          <>
+          <div id="panel-run" role="tabpanel" aria-labelledby="tab-run" className="flex flex-col gap-6">
             {runError && (
               <div role="alert" className="rounded-xl border border-rose-400/15 bg-rose-400/[0.06] p-4 text-sm text-rose-200">
                 {runError}
@@ -275,15 +381,27 @@ export const App: React.FC = () => {
                 Global spend unavailable: {spendError}
               </div>
             )}
+            <RunHistory
+              runs={history}
+              activeRunId={currentRunId}
+              isLoading={historyLoading}
+              isStarting={isStarting}
+              error={historyError}
+              onRefresh={() => void loadHistory()}
+              onSelectRun={handleLoadRun}
+              onReplayRun={handleReplayRun}
+              onStartRun={handleStartRun}
+            />
             {run ? (
               <>
-                <RunOverview run={run} />
+                <RunOverview run={run} onReplay={() => handleReplayRun(run.run_id)} />
                 <BudgetGauges run={run} />
                 <TeamComposition run={run} />
-                <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
                   <LayeredScores
                     scores={scores}
                     finalCompositeScore={run.quality?.composite ?? undefined}
+                    quality={run.quality}
                   />
                   <ReplacementTimeline replacements={replacements} />
                 </div>
@@ -322,7 +440,7 @@ export const App: React.FC = () => {
                       <button
                         type="submit"
                         disabled={isLoading || !runIdInput.trim()}
-                        className="inline-flex items-center justify-center gap-2 rounded-lg border border-sky-300/20 bg-sky-400/10 px-4 py-3 text-xs font-semibold text-sky-100 transition hover:bg-sky-400/15 disabled:cursor-not-allowed disabled:opacity-40"
+                        className="inline-flex items-center justify-center gap-2 rounded-lg border border-sky-300/20 bg-sky-400/10 px-4 py-3 text-xs font-semibold text-sky-100 transition hover:bg-sky-400/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/70 disabled:cursor-not-allowed disabled:opacity-40"
                       >
                         {isLoading ? <Radio className="h-4 w-4 animate-pulse" /> : <Activity className="h-4 w-4" />}
                         {isLoading ? 'Loading run' : 'Inspect run'}
@@ -347,13 +465,15 @@ export const App: React.FC = () => {
                 </div>
               </div>
             )}
-          </>
+          </div>
         ) : (
-          <BenchmarkView
-            summary={benchmarkSummary}
-            isLoading={benchmarkLoading}
-            error={benchmarkError}
-          />
+          <div id="panel-benchmark" role="tabpanel" aria-labelledby="tab-benchmark">
+            <BenchmarkView
+              summary={benchmarkSummary}
+              isLoading={benchmarkLoading}
+              error={benchmarkError}
+            />
+          </div>
         )}
       </main>
 

@@ -1,13 +1,14 @@
 import React from 'react';
 import { Layers } from 'lucide-react';
-import { ScoreRecord } from '../types';
+import { RunQuality, ScoreRecord } from '../types';
 
 interface LayeredScoresProps {
   scores: ScoreRecord[];
   finalCompositeScore?: number;
+  quality?: RunQuality;
 }
 
-export const LayeredScores: React.FC<LayeredScoresProps> = ({ scores, finalCompositeScore }) => {
+export const LayeredScores: React.FC<LayeredScoresProps> = ({ scores, finalCompositeScore, quality }) => {
   return (
     <div className="bg-[#131B2E] border border-slate-800 rounded-xl p-6 shadow-xl flex flex-col gap-4">
       <div className="flex items-center justify-between">
@@ -17,6 +18,30 @@ export const LayeredScores: React.FC<LayeredScoresProps> = ({ scores, finalCompo
             <span>Layered Agent Performance Scores (RTPM)</span>
           </h2>
           <p className="text-xs text-slate-400">Separate evaluation layers: L1 Embed, L2 Judge, L3 Verifier (FR-15)</p>
+          {(quality?.l3_verifier != null || quality?.l2_judge != null || quality?.judge_model || quality?.rubric_version) && (
+            <div className="mt-2 flex flex-wrap gap-2 font-mono text-[10px] text-slate-300">
+              {quality?.l3_verifier != null && (
+                <span className="rounded border border-emerald-800/70 bg-emerald-950/60 px-2 py-0.5 text-emerald-300">
+                  L3: {quality.l3_verifier.toFixed(3)}
+                </span>
+              )}
+              {quality?.l2_judge != null && (
+                <span className="rounded border border-purple-800/70 bg-purple-950/60 px-2 py-0.5 text-purple-300">
+                  L2: {quality.l2_judge.toFixed(3)}
+                </span>
+              )}
+              {quality?.judge_model && (
+                <span className="rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-slate-300">
+                  {quality.judge_model}
+                </span>
+              )}
+              {quality?.rubric_version && (
+                <span className="rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-slate-400">
+                  rubric {quality.rubric_version}
+                </span>
+              )}
+            </div>
+          )}
         </div>
         {finalCompositeScore !== undefined && (
           <div className="text-right">
