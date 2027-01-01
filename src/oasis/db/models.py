@@ -737,12 +737,31 @@ class Database:
             params.append(arm)
         else:
             query += " AND arm != 'final_evaluation'"
-        query += " ORDER BY started_at DESC;"
+        query += " ORDER BY started_at DESC, run_id DESC;"
 
         with self.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(query, tuple(params))
             return [RunRecord(**dict(row)) for row in cursor.fetchall()]
+
+    def template_mean_costs(self) -> dict[str, float]:
+        """Return observed mean run cost per template_id from completed runs."""
+        with self.get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                SELECT a.template_id, AVG(r.total_cost_usd) AS mean_cost
+                FROM (
+                    SELECT DISTINCT run_id, template_id
+                    FROM agent_instance
+                    WHERE template_id IS NOT NULL
+                ) a
+                JOIN run r ON r.run_id = a.run_id
+                WHERE r.status = 'completed'
+                GROUP BY a.template_id;
+                """
+            )
+            return {str(row["template_id"]): float(row["mean_cost"]) for row in cursor.fetchall()}
 
     # -----------------------------------------------------------------
     # Team Configuration & Agent Instances
@@ -1027,7 +1046,7 @@ class Database:
                 SELECT s.* FROM score s
                 JOIN agent_output o ON s.output_id = o.output_id
                 WHERE o.run_id = ?
-                ORDER BY o.step ASC, s.layer ASC;
+                ORDER BY o.step ASC, s.layer ASC, s.score_id ASC;
                 """,
                 (run_id,),
             )
@@ -1071,7 +1090,7 @@ class Database:
         with self.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(
-                "SELECT * FROM budget_event WHERE run_id = ? ORDER BY created_at ASC;",
+                "SELECT * FROM budget_event WHERE run_id = ? ORDER BY created_at ASC, event_id ASC;",
                 (run_id,),
             )
             return [BudgetEventRecord(**dict(row)) for row in cursor.fetchall()]
@@ -1175,7 +1194,7 @@ class Database:
         with self.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(
-                "SELECT * FROM replacement_event WHERE run_id = ? ORDER BY step ASC;",
+                "SELECT * FROM replacement_event WHERE run_id = ? ORDER BY step ASC, event_id ASC;",
                 (run_id,),
             )
             return [ReplacementEventRecord(**dict(row)) for row in cursor.fetchall()]

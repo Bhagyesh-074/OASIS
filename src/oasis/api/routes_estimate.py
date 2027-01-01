@@ -52,6 +52,14 @@ def plan_team(req: PlanRequest) -> PlanResponse:
     db = Database()
 
     require_capacity(db)
+    if req.framework == "crewai":
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "adapter_unsupported",
+                "message": "The crewai framework adapter is not supported for execution.",
+            },
+        )
 
     config_id = str(ulid.ULID())
     history = InMemorySink()

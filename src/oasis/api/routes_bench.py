@@ -145,7 +145,11 @@ def get_benchmark_job(job_id: str) -> BenchmarkJobResponse:
         return BenchmarkJobResponse(
             job_id=job_id,
             name="recovered_job",
-            status="completed" if completed + failed >= total else "running",
+            status=(
+                ("failed" if failed else "completed")
+                if total > 0 and completed + failed >= total
+                else "running"
+            ),
             total_runs=total,
             completed_runs=completed,
             failed_runs=failed,

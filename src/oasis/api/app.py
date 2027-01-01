@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import os
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -60,7 +61,7 @@ def create_app() -> FastAPI:
         expected_key = os.environ.get("OASIS_API_KEY", "dev-local-key")
         provided_key = request.headers.get("X-API-Key")
 
-        if not provided_key or provided_key != expected_key:
+        if not provided_key or not hmac.compare_digest(provided_key, expected_key):
             return JSONResponse(
                 status_code=401,
                 content={

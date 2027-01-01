@@ -9,10 +9,11 @@ import logging
 from collections import defaultdict
 from collections.abc import AsyncGenerator, Callable
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 import ulid
-from fastapi import APIRouter, BackgroundTasks, HTTPException
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Query
 from fastapi.responses import StreamingResponse
 
 from oasis.api.schemas import (
@@ -105,9 +106,27 @@ def create_run(
     db = Database()
 
     require_capacity(db, req.mode)
+    if req.framework == "crewai":
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "adapter_unsupported",
+                "message": "The crewai framework adapter is not supported for execution.",
+            },
+        )
 
     # Resolve or create task record
     task_id = req.task_id
+    if task_id is not None and not task_id.strip():
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "validation_error", "message": "task_id must not be blank"},
+        )
+    if req.statement is not None and not req.statement.strip():
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "validation_error", "message": "statement must not be blank"},
+        )
     if not task_id:
         if not req.statement or not req.domain:
             raise HTTPException(
@@ -181,32 +200,43 @@ def create_run(
     )
 
 
-@router.get("/v1/runs/{run_id}", response_model=RunDetailResponse)
-def get_run(run_id: str) -> RunDetailResponse:
-    """Get full state and metrics for a run (API_SPEC.md)."""
-    db = Database()
-    run = db.get_run(run_id)
-    if not run:
+def _build_run_detail(db: Database, run: RunRecord) -> RunDetailResponse:
+    """Serialize a persisted RunRecord without fabricating missing outputs or judge metadata."""
+    run_id = run.run_id
+    valid_statuses = ("queued", "running", "completed", "halted_budget", "failed", "cancelled")
+    if run.status not in valid_statuses:
         raise HTTPException(
-            status_code=404,
-            detail={"code": "run_not_found", "message": f"Run '{run_id}' not found"},
+            status_code=500,
+            detail={"code": "internal_error", "message": f"Invalid stored run status: {run.status!r}"},
         )
 
-    # Retrieve associated records
     tc = db.get_team_config(run_id)
     task = db.get_task(run.task_id)
     replacements = db.get_replacement_events(run_id)
     executed_swaps = sum(1 for r in replacements if r.outcome == "executed")
     denied_swaps = sum(1 for r in replacements if r.denied)
 
-    # Parse budget
+    scores = db.get_scores_for_run(run_id)
+    l3_vals = [s.composite for s in scores if s.layer == "l3_verifier" and s.composite is not None]
+    l2_vals = [s.composite for s in scores if s.layer == "l2_judge" and s.composite is not None]
+    final_eval = run.manifest.get("final_evaluation")
+    judge_model: str | None = None
+    rubric_version: str | None = None
+    if isinstance(final_eval, dict):
+        if isinstance(final_eval.get("model"), str):
+            judge_model = final_eval["model"]
+        if final_eval.get("scorer") == "r3":
+            rubric_version = "r3"
+    for s in reversed(scores):
+        if s.layer == "l2_judge" and rubric_version is None and s.rubric_version:
+            rubric_version = s.rubric_version
+
     budget_dict = (
         json.loads(run.budget_json)
         if isinstance(run.budget_json, str)
         else run.budget_json
     )
 
-    # Compliance
     max_tokens = budget_dict.get("max_tokens", float("inf"))
     max_cost = budget_dict.get("max_cost_usd", float("inf"))
     max_wall = budget_dict.get("max_wall_seconds", float("inf"))
@@ -232,19 +262,25 @@ def get_run(run_id: str) -> RunDetailResponse:
             if isinstance(tc.roles_json, str)
             else tc.roles_json
         )
+        tc_justification = ""
+        for dec in db.get_decisions(run_id):
+            if dec.decision in ("estimate_mvts", "retrieve_seed_hit"):
+                tc_justification = dec.justification
+                break
         team_config_model = TeamConfigModel(
             config_id=tc.config_id,
             team_size=tc.team_size,
             origin=tc.origin,  # type: ignore[arg-type]
             topology=tc.topology,  # type: ignore[arg-type]
             roles=[RoleConfigModel(**r) for r in roles_data],
-            justification="",
+            justification=tc_justification,
         )
 
-    status_literal = (
-        run.status
-        if run.status in ("queued", "running", "completed", "halted_budget", "failed", "cancelled")
-        else "completed"
+    artifact_rel = f"artifacts/{run.run_id}.md"
+    final_output_ref = (
+        artifact_rel
+        if run.status == "completed" and Path(artifact_rel).exists()
+        else None
     )
 
     return RunDetailResponse(
@@ -256,7 +292,7 @@ def get_run(run_id: str) -> RunDetailResponse:
         oracle_k=run.oracle_k,
         replay_session_id=run.replay_session_id,
         task_statement=task.statement if task else None,
-        status=status_literal,  # type: ignore[arg-type]
+        status=run.status,  # type: ignore[arg-type]
         status_detail=run.status_detail,
         arm=run.arm,
         seed=run.seed,
@@ -292,13 +328,51 @@ def get_run(run_id: str) -> RunDetailResponse:
         ),
         quality=RunQualityModel(
             composite=run.quality_composite,
+            l3_verifier=l3_vals[-1] if l3_vals else None,
+            l2_judge=l2_vals[-1] if l2_vals else None,
+            judge_model=judge_model,
+            rubric_version=rubric_version,
         ),
         replacements=executed_swaps,
         replacements_denied=denied_swaps,
         replacements_pending=sum(1 for r in replacements if r.outcome == "pending"),
-        final_output_ref=None if run.status == "halted_budget" else f"artifacts/{run.run_id}.md",
+        final_output_ref=final_output_ref,
         best_output=run.best_output,
     )
+
+
+@router.get("/v1/runs", response_model=list[RunDetailResponse])
+def list_runs_history(
+    job_id: str | None = Query(None, description="Filter by benchmark job ID"),
+    arm: str | None = Query(None, description="Filter by ablation arm"),
+    status: str | None = Query(None, description="Filter by run status"),
+    limit: int = Query(100, ge=1, le=500, description="Max runs to return"),
+) -> list[RunDetailResponse]:
+    """List persisted run history ordered newest-first from SQLite."""
+    valid_statuses = {"queued", "running", "completed", "halted_budget", "failed", "cancelled"}
+    if status is not None and status not in valid_statuses:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "validation_error", "message": f"Invalid status filter: {status!r}"},
+        )
+    db = Database()
+    runs = db.list_runs(job_id=job_id, arm=arm)
+    if status is not None:
+        runs = [r for r in runs if r.status == status]
+    return [_build_run_detail(db, run) for run in runs[:limit]]
+
+
+@router.get("/v1/runs/{run_id}", response_model=RunDetailResponse)
+def get_run(run_id: str) -> RunDetailResponse:
+    """Get full state and metrics for a run (API_SPEC.md)."""
+    db = Database()
+    run = db.get_run(run_id)
+    if not run:
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "run_not_found", "message": f"Run '{run_id}' not found"},
+        )
+    return _build_run_detail(db, run)
 
 
 @router.get("/v1/runs/{run_id}/decisions", response_model=DecisionListResponse)
@@ -419,23 +493,50 @@ async def stream_run_events(run_id: str) -> StreamingResponse:
     _RUN_EVENT_SUBSCRIBERS[run_id].append(queue)
 
     async def event_generator() -> AsyncGenerator[str, None]:
+        def _event_id(evt_name: str, data: dict[str, Any]) -> str | None:
+            if evt_name == "budget_event" and data.get("event_id"):
+                return f"budget:{data['event_id']}"
+            if evt_name == "score_computed" and data.get("score_id"):
+                return f"score:{data['score_id']}"
+            if evt_name in ("replacement", "replacement_denied") and data.get("event_id"):
+                return f"replacement:{data['event_id']}:{data.get('outcome', '')}:{data.get('quality_after', '')}"
+            if evt_name == "run_completed":
+                return f"run:{run_id}:completed:{data.get('status', '')}"
+            return None
+
+        def _format_sse(evt_name: str, data: dict[str, Any], eid: str | None) -> str:
+            suffix = f"\nid: {eid}" if eid else ""
+            return f"event: {evt_name}\ndata: {json.dumps(data)}{suffix}\n\n"
+
+        seen_ids: set[str] = set()
         try:
             # Ground truth and blinded labels stay in evaluation storage.
             for budget_event in db.get_budget_events(run_id):
-                yield f"event: budget_event\ndata: {budget_event.model_dump_json()}\n\n"
+                payload = json.loads(budget_event.model_dump_json())
+                eid = _event_id("budget_event", payload)
+                if eid:
+                    seen_ids.add(eid)
+                yield _format_sse("budget_event", payload, eid)
 
             for score in db.get_scores_for_run(run_id):
                 payload = {"run_id": run_id, **score.model_dump(mode="json")}
-                yield f"event: score_computed\ndata: {json.dumps(payload)}\n\n"
+                eid = _event_id("score_computed", payload)
+                if eid:
+                    seen_ids.add(eid)
+                yield _format_sse("score_computed", payload, eid)
 
             for record in db.get_replacement_events(run_id):
                 event, payload = replacement_message(record)
-                yield f"event: {event}\ndata: {json.dumps(payload)}\n\n"
+                eid = _event_id(event, payload)
+                if eid:
+                    seen_ids.add(eid)
+                yield _format_sse(event, payload, eid)
 
             # If already completed or cancelled, send termination event immediately
             current_run = db.get_run(run_id)
             if current_run and current_run.status in ("completed", "halted_budget", "failed", "cancelled"):
-                yield f"event: run_completed\ndata: {json.dumps({'run_id': run_id, 'status': current_run.status})}\n\n"
+                payload = {"run_id": run_id, "status": current_run.status}
+                yield _format_sse("run_completed", payload, _event_id("run_completed", payload))
                 return
 
             # 2. Stream live events as they arrive
@@ -443,8 +544,13 @@ async def stream_run_events(run_id: str) -> StreamingResponse:
                 try:
                     msg = await asyncio.wait_for(queue.get(), timeout=20.0)
                     evt_name = msg.get("event", "message")
-                    evt_data = json.dumps(msg.get("data", {}))
-                    yield f"event: {evt_name}\ndata: {evt_data}\n\n"
+                    evt_data = dict(msg.get("data", {}))
+                    eid = _event_id(evt_name, evt_data)
+                    if eid and eid in seen_ids:
+                        continue
+                    if eid:
+                        seen_ids.add(eid)
+                    yield _format_sse(evt_name, evt_data, eid)
                     if evt_name == "run_completed":
                         break
                 except TimeoutError:
