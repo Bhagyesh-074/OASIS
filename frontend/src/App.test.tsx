@@ -128,8 +128,11 @@ describe('OASIS React Dashboard (FR-25)', () => {
         if (url.includes('/v1/metrics/summary')) {
           return Promise.resolve(Response.json(benchmarkSummary));
         }
-        if (url.includes('/v1/runs/')) {
+        if (url.includes('/v1/runs/') && !url.endsWith('/events')) {
           return Promise.resolve(Response.json(runResponse));
+        }
+        if (url.includes('/v1/runs')) {
+          return Promise.resolve(Response.json([]));
         }
         return Promise.reject(new Error(`Unknown endpoint: ${url}`));
       }),
@@ -210,6 +213,9 @@ describe('OASIS React Dashboard (FR-25)', () => {
         if (url.includes('/v1/runs/') && !url.endsWith('/events')) {
           return Promise.resolve(new Response('not found', { status: 404, statusText: 'Not Found' }));
         }
+        if (url.includes('/v1/runs')) {
+          return Promise.resolve(Response.json([]));
+        }
         if (url.includes('/decisions')) {
           return Promise.resolve(new Response('not found', { status: 404 }));
         }
@@ -233,5 +239,136 @@ describe('OASIS React Dashboard (FR-25)', () => {
 
     expect(await screen.findByRole('alert')).toHaveTextContent(/Fetching run failed \(404/);
     await waitFor(() => expect(screen.queryByText('Run overview')).not.toBeInTheDocument());
+  });
+
+  it('starts a run, observes updates, replays stored evidence, and supports keyboard tabs', async () => {
+    const startedRunId = '01JSTART000000000000000001';
+    const createdRun = {
+      ...runResponse,
+      run_id: startedRunId,
+      status: 'running',
+      replay_session_id: 'rep_01',
+      quality: { composite: 0.85, l3_verifier: 0.9, l2_judge: 0.8, judge_model: 'gpt-4o-2024-11-20', rubric_version: 'r3' },
+      best_output: { output_id: 'out-b1', content: 'Partial verified output.' },
+    };
+    let historyList: Record<string, unknown>[] = [];
+    let eventCalls = 0;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method || 'GET';
+        if (url.endsWith('/events')) {
+          eventCalls += 1;
+          return Promise.resolve(
+            new Response(
+              `event: run_completed\ndata: ${JSON.stringify({ run_id: startedRunId, status: 'completed' })}\n\n`,
+            ),
+          );
+        }
+        if (url.endsWith('/cancel') && method === 'POST') {
+          return Promise.resolve(Response.json({ run_id: startedRunId, status: 'cancelled' }));
+        }
+        if (url.includes('/v1/runs') && method === 'POST') {
+          historyList = [createdRun];
+          return Promise.resolve(Response.json({ run_id: startedRunId, status: 'queued', events_url: `/v1/runs/${startedRunId}/events` }, { status: 202 }));
+        }
+        if (url.includes('/v1/runs?')) {
+          return Promise.resolve(Response.json(historyList));
+        }
+        if (url.includes('/decisions')) {
+          return Promise.resolve(Response.json({ decisions: [] }));
+        }
+        if (url.includes(`/v1/runs/${startedRunId}`)) {
+          return Promise.resolve(Response.json({ ...createdRun, status: 'completed' }));
+        }
+        if (url.includes('/v1/spend')) {
+          return Promise.resolve(Response.json({
+            cumulative_spend_usd: 1.25, ceiling_usd: 100, kill_multiplier: 1.2, kill_ceiling_usd: 120, ceiling_exceeded: false,
+          }));
+        }
+        if (url.includes('/v1/metrics/summary')) {
+          return Promise.resolve(Response.json(benchmarkSummary));
+        }
+        return Promise.reject(new Error(`Unexpected fetch: ${method} ${url}`));
+      }),
+    );
+
+    render(<App />);
+    // Empty history state shown initially.
+    expect(await screen.findByText(/No runs recorded yet/)).toBeInTheDocument();
+
+    // Open New run form, validate empty statement error, then launch a run.
+    fireEvent.click(screen.getByRole('button', { name: /New run/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Start run/i }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/Enter a task statement/i);
+
+    fireEvent.change(screen.getByLabelText('Task statement'), { target: { value: 'Verify operator workflow' } });
+    fireEvent.click(screen.getByRole('button', { name: /Start run/i }));
+
+    expect(await screen.findByText('Run overview')).toBeInTheDocument();
+    expect(screen.getByText(/Origin rationale:/)).toBeInTheDocument();
+    expect(screen.getByText('L3: 0.900')).toBeInTheDocument();
+    expect(screen.getByText('gpt-4o-2024-11-20')).toBeInTheDocument();
+    expect(screen.getByText('rep_01')).toBeInTheDocument();
+    expect(screen.getByText(/Partial verified output/)).toBeInTheDocument();
+
+    // Reloading history pulls the authoritative list back from GET /v1/runs.
+    fireEvent.click(screen.getByRole('button', { name: /Refresh history/i }));
+    expect((await screen.findAllByText(startedRunId)).length).toBeGreaterThanOrEqual(2);
+
+    // Replaying evidence reloads the stream cleanly.
+    const callsBeforeReplay = eventCalls;
+    fireEvent.click(screen.getByRole('button', { name: /Replay evidence/i }));
+    await waitFor(() => expect(eventCalls).toBeGreaterThan(callsBeforeReplay));
+
+    // Keyboard navigation switches tabs via ArrowRight/ArrowLeft.
+    const runTab = screen.getByRole('tab', { name: /Run monitor/i });
+    runTab.focus();
+    fireEvent.keyDown(runTab, { key: 'ArrowRight' });
+    expect(screen.getByRole('tab', { name: /Benchmark analysis/i })).toHaveAttribute('aria-selected', 'true');
+    expect(await screen.findByText('Experimental arms')).toBeInTheDocument();
+    fireEvent.keyDown(screen.getByRole('tab', { name: /Benchmark analysis/i }), { key: 'ArrowLeft' });
+    expect(screen.getByRole('tab', { name: /Run monitor/i })).toHaveAttribute('aria-selected', 'true');
+  });
+
+  it('cancels an active queued/running run from the header and refreshes status', async () => {
+    const activeId = '01JACTIVE00000000000000001';
+    const activeRun = { ...runResponse, run_id: activeId, status: 'running' };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method || 'GET';
+        if (url.endsWith('/events')) {
+          return Promise.resolve(new Response('event: heartbeat\ndata: {}\n\n'));
+        }
+        if (url.endsWith('/cancel') && method === 'POST') {
+          return Promise.resolve(Response.json({ run_id: activeId, status: 'cancelled' }));
+        }
+        if (url.includes('/v1/runs?')) {
+          return Promise.resolve(Response.json([activeRun]));
+        }
+        if (url.includes('/decisions')) {
+          return Promise.resolve(Response.json({ decisions: [] }));
+        }
+        if (url.includes(`/v1/runs/${activeId}`)) {
+          return Promise.resolve(Response.json(activeRun));
+        }
+        if (url.includes('/v1/spend')) {
+          return Promise.resolve(Response.json({
+            cumulative_spend_usd: 0, ceiling_usd: 100, kill_multiplier: 1.2, kill_ceiling_usd: 120, ceiling_exceeded: false,
+          }));
+        }
+        return Promise.reject(new Error(`Unexpected fetch: ${method} ${url}`));
+      }),
+    );
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Open' }));
+    fireEvent.click(await screen.findByRole('button', { name: /Stop run/i }));
+    await waitFor(() => expect(screen.queryByRole('button', { name: /Stop run/i })).not.toBeInTheDocument());
+    expect(screen.getAllByText('cancelled').length).toBeGreaterThan(0);
   });
 });
