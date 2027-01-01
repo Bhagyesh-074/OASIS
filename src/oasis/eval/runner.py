@@ -394,6 +394,7 @@ class BenchmarkRunner:
         *,
         retry_of_run_id: str | None = None,
         replay_session_id: str | None = None,
+        replay_source_run_id: str | None = None,
         use_memory: bool = False,
         estimator: Literal["heuristic", "llm_planner"] = "heuristic",
         memory_scope: MemoryScope | None = None,
@@ -417,6 +418,11 @@ class BenchmarkRunner:
             raise TypeError(f"Expected InjectionPlan or None, got {type(injection).__name__}")
         if job_config_id is not None and (not isinstance(job_config_id, str) or not job_config_id.strip()):
             raise ValueError("job_config_id must be a non-blank string or None")
+        if replay_source_run_id is not None:
+            if not isinstance(replay_source_run_id, str) or not replay_source_run_id.strip():
+                raise ValueError("replay_source_run_id must be a non-blank string or None")
+            if self.mode != "replay":
+                raise ValueError("replay_source_run_id is only valid in replay mode")
         if job_kind is not None:
             if job_kind not in ("matrix", "detection", "memory"):
                 raise ValueError(f"Unknown job_kind {job_kind!r}")
@@ -567,6 +573,22 @@ class BenchmarkRunner:
                 manifest["job_config_id"] = job_config_id
             if job_kind is not None:
                 manifest["job_kind"] = job_kind
+            existing_src = (
+                existing.manifest.get("replay_source_run_id") if existing is not None else None
+            )
+            resolved_src = replay_source_run_id if replay_source_run_id is not None else (
+                str(existing_src).strip() if isinstance(existing_src, str) and existing_src.strip() else None
+            )
+            if (
+                existing_src is not None
+                and isinstance(existing_src, str)
+                and existing_src.strip()
+                and replay_source_run_id is not None
+                and existing_src.strip() != replay_source_run_id
+            ):
+                raise RunConflict("replay_source_run_id differs from the queued run")
+            if resolved_src is not None:
+                manifest["replay_source_run_id"] = resolved_src
             if injection is not None and injection.config.enabled:
                 manifest.update(injection_enabled=True, detection_version=load_detection_config().version)
             run.manifest_json = manifest
