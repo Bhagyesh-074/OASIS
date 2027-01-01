@@ -77,16 +77,30 @@ async def seed_offline_demo(
         if db.get_task(task.task_id) is None:
             db.insert_task(task)
 
+    demo_plan: tuple[tuple[str, str, Budget, str], ...] = (
+        ("demo-support-1", "full", REHEARSAL_BUDGET, "completed"),
+        ("demo-support-2", "rbe_rtpm_re", REHEARSAL_BUDGET, "completed"),
+        ("demo-support-2", "vanilla_fixed", _HALT_BUDGET, "halted_budget"),
+    )
+    by_task = {task.task_id: task for task in tasks}
     existing = db.list_runs(job_id=DEMO_JOB_ID)
-    if len(existing) >= 3:
+    existing_by_cell: dict[tuple[str, str], Any] = {}
+    for run in existing:
+        existing_by_cell.setdefault((run.task_id, run.arm), run)
+
+    planned_keys = {(tid, arm) for tid, arm, _, _ in demo_plan}
+    if planned_keys.issubset(existing_by_cell):
         cache_path = cache_dir / f"{DEMO_JOB_ID}.jsonl"
         findings = scan_secrets(cache_path) if cache_path.exists() else []
         if findings:
             raise AssertionError(f"Secret scan failed on demo cache: {findings}")
+        ordered = [existing_by_cell[(tid, arm)] for tid, arm, _, _ in demo_plan]
         return {
             "job_id": DEMO_JOB_ID,
             "seeded": False,
-            "runs": len(existing),
+            "runs": len(ordered),
+            "statuses": {run.run_id: run.status for run in ordered},
+            "arms": [run.arm for run in ordered],
             "provenance_class": "synthetic",
             "study_eligible": False,
             "secret_findings": 0,
@@ -99,29 +113,27 @@ async def seed_offline_demo(
         cache_dir=cache_dir,
         fake_llm=RehearsalLLM(),
     )
-    runs = [
-        await runner.run_task(
-            tasks[0],
-            arm="full",
-            seed=1,
-            budget=REHEARSAL_BUDGET,
-            job_id=DEMO_JOB_ID,
-        ),
-        await runner.run_task(
-            tasks[1],
-            arm="rbe_rtpm_re",
-            seed=1,
-            budget=REHEARSAL_BUDGET,
-            job_id=DEMO_JOB_ID,
-        ),
-        await runner.run_task(
-            tasks[1],
-            arm="vanilla_fixed",
-            seed=1,
-            budget=_HALT_BUDGET,
-            job_id=DEMO_JOB_ID,
-        ),
-    ]
+    runs = []
+    seeded_any = False
+    for task_id, arm, budget, expected_status in demo_plan:
+        key = (task_id, arm)
+        if key in existing_by_cell:
+            run = existing_by_cell[key]
+        else:
+            run = await runner.run_task(
+                by_task[task_id],
+                arm=arm,
+                seed=1,
+                budget=budget,
+                job_id=DEMO_JOB_ID,
+            )
+            seeded_any = True
+        if run.status != expected_status:
+            raise RuntimeError(
+                f"Demo run ({task_id}, {arm}) ended with status={run.status!r} "
+                f"(detail={run.status_detail!r}), expected {expected_status!r}"
+            )
+        runs.append(run)
 
     cache_path = cache_dir / f"{DEMO_JOB_ID}.jsonl"
     findings = scan_secrets(cache_path) if cache_path.exists() else []
@@ -130,7 +142,7 @@ async def seed_offline_demo(
 
     summary: dict[str, Any] = {
         "job_id": DEMO_JOB_ID,
-        "seeded": True,
+        "seeded": seeded_any,
         "runs": len(runs),
         "statuses": {run.run_id: run.status for run in runs},
         "arms": [run.arm for run in runs],

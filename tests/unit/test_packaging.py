@@ -84,7 +84,13 @@ async def test_offline_demo_seeder_is_idempotent_synthetic_and_scrubbed(tmp_path
         assert first["study_eligible"] is False
         assert first["secret_findings"] == 0
         assert set(first["arms"]) == {"full", "rbe_rtpm_re", "vanilla_fixed"}
-        assert "halted_budget" in first["statuses"].values()
+        seeded_db = Database(db_path)
+        by_arm = {r.arm: r for r in seeded_db.list_runs(job_id=DEMO_JOB_ID)}
+        assert by_arm["full"].status == "completed" and by_arm["full"].total_calls > 0
+        assert by_arm["rbe_rtpm_re"].status == "completed" and by_arm["rbe_rtpm_re"].total_calls > 0
+        assert by_arm["vanilla_fixed"].status == "halted_budget"
+        assert len(seeded_db.get_scores_for_run(by_arm["full"].run_id)) > 0
+        assert len(seeded_db.get_scores_for_run(by_arm["rbe_rtpm_re"].run_id)) > 0
 
         manifest = validate_result_file(
             manifest_path,
