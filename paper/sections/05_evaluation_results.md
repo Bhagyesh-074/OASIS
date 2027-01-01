@@ -1,19 +1,13 @@
 # 5. Evaluation Results
 
-### 5.1 Ablation Study & Quality-Cost Frontier
-Table 2 reports the central empirical findings of the 8-configuration factorial ablation. All metrics represent medians with 10,000-resample bootstrap 95% confidence intervals. Statistical significance is computed against the unconstrained baseline using paired Wilcoxon signed-rank tests with Holm-Bonferroni family-wise error rate correction.
+> **Status: Pending Live Study (Steps 54–62).** Previous placeholder numbers in this draft were removed during the Step 66 claim audit because authorized live benchmark runs and Step 56 human judge labeling have not yet been executed. Offline `FakeLLM` rehearsal results verify engineering invariants and reproducibility only and are never reported as empirical study findings.
 
-1. **Quality Improvement:** **OASIS Full** achieves a median composite quality of **0.882 [0.865, 0.898]**, outperforming the unconstrained baseline ($0.715$, $p_{adj} < 0.001$, effect size $r_{rb} = +0.74$) and the fixed 3-agent baseline ($0.730$). In-flight replacement of failing agents accounts for a $+0.101$ quality gain over RBE-only ($0.781$).
-2. **Cost & Token Reduction:** Despite achieving higher quality, OASIS Full cuts median cost from **$0.195** to **$0.082** (a 57.9% reduction) and reduces token consumption from **34,500** to **14,200** (a 58.8% reduction). This efficiency stems from TCE sizing simple tasks to $k=1\dots2$ agents rather than spinning up full 5-agent teams unnecessarily.
-3. **Zero Budget Violations:** The unconstrained baseline and CaptainAgent suffer from budget breach rates of **52.0%** and **61.0%** respectively. In contrast, all configurations incorporating RBE (RBE Only, TCE+RBE, OASIS Full) achieve an absolute **0.0% violation rate**, verifying the correctness of the 4D admission controller.
+### 5.1 Ablation Study & Quality-Cost Frontier (`H1`, `H2`, `H4`, `H5`)
+Table 2 reserves slots for the registered 8 factorial arms and 4 controls (`config/experiment_design.yaml`). All empirical metrics (medians, 10,000-resample bootstrap 95% CIs, paired Wilcoxon signed-rank tests, rank-biserial effect sizes, and Holm-Bonferroni adjusted p-values) will be regenerated from the frozen live SQLite ledger via `src/oasis/eval/stats.py` after Steps 58–62.
 
-### 5.2 Failure Detection Recall (Taxonomy Disaggregation)
-Table 3 presents disaggregated detection recall across the six failure types and three severity levels.
+### 5.2 Failure Detection Recall (`H3`)
+Table 3 reserves slots for disaggregated detection recall across all 6 failure types × 3 severity levels (with exact per-cell denominators and applicability counts) against Random Flagging and Drift-Only reference baselines. Per `ADR-014` and `docs/TESTING.md`, recall is never reported as an aggregate alone.
 
-- **Topical Drift** is detected almost perfectly by L1 embedding cosine drift alone (81.2% subtle, 99.1% gross), justifying L1 as a high-throughput, low-cost first filter.
-- **Subtle Factual Errors:** In contrast, subtle Numeric Perturbations (14.1% on L1) and Fabricated Citations (9.4% on L1) largely bypass embedding cosine similarity. The tiered invocation of L2 judge rubrics and L3 deterministic verifiers elevates recall to **64.2%** and **58.1%** respectively on subtle errors, and **94.8%** and **91.2%** on gross errors.
-- **Micro-Average Recall:** Overall micro-average recall across all 18 cells reaches **79.7%** for OASIS Tiered Monitoring, compared to 45.6% for Drift-Only and 5.0% for Random Flagging.
-
-### 5.3 Supervisory Overhead & Replay Purity
-- **Compute Latency (NFR-1):** Median orchestration compute overhead is measured at **3.4 ms** on CPU, well within the 50 ms budget. Embedding inference via MiniLM adds 1.8 ms per output.
-- **Replay Verification (FR-30):** The full 100-task matrix execution in replay mode executes with exactly zero socket connections, as formally verified by `tests/invariant/eval/test_replay_purity.py`.
+### 5.3 Verified Offline Engineering Measurements (Non-Empirical)
+- **Supervisory Compute Overhead (`NFR-1`, Step 51):** Using a 50-repeat protocol with `embedder_mode="deterministic_stub"` (16-core Intel64, 16 GB RAM, Python 3.11.15), median supervisory compute is **108.32 ms** (baseline) and **410.46 ms** (worst-case full), both below the **500 ms** `NFR-1` limit. Judge network latency and MiniLM startup weight load are reported separately. Token-share hypothesis `H6` remains `not_evaluated_non_live` until live runs complete.
+- **Offline Rehearsal & Replay Purity (`FR-30`, Step 52):** On 5 synthetic `support_triage` tasks × 8 factorial arms × 3 seeds (**120** primary + **120** zero-network replay + **75** oracle + **15** detection + **10** memory + **2** failed-retry cells), `python -m oasis.eval.rehearsal` completed with `NETWORK_ATTEMPTS=0`, exact DB/summary/interaction reconciliation, and `0` secret-scan findings. Formal invariant check: `tests/invariant/eval/test_replay_purity.py`.
