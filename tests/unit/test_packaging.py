@@ -25,7 +25,7 @@ def test_dockerfiles_and_build_contexts_are_pinned_and_secret_safe() -> None:
     assert "HF_HUB_OFFLINE=1" in dockerfile
     assert "TRANSFORMERS_OFFLINE=1" in dockerfile
     assert "LITELLM_LOCAL_MODEL_COST_MAP=True" in dockerfile
-    assert "python -m oasis.db.migrate" in dockerfile
+    assert "python -m oasis.db migrate" in dockerfile
     assert "HEALTHCHECK" in dockerfile
     assert "/healthz" in dockerfile
 
@@ -55,9 +55,10 @@ def test_docker_compose_offline_defaults_and_healthchecks() -> None:
     assert "healthcheck" in dashboard
     assert dashboard["depends_on"]["api"]["condition"] == "service_healthy"
     cmd = " ".join(api["command"])
-    assert "python -m oasis.db.migrate" in cmd
+    assert "python -m oasis.db migrate" in cmd
     assert "python -m oasis.demo" in cmd
     assert "uvicorn oasis.api.app:app" in cmd
+    assert "demo.db" in api["environment"]["OASIS_DB_PATH"]
 
 
 def test_readme_commands_reference_real_modules() -> None:

@@ -15,7 +15,7 @@ docker compose up --build
 - Interactive API docs: `http://localhost:8000/docs`
 - Default local API key header: `X-API-Key: dev-local-key`
 
-On first boot the `api` container applies SQLite migrations (`python -m oasis.db.migrate`), idempotently seeds synthetic demo runs (`python -m oasis.demo`), and starts FastAPI. Set `OASIS_SEED_DEMO=0` to disable demo seeding when working on a study database.
+On first boot the `api` container applies SQLite migrations (`python -m oasis.db migrate`), idempotently seeds synthetic demo runs into `./data/demo.db` (`python -m oasis.demo`, leaving any frozen `./data/oasis.db` untouched), and starts FastAPI. Set `OASIS_SEED_DEMO=0 OASIS_DB_PATH=/app/data/oasis.db` to target a study database instead.
 
 ### Local Python (no Docker)
 ```bash
