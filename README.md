@@ -4,13 +4,47 @@ Framework-agnostic supervisory layer over LangGraph / AutoGen: complexity-based
 team sizing, runtime budget enforcement, mid-run agent replacement — studying
 whether the three interfere under a shared budget. Group A-9.
 
-## Offline demo
+## Offline demo (no API key required)
 
-Run the [synthetic support-triage demo](docs/TESTING.md#offline-supervisor-demo) to see the supervisor replace an agent, reconcile costs and save the final configuration without an API key.
+### Option A — Docker Compose (recommended)
+
+```bash
+docker compose up --build
+```
+
+No `.env` file or provider API key is required. On first start the `api` container:
+1. Applies SQLite migrations (`python -m oasis.db.migrate`) into `./data/oasis.db`.
+2. Idempotently seeds synthetic demo runs (`python -m oasis.demo`, `provenance_class="synthetic"`, never study-eligible) and a scrubbed JSONL cache in `./artifacts/llm_calls`.
+3. Waits for `GET /healthz` to pass before starting the dashboard.
+
+Open **http://localhost:5173** (API docs at **http://localhost:8000/docs**).
+Set `OASIS_SEED_DEMO=0` to disable automatic demo seeding.
+
+To **reset** the demo cleanly:
+```bash
+docker compose down
+rm -f data/oasis.db data/oasis.db-wal data/oasis.db-shm
+rm -f artifacts/llm_calls/oasis-offline-demo.*
+docker compose up
+```
+
+### Option B — Local Python (no Docker)
+
+Run the [synthetic support-triage demo](docs/TESTING.md#offline-supervisor-demo), or seed the local dashboard DB directly:
+```bash
+uv run --frozen python -m oasis.demo --db ./data/oasis.db --cache-dir ./artifacts/llm_calls
+uv run --frozen uvicorn oasis.api.app:app --reload --port 8000
+cd frontend && npm ci && npm run dev   # http://localhost:5173
+```
+
+Run the full offline rehearsal (120 primary + 120 zero-network replay + 75 oracle + 15 detection + 10 memory + 2 failed-retry cells):
+```bash
+uv run --frozen python -m oasis.eval.rehearsal --output-dir artifacts/rehearsal --arm-set factorial8
+```
 
 ## Setup (uv)
 
-Use uv 0.11.33 for this project. If your system has a different version, install the pinned release in a separate environment and activate it before running the commands below.
+Use `uv==0.11.33` for this project. If your system has a different version, install the pinned release in a separate environment and activate it before running the commands below.
 
 ```bash
 python -m venv ../oasis-uv
@@ -21,28 +55,20 @@ uv --version
 
 ```bash
 uv sync --frozen                          # installs from uv.lock
-uv run python -m spacy download en_core_web_sm
-uv run python -c "from sentence_transformers import SentenceTransformer as S; S('all-MiniLM-L6-v2')"
+uv run --frozen python tests/prepare_models.py
+uv run --frozen python -m oasis.db.migrate
 
-cp .env.example .env                      # add your API key
-uv run python -m oasis.db.migrate
-uv run python -m oasis.bench.ingest --all
-uv run uvicorn oasis.api.app:app --reload --port 8000
-
-cd frontend && npm ci && npm run dev      # :5173
+# Optional: copy .env.example to .env only when configuring live provider access.
+# See docs/PILOT_APPROVAL.md (offline-first; Gemini free-tier pilot planned for Step 54).
 ```
 
-Smoke check before any real spend:
-```bash
-uv run python -m oasis.bench.smoke --tasks 5 --arm full --mode live --max-cost 1.00
-```
-
-## Dev
+## Dev & Verification
 
 ```bash
-uv run ruff check .
-uv run mypy src/oasis
-uv run pytest tests/unit tests/contract tests/integration tests/invariant
+uv run --frozen ruff check .
+uv run --frozen mypy --strict src/oasis
+uv run --frozen pytest -q tests/unit tests/contract tests/integration tests/invariant
+cd frontend && npm ci && npm test && npm run build
 ```
 
 ## Docs
@@ -50,6 +76,7 @@ uv run pytest tests/unit tests/contract tests/integration tests/invariant
 `docs/` holds the nine spec documents (PRD, ARCHITECTURE, REQUIREMENTS,
 API_SPEC, DATABASE, DEVELOPMENT_PLAN, TESTING, DEPLOYMENT, DECISIONS) —
 these are the source of truth, not this README.
+See [docs/PILOT_APPROVAL.md](docs/PILOT_APPROVAL.md) for the Step 53 pilot gate and provider plan.
 
 ## Antigravity
 

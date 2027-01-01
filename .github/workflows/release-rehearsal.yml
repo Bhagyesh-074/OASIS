@@ -43,7 +43,7 @@ jobs:
       - name: Prepare NLP fixtures
         run: uv run --frozen python tests/prepare_models.py
 
-      - name: Run full offline rehearsal and invariant suite
+      - name: Run full offline rehearsal, demo seed, and invariant suite
         env:
           HF_HUB_OFFLINE: "1"
           HF_DATASETS_OFFLINE: "1"
@@ -52,7 +52,14 @@ jobs:
           ARM_SET: ${{ inputs.arm_set || 'factorial8' }}
         run: |
           uv run --frozen python -m oasis.eval.rehearsal --output-dir artifacts/rehearsal --arm-set "${ARM_SET}"
-          uv run --frozen python -m pytest -q --require-models tests/invariant/
+          uv run --frozen python -m oasis.demo --db artifacts/demo/oasis.db --cache-dir artifacts/demo/llm_calls --manifest-out artifacts/demo/demo_summary.json
+          uv run --frozen python -m oasis.demo --db artifacts/demo/oasis.db --cache-dir artifacts/demo/llm_calls
+          docker compose config --quiet
+          uv run --frozen python -m pytest -q --require-models tests/unit/test_packaging.py tests/invariant/
+
+      - name: Build offline Docker images (no provider keys)
+        run: |
+          docker compose build
 
       - name: Upload rehearsal artifact bundle
         uses: actions/upload-artifact@v4
