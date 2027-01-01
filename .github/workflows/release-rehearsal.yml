@@ -1,0 +1,61 @@
+name: OASIS Release Rehearsal (Offline)
+
+on:
+  workflow_dispatch:
+    inputs:
+      arm_set:
+        description: "Primary matrix arm set to rehearse"
+        type: choice
+        default: factorial8
+        options:
+          - factorial8
+          - langgraph10
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  offline-rehearsal:
+    name: Full Offline Rehearsal (No Provider Access)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v3
+        with:
+          version: "0.11.33"
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv python install 3.11
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Cache pinned MiniLM fixture
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface/hub/models--sentence-transformers--all-MiniLM-L6-v2
+          key: minilm-${{ hashFiles('src/oasis/rtpm/embedder.py') }}
+
+      - name: Prepare NLP fixtures
+        run: uv run --frozen python tests/prepare_models.py
+
+      - name: Run full offline rehearsal and invariant suite
+        env:
+          HF_HUB_OFFLINE: "1"
+          HF_DATASETS_OFFLINE: "1"
+          TRANSFORMERS_OFFLINE: "1"
+          LITELLM_LOCAL_MODEL_COST_MAP: "True"
+          ARM_SET: ${{ inputs.arm_set || 'factorial8' }}
+        run: |
+          uv run --frozen python -m oasis.eval.rehearsal --output-dir artifacts/rehearsal --arm-set "${ARM_SET}"
+          uv run --frozen python -m pytest -q --require-models tests/invariant/
+
+      - name: Upload rehearsal artifact bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: oasis-offline-rehearsal
+          path: artifacts/rehearsal/

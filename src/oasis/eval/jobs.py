@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -459,12 +459,19 @@ async def run_job(
     injection: InjectionPlan | None = None,
     progress_path: Path | None = None,
     cancel_event: asyncio.Event | None = None,
+    replay_source_runs: Mapping[CellKey, str] | None = None,
 ) -> JobLedger:
     """Execute or safely resume a matrix, detection, or memory job."""
     from oasis.bench.population import evaluation_tasks
     from oasis.eval.runner import load_budget_profile
     from oasis.gateway.live import LiveSettings
 
+    if replay_source_runs is not None:
+        if runner.mode != "replay":
+            raise ValueError("replay_source_runs is only valid in replay mode")
+        for src_id in replay_source_runs.values():
+            if not isinstance(src_id, str) or not src_id.strip():
+                raise ValueError("replay_source_runs values must be non-blank run IDs")
     if runner.mode == "live" and runner.fake_llm is None:
         LiveSettings.load()
     task_list = list(tasks)
@@ -573,6 +580,11 @@ async def run_job(
                         run_id=run_id,
                         retry_of_run_id=retry_of,
                         replay_session_id=replay_session_id,
+                        replay_source_run_id=(
+                            replay_source_runs.get(cell.key)
+                            if replay_source_runs is not None
+                            else None
+                        ),
                         estimator=spec.estimator,
                         memory_scope=_memory_scope(cell),
                         study=True,
