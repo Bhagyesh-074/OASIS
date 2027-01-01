@@ -109,13 +109,10 @@ def get_health() -> HealthResponse:
 @router.get("/v1/version", response_model=VersionResponse)
 def get_version() -> VersionResponse:
     """Git commit, config hashes, and pinned model strings (NFR-4, NFR-5)."""
-    config_files = {
-        "complexity.yaml": CONFIG_DIR / "complexity.yaml",
-        "budget_profiles.yaml": CONFIG_DIR / "budget_profiles.yaml",
-        "rubric_r3.yaml": CONFIG_DIR / "rubric_r3.yaml",
-        "templates.yaml": CONFIG_DIR / "templates.yaml",
+    config_hashes = {
+        path.relative_to(CONFIG_DIR).as_posix(): _hash_file(path)
+        for path in sorted(CONFIG_DIR.rglob("*.yaml"))
     }
-    config_hashes = {name: _hash_file(path) for name, path in config_files.items()}
 
     pinned_models = {
         "default": os.environ.get("OASIS_MODEL_DEFAULT", "gpt-4o-mini-2024-07-18"),
@@ -217,15 +214,25 @@ def get_templates() -> list[TemplateItem]:
 
     content = yaml.safe_load(tpl_file.read_text(encoding="utf-8"))
     templates_dict: dict[str, Any] = content.get("templates", {})
+    observed_costs = Database().template_mean_costs()
 
     items: list[TemplateItem] = []
     for tpl_id, tpl_info in templates_dict.items():
+        prompt = tpl_info.get("system_prompt")
+        prompt_hash = (
+            hashlib.sha256(str(prompt).encode("utf-8")).hexdigest()
+            if prompt is not None and str(prompt)
+            else ""
+        )
         items.append(
             TemplateItem(
                 template_id=tpl_id,
                 model=tpl_info.get("model", "gpt-4o-mini-2024-07-18"),
                 temperature=tpl_info.get("temperature", 0.2),
-                mean_historical_cost=0.001,
+                system_prompt_hash=prompt_hash,
+                mean_historical_cost=(
+                    round(observed_costs[tpl_id], 6) if tpl_id in observed_costs else None
+                ),
             )
         )
     return items

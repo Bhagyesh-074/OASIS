@@ -383,3 +383,238 @@ class TestOpsAndBenchmarkContract:
         assert job["status"] == "failed"
         assert job["failed_runs"] == 1
         assert job["status_detail"] == "execution_error: RuntimeError"
+
+
+class TestStep49ServiceContracts:
+    """Negative/positive contracts, history, SSE reconnect, templates, and client credential safety."""
+
+    def test_budget_rejects_bool_zero_negative_and_extra(self, client: TestClient) -> None:
+        base_budget = {
+            "max_tokens": 10000,
+            "max_cost_usd": 0.1,
+            "max_wall_seconds": 60,
+            "max_calls": 10,
+        }
+        bad_budgets: list[dict[str, Any]] = [
+            {**base_budget, "max_tokens": True},
+            {**base_budget, "max_calls": False},
+            {**base_budget, "max_cost_usd": True},
+            {**base_budget, "max_cost_usd": -1.0},
+            {**base_budget, "max_wall_seconds": 0},
+            {**base_budget, "ram_gb": 16},
+        ]
+        for bad in bad_budgets:
+            resp = client.post(
+                "/v1/runs",
+                json={"statement": "Test task", "domain": "support_triage", "budget": bad},
+                headers=AUTH_HEADER,
+            )
+            assert resp.status_code == 422, f"Expected 422 for {bad}, got {resp.status_code}"
+            assert resp.json()["error"]["code"] == "validation_error"
+
+    def test_rejects_unsupported_framework_injection_mode_and_bad_seeds(self, client: TestClient) -> None:
+        budget = {"max_tokens": 10000, "max_cost_usd": 0.1, "max_wall_seconds": 60, "max_calls": 10}
+        # Unsupported adapter -> 422 adapter_unsupported
+        resp = client.post(
+            "/v1/runs",
+            json={"statement": "Run task", "domain": "support_triage", "budget": budget, "framework": "crewai"},
+            headers=AUTH_HEADER,
+        )
+        assert resp.status_code == 422
+        assert resp.json()["error"]["code"] == "adapter_unsupported"
+
+        # Unsupported mode -> 422 validation_error
+        resp = client.post(
+            "/v1/runs",
+            json={"statement": "Run task", "domain": "support_triage", "budget": budget, "mode": "fake"},
+            headers=AUTH_HEADER,
+        )
+        assert resp.status_code == 422
+        assert resp.json()["error"]["code"] == "validation_error"
+
+        # Unsupported injection on /v1/runs -> 422 validation_error
+        resp = client.post(
+            "/v1/runs",
+            json={
+                "statement": "Run task", "domain": "support_triage", "budget": budget,
+                "injection": {"enabled": True, "rate": 0.5, "types": ["topical_drift"]},
+            },
+            headers=AUTH_HEADER,
+        )
+        assert resp.status_code == 422
+        assert resp.json()["error"]["code"] == "validation_error"
+
+        # Blank statement & duplicate/bool seeds rejected.
+        assert client.post(
+            "/v1/estimate", json={"statement": "   ", "domain": "support_triage"}, headers=AUTH_HEADER,
+        ).status_code == 422
+        assert client.post(
+            "/v1/runs", json={"statement": "   ", "domain": "support_triage", "budget": budget}, headers=AUTH_HEADER,
+        ).status_code == 422
+        for bad_seeds in ([1, 1], [0], [True]):
+            resp = client.post(
+                "/v1/benchmark/jobs",
+                json={"name": "bad-seeds", "arms": ["vanilla_fixed"], "seeds": bad_seeds},
+                headers=AUTH_HEADER,
+            )
+            assert resp.status_code == 422
+
+    def test_history_endpoint_and_real_template_metadata(self, client: TestClient) -> None:
+        from oasis.db.models import AgentInstanceRecord, RunRecord, ScoreRecord
+
+        db = Database()
+        db.insert_task(TaskRecord(
+            task_id="hist-t1", domain="support_triage", source="authored",
+            statement="Classify outage.", split="eval",
+        ))
+        db.create_run(RunRecord(
+            run_id="hist-r1", task_id="hist-t1", arm="vanilla_fixed", seed=1,
+            framework="langgraph", mode="replay", status="completed",
+            total_cost_usd=0.04, total_tokens=100, quality_composite=0.8,
+            budget_json={"max_tokens": 1000, "max_cost_usd": 1.0, "max_wall_seconds": 60, "max_calls": 10},
+            started_at="2026-10-01T00:00:00Z",
+        ))
+        db.create_run(RunRecord(
+            run_id="hist-r2", task_id="hist-t1", arm="full", seed=2,
+            framework="langgraph", mode="replay", status="failed",
+            total_cost_usd=0.02, total_tokens=50,
+            budget_json={"max_tokens": 1000, "max_cost_usd": 1.0, "max_wall_seconds": 60, "max_calls": 10},
+            started_at="2026-10-02T00:00:00Z",
+        ))
+        db.insert_agent_instance(AgentInstanceRecord(
+            agent_id="ag-1", run_id="hist-r1", role="generalist", template_id="fast_cheap",
+            model="gpt-4o-mini-2024-07-18", temperature=0.2, active_from_step=1,
+        ))
+        from oasis.db.models import AgentOutputRecord
+
+        db.insert_agent_output(AgentOutputRecord(
+            output_id="out-1", run_id="hist-r1", agent_id="ag-1", step=1,
+            content="done", content_sha="a" * 64, prompt_sha="b" * 64,
+        ))
+        db.insert_score(ScoreRecord(
+            score_id="sc-1", output_id="out-1", layer="l3_verifier",
+            composite=0.9, rubric_version="code-v1",
+        ))
+
+        hist = client.get("/v1/runs", headers=AUTH_HEADER)
+        assert hist.status_code == 200
+        rows = hist.json()
+        assert [r["run_id"] for r in rows] == ["hist-r2", "hist-r1"]
+        # Fabricated final_output_ref and hardcoded judge metadata are gone.
+        assert rows[0]["final_output_ref"] is None
+        assert rows[0]["quality"]["judge_model"] is None
+        assert rows[0]["quality"]["rubric_version"] is None
+        assert rows[1]["final_output_ref"] is None
+        assert rows[1]["quality"]["l3_verifier"] == 0.9
+        assert rows[1]["quality"]["l2_judge"] is None
+
+        # Filtering works and invalid status returns 422.
+        only_ok = client.get("/v1/runs?status=completed&arm=vanilla_fixed", headers=AUTH_HEADER).json()
+        assert [r["run_id"] for r in only_ok] == ["hist-r1"]
+        assert client.get("/v1/runs?status=bogus", headers=AUTH_HEADER).status_code == 422
+
+        # Templates return real SHA-256 prompt hashes and DB-derived mean costs (None when unused).
+        tpls = {t["template_id"]: t for t in client.get("/v1/templates", headers=AUTH_HEADER).json()}
+        assert len(tpls["fast_cheap"]["system_prompt_hash"]) == 64
+        assert tpls["fast_cheap"]["mean_historical_cost"] == 0.04
+        assert tpls["accurate_slow"]["mean_historical_cost"] is None
+
+        # Version hashes every YAML under config/.
+        ver = client.get("/v1/version", headers=AUTH_HEADER).json()
+        assert "config/detection.yaml" in ver["config_hashes"] or "detection.yaml" in ver["config_hashes"]
+
+        # Memory search returns empty list without run_id, 404 on unknown run_id; DELETE resets memory.
+        assert client.get("/v1/memory/search?statement=hello", headers=AUTH_HEADER).json() == []
+        assert client.get(
+            "/v1/memory/search?run_id=missing&statement=hello", headers=AUTH_HEADER,
+        ).status_code == 404
+        assert client.delete("/v1/memory", headers=AUTH_HEADER).json() == {"deleted": 0}
+
+    def test_live_mode_without_provider_settings_returns_503(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+        budget = {"max_tokens": 10000, "max_cost_usd": 0.1, "max_wall_seconds": 60, "max_calls": 10}
+        resp = client.post(
+            "/v1/runs",
+            json={"statement": "Live task", "domain": "support_triage", "budget": budget, "mode": "live"},
+            headers=AUTH_HEADER,
+        )
+        assert resp.status_code == 503
+        assert resp.json()["error"]["code"] == "live_configuration_required"
+        plan_crew = client.post(
+            "/v1/plan",
+            json={"statement": "Plan task", "domain": "support_triage", "budget": budget, "framework": "crewai"},
+            headers=AUTH_HEADER,
+        )
+        assert plan_crew.status_code == 422
+        assert plan_crew.json()["error"]["code"] == "adapter_unsupported"
+
+    def test_sse_ordering_ids_terminal_and_recovered_job_failure_status(self, client: TestClient) -> None:
+        from oasis.db.models import (
+            AgentInstanceRecord,
+            AgentOutputRecord,
+            BudgetEventRecord,
+            ReplacementEventRecord,
+            RunRecord,
+            ScoreRecord,
+        )
+
+        db = Database()
+        db.insert_task(TaskRecord(
+            task_id="sse-t1", domain="support_triage", source="authored",
+            statement="Check SSE ordering.", split="eval",
+        ))
+        db.create_run(RunRecord(
+            run_id="sse-r1", task_id="sse-t1", job_id="rec-job", arm="full", seed=1,
+            framework="langgraph", mode="replay", status="failed",
+            budget_json={"max_tokens": 1000, "max_cost_usd": 1.0, "max_wall_seconds": 60, "max_calls": 10},
+            started_at="2026-10-03T00:00:00Z",
+        ))
+        db.insert_agent_instance(AgentInstanceRecord(
+            agent_id="sse-a1", run_id="sse-r1", role="generalist", template_id="fast_cheap",
+            model="gpt-4o-mini-2024-07-18", temperature=0.2, active_from_step=1,
+        ))
+        db.insert_agent_output(AgentOutputRecord(
+            output_id="sse-o1", run_id="sse-r1", agent_id="sse-a1", step=1,
+            content="out", content_sha="c" * 64, prompt_sha="d" * 64,
+        ))
+        db.insert_budget_event(BudgetEventRecord(
+            event_id="be-1", run_id="sse-r1", step=1, dimension="tokens",
+            action="allow", projected=10.0, remaining=990.0,
+            justification="Within budget.", created_at="2026-10-03T00:00:01Z",
+        ))
+        db.insert_score(ScoreRecord(
+            score_id="ss-1", output_id="sse-o1", layer="l1_embed", composite=0.4,
+        ))
+        db.insert_replacement_event(ReplacementEventRecord(
+            event_id="re-1", run_id="sse-r1", output_id="sse-o1", step=1,
+            out_agent_id="sse-a1", outcome="denied_budget", template_id="accurate_slow",
+            trigger_dimension="composite", handoff_tokens=500, justification="Budget exhausted.",
+        ))
+
+        resp = client.get("/v1/runs/sse-r1/events", headers=AUTH_HEADER)
+        assert resp.status_code == 200
+        body = resp.text
+        assert "event: budget_event\n" in body and "id: budget:be-1" in body
+        assert "event: score_computed\n" in body and "id: score:ss-1" in body
+        assert "event: replacement_denied\n" in body and "id: replacement:re-1:denied_budget:" in body
+        assert "event: run_completed\n" in body and "id: run:sse-r1:completed:failed" in body
+
+        # Recovered benchmark job with a failed run reports failed (not completed).
+        job = client.get("/v1/benchmark/jobs/rec-job", headers=AUTH_HEADER).json()
+        assert job["status"] == "failed"
+        assert job["failed_runs"] == 1
+
+    def test_frontend_client_contains_no_provider_credentials(self) -> None:
+        from oasis.gateway.jsonl_sink import scan_secrets
+
+        frontend_src = Path(__file__).resolve().parents[3] / "frontend" / "src"
+        assert frontend_src.exists()
+        assert scan_secrets(frontend_src) == []
+        for path in frontend_src.rglob("*"):
+            if not path.is_file():
+                continue
+            text = path.read_text(encoding="utf-8", errors="ignore")
+            for forbidden in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GOOGLE_API_KEY", "HF_TOKEN"):
+                assert forbidden not in text, f"Forbidden provider credential ref {forbidden} in {path}"

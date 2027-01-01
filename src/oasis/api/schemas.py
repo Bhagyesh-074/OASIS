@@ -10,6 +10,7 @@ Conventions:
 from __future__ import annotations
 
 import datetime
+import math
 from typing import Any, Literal
 
 import ulid
@@ -51,9 +52,23 @@ class BudgetModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     max_tokens: int = Field(gt=0, description="Max total tokens")
-    max_cost_usd: float = Field(gt=0.0, description="Max dollar cost")
-    max_wall_seconds: float = Field(gt=0.0, description="Max wall-clock seconds")
+    max_cost_usd: float = Field(gt=0.0, allow_inf_nan=False, description="Max dollar cost")
+    max_wall_seconds: float = Field(gt=0.0, allow_inf_nan=False, description="Max wall-clock seconds")
     max_calls: int = Field(gt=0, description="Max provider calls")
+
+    @field_validator("max_tokens", "max_calls", mode="before")
+    @classmethod
+    def reject_bool_and_non_int(cls, value: object) -> int:
+        if type(value) is not int or value <= 0:
+            raise ValueError(f"Expected a positive integer, got {value!r}")
+        return value
+
+    @field_validator("max_cost_usd", "max_wall_seconds", mode="before")
+    @classmethod
+    def reject_bool_and_non_finite_float(cls, value: object) -> float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0.0:
+            raise ValueError(f"Expected a finite positive number, got {value!r}")
+        return float(value)
 
 
 class RoleConfigModel(BaseModel):
@@ -98,6 +113,13 @@ class EstimateRequest(BaseModel):
     ]
     estimator: Literal["heuristic", "llm_planner"] = "heuristic"
 
+    @field_validator("statement")
+    @classmethod
+    def statement_not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("statement must not be blank")
+        return value
+
 
 class EstimateResponse(BaseModel):
     """Response from complexity estimation (POST /v1/estimate)."""
@@ -127,6 +149,13 @@ class PlanRequest(BaseModel):
     memory_run_id: str | None = None
     framework: Literal["langgraph", "autogen", "crewai"] = "langgraph"
     pareto: bool = False
+
+    @field_validator("statement")
+    @classmethod
+    def plan_statement_not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("statement must not be blank")
+        return value
 
 
 class MemoryHitModel(BaseModel):
@@ -235,13 +264,34 @@ class RunCreateRequest(BaseModel):
             raise ValueError("Memory lookup requires the tce_rbe or full arm")
         return value
 
+    @field_validator("statement", "task_id")
+    @classmethod
+    def optional_text_not_blank(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("Field must not be blank")
+        return value
+
+    @field_validator("seed", mode="before")
+    @classmethod
+    def validate_seed(cls, value: object) -> int:
+        if type(value) is not int or value < 1:
+            raise ValueError(f"seed must be a positive integer, got {value!r}")
+        return value
+
+    @field_validator("injection")
+    @classmethod
+    def reject_unsupported_injection(cls, value: InjectionConfigModel) -> InjectionConfigModel:
+        if value.enabled:
+            raise ValueError("Failure injection is not supported on /v1/runs; use the evaluation job runner")
+        return value
+
     @field_validator("arm")
     @classmethod
     def validate_arm(cls, v: str) -> str:
         if v not in VALID_ARMS:
             raise ValueError(f"Invalid arm: {v}. Must be one of {VALID_ARMS}")
         if v == "oracle":
-            raise ValueError("The oracle arm requires the unimplemented oracle sweep")
+            raise ValueError("The oracle arm must be executed through run_oracle_sweep")
         return v
 
 
@@ -280,8 +330,8 @@ class RunQualityModel(BaseModel):
     composite: float | None = None
     l3_verifier: float | None = None
     l2_judge: float | None = None
-    judge_model: str = "gpt-4o-mini-2024-07-18"
-    rubric_version: str = "r3"
+    judge_model: str | None = None
+    rubric_version: str | None = None
 
 
 class RunDetailResponse(BaseModel):
@@ -362,7 +412,7 @@ class TemplateItem(BaseModel):
     model: str
     temperature: float
     system_prompt_hash: str = ""
-    mean_historical_cost: float = 0.001
+    mean_historical_cost: float | None = None
 
 
 class BenchmarkJobRequest(BaseModel):
@@ -378,6 +428,25 @@ class BenchmarkJobRequest(BaseModel):
     budget_profile: Literal["tight", "moderate", "generous"] = "moderate"
     concurrency: int = Field(default=8, ge=1)
     mode: Literal["live", "replay"] = "replay"
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("name must not be blank")
+        return value
+
+    @field_validator("seeds", mode="before")
+    @classmethod
+    def validate_seeds(cls, value: object) -> list[int]:
+        if not isinstance(value, list) or not value:
+            raise ValueError("seeds must be a non-empty list of positive integers")
+        for item in value:
+            if type(item) is not int or item < 1:
+                raise ValueError(f"seeds must contain positive integers, got {item!r}")
+        if len(set(value)) != len(value):
+            raise ValueError("seeds must not contain duplicates")
+        return value
 
     @field_validator("arms")
     @classmethod
