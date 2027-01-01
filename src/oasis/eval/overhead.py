@@ -181,13 +181,15 @@ def decompose_overhead(
 
     for rec in accounting_log:
         purpose = str(rec.get("purpose", "productive"))
-        lat = float(rec.get("latency_ms", 0.0))
-        tok_in = int(rec.get("tokens_in", 0))
-        tok_out = int(rec.get("tokens_out", 0))
-        if not math.isfinite(lat) or lat < 0.0:
-            raise ValueError(f"Invalid call latency_ms: {lat!r}")
-        if tok_in < 0 or tok_out < 0:
-            raise ValueError("Call token counts must be non-negative")
+        raw_lat = rec.get("latency_ms", 0.0)
+        if isinstance(raw_lat, bool) or not isinstance(raw_lat, (int, float)) or not math.isfinite(raw_lat) or raw_lat < 0.0:
+            raise ValueError(f"Invalid call latency_ms: {raw_lat!r}")
+        lat = float(raw_lat)
+        raw_in = rec.get("tokens_in", 0)
+        raw_out = rec.get("tokens_out", 0)
+        if type(raw_in) is not int or type(raw_out) is not int or raw_in < 0 or raw_out < 0:
+            raise ValueError(f"Call token counts must be non-negative integers, got ({raw_in!r}, {raw_out!r})")
+        tok_in, tok_out = raw_in, raw_out
         call_tokens = tok_in + tok_out
         total_tokens += call_tokens
         if purpose == "supervision":
@@ -238,6 +240,9 @@ def summarise_samples(
     """Summarise raw repeat samples against NFR-1 with documented tolerance."""
     if not samples:
         raise ValueError("At least one overhead sample is required")
+    scenarios_seen = {s.scenario for s in samples}
+    if len(scenarios_seen) > 1:
+        raise ValueError(f"Cannot mix overhead scenarios in one summary: {sorted(scenarios_seen)}")
     if isinstance(limit_ms, bool) or not math.isfinite(limit_ms) or limit_ms <= 0.0:
         raise ValueError(f"limit_ms must be finite and positive, got {limit_ms!r}")
     if isinstance(tolerance_ms, bool) or not math.isfinite(tolerance_ms) or tolerance_ms < 0.0:
@@ -412,56 +417,63 @@ def _run_single_repeat(
         run_id=run_id,
     )
 
-    tracemalloc.start()
+    own_tracer = not tracemalloc.is_tracing()
+    if own_tracer:
+        tracemalloc.start()
+    else:
+        tracemalloc.reset_peak()
     t0_wall = time.perf_counter_ns()
     t0_cpu = time.process_time_ns()
 
-    est = estimate(statement, domain="support_triage", config=complexity_cfg, embedder=embedder, decision_log=log)
-    roles = roles_for_size(max(est.mvts, 4) if scenario == "worst_case_full" else est.mvts)
-    reducer = TeamReducer(decision_log=log)
-    reducer.reduce(roles, budget)
+    try:
+        est = estimate(statement, domain="support_triage", config=complexity_cfg, embedder=embedder, decision_log=log)
+        roles = roles_for_size(max(est.mvts, 4) if scenario == "worst_case_full" else est.mvts)
+        reducer = TeamReducer(decision_log=log)
+        reducer.reduce(roles, budget)
 
-    n_turns = 6 if scenario == "worst_case_full" else 2
-    window = RollingWindow(rtpm_cfg, log)
-    for step in range(1, n_turns + 1):
-        gw.call(
-            model="gpt-4o-mini-2024-07-18",
-            messages=[{"role": "user", "content": f"{statement} turn={step}"}],
-            agent_id="worker-1",
-        )
-        if scenario == "worst_case_full":
-            gw.call_supervision(
-                "judge",
+        n_turns = 6 if scenario == "worst_case_full" else 2
+        window = RollingWindow(rtpm_cfg, log)
+        for step in range(1, n_turns + 1):
+            gw.call(
                 model="gpt-4o-mini-2024-07-18",
-                messages=[{"role": "user", "content": f"Judge turn={step}"}],
-                trigger_id=f"out-{step}",
+                messages=[{"role": "user", "content": f"{statement} turn={step}"}],
+                agent_id="worker-1",
             )
-            flag = window.add("worker-1", 0.30, output_id=f"out-{step}")
-            if flag is not None:
-                choice = select_template(
-                    flag,
-                    role_slot="worker",
-                    already_used=set(),
-                    cfg=replacement_cfg,
-                    library=template_library,
-                    current_template_id="fast_cheap",
+            if scenario == "worst_case_full":
+                gw.call_supervision(
+                    "judge",
+                    model="gpt-4o-mini-2024-07-18",
+                    messages=[{"role": "user", "content": f"Judge turn={step}"}],
+                    trigger_id=f"out-{step}",
                 )
-                if choice is not None:
-                    default_handoff_estimator({
-                        "summary": f"Handoff to {choice.template_id}",
-                        "context": {"step": step},
-                    })
+                flag = window.add("worker-1", 0.30, output_id=f"out-{step}")
+                if flag is not None:
+                    choice = select_template(
+                        flag,
+                        role_slot="worker",
+                        already_used=set(),
+                        cfg=replacement_cfg,
+                        library=template_library,
+                        current_template_id="fast_cheap",
+                    )
+                    if choice is not None:
+                        default_handoff_estimator({
+                            "summary": f"Handoff to {choice.template_id}",
+                            "context": {"step": step},
+                        })
 
-    # Measure uncharged local bookkeeping explicitly (sealing log + reading final DB summary).
-    t0_book = time.perf_counter_ns()
-    log.seal()
-    _ = db.get_decisions(run_id)
-    bookkeeping_ms = (time.perf_counter_ns() - t0_book) / 1_000_000.0
+        # Measure uncharged local bookkeeping explicitly (sealing log + reading final DB summary).
+        t0_book = time.perf_counter_ns()
+        log.seal()
+        _ = db.get_decisions(run_id)
+        bookkeeping_ms = (time.perf_counter_ns() - t0_book) / 1_000_000.0
 
-    end_to_end_wall_ms = (time.perf_counter_ns() - t0_wall) / 1_000_000.0
-    cpu_time_ms = (time.process_time_ns() - t0_cpu) / 1_000_000.0
-    _, peak_memory_bytes = tracemalloc.get_traced_memory()
-    tracemalloc.stop()
+        end_to_end_wall_ms = (time.perf_counter_ns() - t0_wall) / 1_000_000.0
+        cpu_time_ms = (time.process_time_ns() - t0_cpu) / 1_000_000.0
+        _, peak_memory_bytes = tracemalloc.get_traced_memory()
+    finally:
+        if own_tracer:
+            tracemalloc.stop()
 
     return decompose_overhead(
         repeat=repeat,

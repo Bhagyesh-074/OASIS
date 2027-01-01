@@ -92,6 +92,28 @@ def test_decompose_overhead_separates_provider_judge_and_bookkeeping() -> None:
     assert sample.total_tokens == 600
     assert sample.supervision_share == pytest.approx(100 / 600, rel=1e-4)
 
+    # Rejects bool/float token counts and mixed scenarios.
+    with pytest.raises(ValueError, match="non-negative integers"):
+        decompose_overhead(
+            repeat=0, scenario="baseline",
+            accounting_log=[{"purpose": "productive", "latency_ms": 1.0, "tokens_in": True, "tokens_out": 0}],
+            end_to_end_wall_ms=1.0, bookkeeping_ms=0.0, cpu_time_ms=0.0, peak_memory_bytes=0,
+        )
+    with pytest.raises(ValueError, match="Invalid call latency_ms"):
+        decompose_overhead(
+            repeat=0, scenario="baseline",
+            accounting_log=[{"purpose": "productive", "latency_ms": True, "tokens_in": 1, "tokens_out": 0}],
+            end_to_end_wall_ms=1.0, bookkeeping_ms=0.0, cpu_time_ms=0.0, peak_memory_bytes=0,
+        )
+    from oasis.eval.overhead import summarise_samples
+
+    other = decompose_overhead(
+        repeat=1, scenario="baseline", accounting_log=[],
+        end_to_end_wall_ms=1.0, bookkeeping_ms=0.0, cpu_time_ms=0.0, peak_memory_bytes=0,
+    )
+    with pytest.raises(ValueError, match="Cannot mix overhead scenarios"):
+        summarise_samples([sample, other])
+
 
 def test_h6_token_share_enforces_live_only_and_zero_token_undefined() -> None:
     # Mixed provenance rejected.
