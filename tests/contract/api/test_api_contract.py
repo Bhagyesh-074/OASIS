@@ -609,12 +609,72 @@ class TestStep49ServiceContracts:
     def test_frontend_client_contains_no_provider_credentials(self) -> None:
         from oasis.gateway.jsonl_sink import scan_secrets
 
-        frontend_src = Path(__file__).resolve().parents[3] / "frontend" / "src"
+        frontend_dir = Path(__file__).resolve().parents[3] / "frontend"
+        frontend_src = frontend_dir / "src"
         assert frontend_src.exists()
         assert scan_secrets(frontend_src) == []
-        for path in frontend_src.rglob("*"):
+        targets = [*frontend_src.rglob("*"), *(p for p in frontend_dir.glob("*") if p.is_file())]
+        for path in targets:
             if not path.is_file():
                 continue
             text = path.read_text(encoding="utf-8", errors="ignore")
             for forbidden in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GOOGLE_API_KEY", "HF_TOKEN"):
                 assert forbidden not in text, f"Forbidden provider credential ref {forbidden} in {path}"
+
+    @pytest.mark.asyncio
+    async def test_live_sse_deduplicates_replayed_ids_and_cancel_reconciles_db(
+        self, client: TestClient,
+    ) -> None:
+        from oasis.api.routes_runs import broadcast_run_event, stream_run_events
+        from oasis.db.models import BudgetEventRecord, RunRecord
+
+        db = Database()
+        db.insert_task(TaskRecord(
+            task_id="live-sse-t1", domain="support_triage", source="authored",
+            statement="Reconnect test.", split="eval",
+        ))
+        db.create_run(RunRecord(
+            run_id="live-sse-r1", task_id="live-sse-t1", arm="single_agent", seed=1,
+            framework="langgraph", mode="replay", status="running",
+            budget_json={"max_tokens": 1000, "max_cost_usd": 1.0, "max_wall_seconds": 60, "max_calls": 10},
+            started_at="2026-10-04T00:00:00Z",
+        ))
+        db.insert_budget_event(BudgetEventRecord(
+            event_id="be-dup", run_id="live-sse-r1", step=1, dimension="tokens",
+            action="allow", projected=5.0, remaining=995.0,
+            justification="Initial check.", created_at="2026-10-04T00:00:01Z",
+        ))
+
+        response = await stream_run_events("live-sse-r1")
+        iterator = response.body_iterator
+        # First chunk is the replayed budget_event.
+        first = await iterator.__anext__()
+        first_text = first.decode() if isinstance(first, bytes) else first
+        assert "event: budget_event" in first_text and "id: budget:be-dup" in first_text
+
+        # Queue the exact same replayed event ID (must be deduplicated), a fresh score, and run_completed.
+        broadcast_run_event("live-sse-r1", "budget_event", {"event_id": "be-dup", "action": "allow"})
+        broadcast_run_event("live-sse-r1", "score_computed", {"score_id": "sc-live", "composite": 0.7})
+        broadcast_run_event("live-sse-r1", "run_completed", {"run_id": "live-sse-r1", "status": "cancelled"})
+
+        rest: list[str] = []
+        async for chunk in iterator:
+            rest.append(chunk.decode() if isinstance(chunk, bytes) else chunk)
+        combined = first_text + "".join(rest)
+        assert combined.count("id: budget:be-dup") == 1
+        assert "id: score:sc-live" in combined
+        assert "id: run:live-sse-r1:completed:cancelled" in combined
+
+        # Cancelling a queued run commits cancelled to DB and repeated cancel is idempotent.
+        db.create_run(RunRecord(
+            run_id="cancel-q1", task_id="live-sse-t1", arm="single_agent", seed=2,
+            framework="langgraph", mode="replay", status="queued",
+            budget_json={"max_tokens": 1000, "max_cost_usd": 1.0, "max_wall_seconds": 60, "max_calls": 10},
+        ))
+        c1 = client.post("/v1/runs/cancel-q1/cancel", headers=AUTH_HEADER)
+        c2 = client.post("/v1/runs/cancel-q1/cancel", headers=AUTH_HEADER)
+        assert c1.status_code == 200 and c1.json() == {"run_id": "cancel-q1", "status": "cancelled"}
+        assert c2.status_code == 200 and c2.json() == {"run_id": "cancel-q1", "status": "cancelled"}
+        stored = db.get_run("cancel-q1")
+        assert stored is not None and stored.status == "cancelled"
+        assert client.post("/v1/runs/does-not-exist/cancel", headers=AUTH_HEADER).status_code == 404
