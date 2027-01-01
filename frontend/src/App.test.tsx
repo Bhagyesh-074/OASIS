@@ -299,12 +299,16 @@ describe('OASIS React Dashboard (FR-25)', () => {
     // Empty history state shown initially.
     expect(await screen.findByText(/No runs recorded yet/)).toBeInTheDocument();
 
-    // Open New run form, validate empty statement error, then launch a run.
+    // Open New run form, verify custom accessible validation for blank statement and invalid budget.
     fireEvent.click(screen.getByRole('button', { name: /New run/i }));
     fireEvent.click(screen.getByRole('button', { name: /Start run/i }));
     expect(await screen.findByRole('alert')).toHaveTextContent(/Enter a task statement/i);
 
     fireEvent.change(screen.getByLabelText('Task statement'), { target: { value: 'Verify operator workflow' } });
+    fireEvent.change(screen.getByLabelText('Max tokens'), { target: { value: '0' } });
+    fireEvent.click(screen.getByRole('button', { name: /Start run/i }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/positive integers/i);
+    fireEvent.change(screen.getByLabelText('Max tokens'), { target: { value: '50000' } });
     fireEvent.click(screen.getByRole('button', { name: /Start run/i }));
 
     expect(await screen.findByText('Run overview')).toBeInTheDocument();
@@ -370,5 +374,56 @@ describe('OASIS React Dashboard (FR-25)', () => {
     fireEvent.click(await screen.findByRole('button', { name: /Stop run/i }));
     await waitFor(() => expect(screen.queryByRole('button', { name: /Stop run/i })).not.toBeInTheDocument());
     expect(screen.getAllByText('cancelled').length).toBeGreaterThan(0);
+  });
+
+  it('deduplicates replayed budget_event entries against authoritative DecisionLog call_id', async () => {
+    const dedupId = '01JDEDUP000000000000000001';
+    const dedupRun = { ...runResponse, run_id: dedupId };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith('/events')) {
+          return Promise.resolve(
+            new Response(
+              `event: budget_event\ndata: ${JSON.stringify({ event_id: 'be-1', call_id: 'call-99', action: 'allow', dimension: 'tokens', justification: 'Duplicate live admission.' })}\n\n`,
+            ),
+          );
+        }
+        if (url.includes('/v1/runs?')) {
+          return Promise.resolve(Response.json([dedupRun]));
+        }
+        if (url.includes('/decisions')) {
+          return Promise.resolve(
+            Response.json({
+              decisions: [
+                {
+                  decision_id: 'dec-auth-1',
+                  component: 'RBE',
+                  decision: 'admit_productive',
+                  inputs: { call_id: 'call-99' },
+                  justification: 'Authoritative admission log.',
+                  ts: '2026-01-01T00:00:00Z',
+                },
+              ],
+            }),
+          );
+        }
+        if (url.includes(`/v1/runs/${dedupId}`)) {
+          return Promise.resolve(Response.json(dedupRun));
+        }
+        if (url.includes('/v1/spend')) {
+          return Promise.resolve(Response.json({
+            cumulative_spend_usd: 0, ceiling_usd: 100, kill_multiplier: 1.2, kill_ceiling_usd: 120, ceiling_exceeded: false,
+          }));
+        }
+        return Promise.reject(new Error(`Unexpected fetch: ${url}`));
+      }),
+    );
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Open' }));
+    expect(await screen.findByText('Authoritative admission log.')).toBeInTheDocument();
+    expect(screen.queryByText('Duplicate live admission.')).not.toBeInTheDocument();
   });
 });

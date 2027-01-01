@@ -159,6 +159,7 @@ export const RunHistory: React.FC<RunHistoryProps> = ({
       {formOpen && (
         <form
           id={formId}
+          noValidate
           onSubmit={(e) => void handleSubmit(e)}
           className="mt-4 grid gap-3 rounded-xl border border-sky-300/15 bg-slate-950/50 p-4"
         >

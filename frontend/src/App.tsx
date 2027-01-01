@@ -142,18 +142,27 @@ export const App: React.FC = () => {
         setIsLiveConnected(true);
         if (type === 'budget_event') {
           const id = data.event_id || `dec_${Date.now()}`;
-          setDecisions((previous) => [
-            {
-              decision_id: id,
-              run_id: currentRunId,
-              component: 'rbe',
-              decision: `Budget Action: ${data.action ?? 'unknown'} (${data.dimension ?? 'unknown'})`,
-              inputs: data,
-              justification: data.justification || 'Budget event recorded.',
-              ts: new Date().toISOString(),
-            },
-            ...previous.filter((item) => item.decision_id !== id),
-          ]);
+          const callId = (data as Record<string, unknown>).call_id;
+          setDecisions((previous) => {
+            if (
+              callId &&
+              previous.some((item) => item.inputs && item.inputs.call_id === callId)
+            ) {
+              return previous;
+            }
+            return [
+              {
+                decision_id: id,
+                run_id: currentRunId,
+                component: 'rbe',
+                decision: `Budget Action: ${data.action ?? 'unknown'} (${data.dimension ?? 'unknown'})`,
+                inputs: data,
+                justification: data.justification || 'Budget event recorded.',
+                ts: new Date().toISOString(),
+              },
+              ...previous.filter((item) => item.decision_id !== id),
+            ];
+          });
         } else if (type === 'replacement' || type === 'replacement_denied') {
           if (!data.event_id || !data.outcome || data.run_id !== currentRunId) return;
           const event = data as ReplacementEvent;
