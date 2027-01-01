@@ -219,8 +219,11 @@ def _reconcile_summaries(
             "cost_usd",
             "tokens",
             "supervision_share",
+            "compliance_rate",
             "replacements",
             "replacements_denied",
+            "replacements_denied_other",
+            "replacement_suppression_rate",
         ):
             if rec_arm[field] != rep_arm[field]:
                 raise AssertionError(
@@ -238,14 +241,22 @@ def _reconcile_summaries(
 
 
 def repeat_commands(output_dir: Path, *, arm_set: ArmSet) -> dict[str, str]:
-    """Return exact reproducible CLI commands for every rehearsal job."""
+    """Return accurate, runnable commands to repeat each rehearsal job and invariant check."""
     out = str(output_dir)
-    arms_flag = " ".join(arms_for_set(arm_set))
     return {
         "full_rehearsal": f"python -m oasis.eval.rehearsal --output-dir {out} --arm-set {arm_set}",
-        "primary_matrix_cli": (
-            f"python -m oasis.eval reproduce --job-id rehearsal-matrix-{arm_set} "
-            f"--mode replay --output-dir {out} --arms {arms_flag} --max-tasks 5"
+        "matrix_and_replay": (
+            "pytest -q tests/integration/eval/test_offline_rehearsal.py"
+        ),
+        "oracle_job": "pytest -q tests/integration/eval/test_oracle_runner.py",
+        "detection_job": "pytest -q tests/integration/eval/test_blinded_detection.py",
+        "memory_job": (
+            "pytest -q tests/integration/eval/test_resumable_jobs.py"
+            "::test_memory_job_h5_shuffled_isolated_sessions_and_safe_resume"
+        ),
+        "retry_job": (
+            "pytest -q tests/integration/eval/test_resumable_jobs.py"
+            "::test_ledger_tracks_succeeded_halted_failed_pending_and_retried"
         ),
         "invariant_suite": "pytest -q tests/invariant/",
         "replay_purity": "pytest -q tests/invariant/eval/test_replay_purity.py",
@@ -320,10 +331,10 @@ async def run_offline_rehearsal(
             candidate = Path(f"{db_p}{suffix}")
             if candidate.exists():
                 candidate.unlink()
-    for stale_cache in cache_dir.rglob("*.jsonl"):
-        stale_cache.unlink()
-    for stale_sidecar in cache_dir.rglob("*.json"):
-        stale_sidecar.unlink()
+    for base_dir in (cache_dir, cache_dir / "replay"):
+        if base_dir.exists():
+            for stale_file in (*base_dir.glob("rehearsal-*.jsonl"), *base_dir.glob("rehearsal-*.json")):
+                stale_file.unlink()
 
     apply_migrations(record_db_path)
     apply_migrations(replay_db_path)
@@ -475,6 +486,8 @@ async def run_offline_rehearsal(
         raise AssertionError(
             f"Oracle sweep produced {len(oracle_runs)} runs, expected {expected_oracle}"
         )
+    if any(r.status != "completed" or r.quality_composite is None for r in oracle_runs):
+        raise AssertionError("Oracle sweep contains incomplete or unscored runs")
     oracle_invariants = _verify_run_invariants(
         record_db, job_id=oracle_sweep_id, expected_provenance="synthetic",
     )
@@ -534,6 +547,16 @@ async def run_offline_rehearsal(
     )
     det_obs = observations_from_db(record_db, job_id=detection_job_id)
     det_report = build_denominator_report(det_obs)
+    if (
+        len(det_report.overall_by_stratum) != 3
+        or len(det_report.cells) != 54
+        or sum(cell.n_injections for cell in det_report.cells.values()) != len(det_obs)
+    ):
+        raise AssertionError(
+            f"Detection report structure mismatch: strata={len(det_report.overall_by_stratum)}, "
+            f"cells={len(det_report.cells)}, sum_n={sum(c.n_injections for c in det_report.cells.values())}, "
+            f"obs={len(det_obs)}"
+        )
     export_denominator_report(
         output_dir / "detection_report.json",
         det_report,
@@ -574,6 +597,15 @@ async def run_offline_rehearsal(
     mem_invariants = _verify_run_invariants(
         record_db, job_id=memory_job_id, expected_provenance="synthetic",
     )
+    expected_h5_order = h5_task_order(tids, seed_tuple[0])
+    mem_runs = record_db.list_runs(job_id=memory_job_id)
+    mem_sessions = {(r.memory_scope.condition, r.memory_scope.session_id) for r in mem_runs if r.memory_scope}
+    if len(mem_sessions) != 2 or {cond for cond, _ in mem_sessions} != {"cold", "warm"}:
+        raise AssertionError(f"Memory rehearsal sessions not isolated: {sorted(mem_sessions)}")
+    for r in mem_runs:
+        sc = r.memory_scope
+        if sc is None or sc.task_order != expected_h5_order or sc.task_order[sc.position] != r.task_id:
+            raise AssertionError(f"Memory run {r.run_id} violated H5 task order/position")
 
     # 7. Failed retry path (one transient failure recovered on retry, one permanent failure).
     from oasis.eval.condition_audit import audit_condition as original_audit
@@ -614,6 +646,18 @@ async def run_offline_rehearsal(
             f"Retry rehearsal unexpected outcome: retried={retry_ledger.retried}, "
             f"succeeded={len(retry_ledger.succeeded)}, failed={len(retry_ledger.failed)}"
         )
+    t1_attempts = [a for a in retry_ledger.attempts if a.cell_key[0] == retry_tasks[0].task_id]
+    t2_attempts = [a for a in retry_ledger.attempts if a.cell_key[0] == retry_tasks[1].task_id]
+    if (
+        [a.status for a in t1_attempts] != ["failed", "completed"]
+        or t1_attempts[1].retry_of_run_id != t1_attempts[0].run_id
+        or [a.status for a in t2_attempts] != ["failed", "failed"]
+        or t2_attempts[1].retry_of_run_id != t2_attempts[0].run_id
+    ):
+        raise AssertionError("Retry attempt linkage or status sequence mismatch")
+    retry_invariants = _verify_run_invariants(
+        record_db, job_id=retry_job_id, expected_provenance="synthetic",
+    )
 
     # 8. Secret scan across all recorded/replayed JSONL files.
     secret_findings: list[dict[str, Any]] = []
@@ -656,6 +700,7 @@ async def run_offline_rehearsal(
             "oracle": oracle_invariants,
             "detection": det_invariants,
             "memory": mem_invariants,
+            "retry": retry_invariants,
         },
         "secret_findings": 0,
         "repeat_commands": repeat_commands(output_dir, arm_set=arm_set),

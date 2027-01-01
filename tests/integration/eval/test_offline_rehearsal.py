@@ -56,11 +56,21 @@ async def test_offline_rehearsal_pipeline_all_paths_and_ambiguous_replay(tmp_pat
         "attempts": 4,
     }
     assert summary["secret_findings"] == 0
-    assert set(summary["invariants"]) == {"matrix", "replay", "oracle", "detection", "memory"}
-    assert "--arms" in summary["repeat_commands"]["primary_matrix_cli"]
+    assert set(summary["invariants"]) == {
+        "matrix",
+        "replay",
+        "oracle",
+        "detection",
+        "memory",
+        "retry",
+    }
     assert set(summary["repeat_commands"]) == {
         "full_rehearsal",
-        "primary_matrix_cli",
+        "matrix_and_replay",
+        "oracle_job",
+        "detection_job",
+        "memory_job",
+        "retry_job",
         "invariant_suite",
         "replay_purity",
     }
