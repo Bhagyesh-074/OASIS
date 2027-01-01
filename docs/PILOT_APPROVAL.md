@@ -27,9 +27,8 @@
 ## 2. Planned Provider & Model Pinning (`src/oasis/gateway/live.py`, NFR-5)
 
 - **Planned provider:** Google Gemini API via `GEMINI_API_KEY` (free tier selected by owner; `num_retries=0`, plain-text messages only, `tool_schema` disabled, aliases prohibited).
-- **Current code gap (must be closed before Step 54 live calls):**
-  - `src/oasis/gateway/live.py` currently accepts **only** `OASIS_LLM_PROVIDER=openai` (`OPENAI_API_KEY` and pinned `gpt-4o-*` IDs).
-  - Before Step 54, add fail-closed Gemini support to `src/oasis/gateway/live.py` (with unit/contract tests using `FakeLLM`/mocks) and pin exact non-aliased Gemini model identifiers (`OASIS_MODEL_DEFAULT`, `CHEAP`, `JUDGE`, `STRONG`) supported on the owner's account.
+- **Gateway support status:** `src/oasis/gateway/live.py` now supports both `OASIS_LLM_PROVIDER=openai` (`OPENAI_API_KEY`, pinned `gpt-4o-*`) and fail-closed `OASIS_LLM_PROVIDER=gemini` (`GEMINI_API_KEY`, pinned `gemini/` model IDs only, `num_retries=0`, `tool_schema` disabled).
+- **Remaining before Step 54 live calls:** Pin exact non-aliased Gemini model identifiers (`OASIS_MODEL_DEFAULT`, `CHEAP`, `JUDGE`, `STRONG`) currently active on the owner's Google AI Studio account (note: unpinned `gemini-2.5-flash` is deprecated/auto-routed and rejected by `is_pinned_model`).
 - **Note on free-tier data terms:** Verify Google AI Studio / Gemini API free-tier data-retention and training terms before sending any task prompts, and confirm no sensitive or private content is included.
 
 ## 3. Spend Caps, Free-Tier Quotas & Cost Controls
