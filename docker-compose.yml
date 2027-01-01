@@ -9,8 +9,8 @@ services:
     environment:
       OASIS_MODE: ${OASIS_MODE:-replay}
       OASIS_API_KEY: ${OASIS_API_KEY:-dev-local-key}
-      OASIS_DB_PATH: /app/data/oasis.db
-      OASIS_CACHE_DIR: /app/artifacts/llm_calls
+      OASIS_DB_PATH: ${OASIS_DB_PATH:-/app/data/demo.db}
+      OASIS_CACHE_DIR: ${OASIS_CACHE_DIR:-/app/artifacts/llm_calls}
       OASIS_SEED_DEMO: ${OASIS_SEED_DEMO:-1}
       HF_HUB_OFFLINE: "1"
       HF_DATASETS_OFFLINE: "1"
@@ -23,8 +23,8 @@ services:
       - sh
       - -c
       - >-
-        python -m oasis.db.migrate &&
-        if [ "$$OASIS_SEED_DEMO" = "1" ]; then python -m oasis.demo --db /app/data/oasis.db --cache-dir /app/artifacts/llm_calls; fi &&
+        python -m oasis.db migrate &&
+        if [ "$$OASIS_SEED_DEMO" = "1" ]; then python -m oasis.demo --db "$$OASIS_DB_PATH" --cache-dir "$$OASIS_CACHE_DIR"; fi &&
         exec uvicorn oasis.api.app:app --host 0.0.0.0 --port 8000
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=4)"]

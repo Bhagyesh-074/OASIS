@@ -13,17 +13,17 @@ docker compose up --build
 ```
 
 No `.env` file or provider API key is required. On first start the `api` container:
-1. Applies SQLite migrations (`python -m oasis.db.migrate`) into `./data/oasis.db`.
+1. Applies SQLite migrations (`python -m oasis.db migrate`) into `./data/demo.db` (keeping any frozen study DB at `./data/oasis.db` untouched).
 2. Idempotently seeds synthetic demo runs (`python -m oasis.demo`, `provenance_class="synthetic"`, never study-eligible) and a scrubbed JSONL cache in `./artifacts/llm_calls`.
 3. Waits for `GET /healthz` to pass before starting the dashboard.
 
 Open **http://localhost:5173** (API docs at **http://localhost:8000/docs**).
-Set `OASIS_SEED_DEMO=0` to disable automatic demo seeding.
+Set `OASIS_SEED_DEMO=0` (and `OASIS_DB_PATH=/app/data/oasis.db`) to use a real study database.
 
 To **reset** the demo cleanly:
 ```bash
 docker compose down
-rm -f data/oasis.db data/oasis.db-wal data/oasis.db-shm
+rm -f data/demo.db data/demo.db-wal data/demo.db-shm
 rm -f artifacts/llm_calls/oasis-offline-demo.*
 docker compose up
 ```
@@ -76,6 +76,7 @@ cd frontend && npm ci && npm test && npm run build
 `docs/` holds the nine spec documents (PRD, ARCHITECTURE, REQUIREMENTS,
 API_SPEC, DATABASE, DEVELOPMENT_PLAN, TESTING, DEPLOYMENT, DECISIONS) —
 these are the source of truth, not this README.
+See [docs/DEMO_GUIDE.md](docs/DEMO_GUIDE.md) for the Step 64 operator workflows, recovery, and troubleshooting guide.
 See [docs/PILOT_APPROVAL.md](docs/PILOT_APPROVAL.md) for the Step 53 pilot gate and provider plan.
 
 ## Antigravity

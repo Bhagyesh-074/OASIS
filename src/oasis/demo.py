@@ -72,6 +72,15 @@ async def seed_offline_demo(
     cache_dir.mkdir(parents=True, exist_ok=True)
     apply_migrations(db_path)
     db = Database(db_path)
+    from oasis.bench.population import frozen_manifest
+
+    approved_ids = {entry.task_id for entry in frozen_manifest().tasks}
+    stored_ids = {row.task_id for row in db.list_tasks()}
+    if stored_ids & approved_ids:
+        raise RuntimeError(
+            f"Refusing to seed synthetic demo tasks into {db_path}: "
+            "database contains the frozen benchmark population. Use a dedicated demo DB (e.g. ./data/demo.db)."
+        )
     tasks = demo_tasks()
     for task in tasks:
         if db.get_task(task.task_id) is None:
