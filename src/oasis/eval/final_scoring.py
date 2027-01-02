@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -20,7 +21,11 @@ from oasis.db.models import (
 )
 from oasis.db.sinks import SQLiteDecisionSink
 from oasis.db.spend import SpendLedger
-from oasis.gateway.litellm_hooks import Gateway, GatewayHaltError
+from oasis.gateway.litellm_hooks import (
+    Gateway,
+    GatewayHaltError,
+    validate_model_pinning,
+)
 from oasis.opportunities import Opportunity
 from oasis.rbe.budget import Budget, BudgetState
 from oasis.rtpm.l3_verifiers.citation_resolve import verify_citations
@@ -43,6 +48,15 @@ from oasis.xai.decision_log import DecisionLog
 POLICY: Final = "final-quality-v1"
 JUDGE_MODEL: Final = "gpt-4o-2024-11-20"
 JUDGE_BUDGET = Budget(max_tokens=32768, max_calls=1, max_cost_usd=0.75, max_wall_seconds=120)
+
+
+def resolve_judge_model() -> str:
+    """Return the pinned final-evaluation judge model, honoring OASIS_MODEL_JUDGE."""
+    override = os.environ.get("OASIS_MODEL_JUDGE", "").strip()
+    if override:
+        validate_model_pinning(override)
+        return override
+    return JUDGE_MODEL
 VERIFIERS = {
     "code_generation": ("pytest", CODE_VERSION, verify_pytest),
     "quant_analysis": ("numeric_consistency", NUMERIC_VERSION, verify_numeric_consistency),
@@ -92,7 +106,7 @@ def evaluate(
         return FinalScore(None, {**details, "missing": "missing_or_invalid_final_output"})
     details.update(output_id=output.output_id, answer_sha256=output.content_sha)
     if task.domain in ("content_generation", "support_triage"):
-        details.update(scorer="r3", rubric_sha256=RUBRIC_SHA256, model=JUDGE_MODEL)
+        details.update(scorer="r3", rubric_sha256=RUBRIC_SHA256, model=resolve_judge_model())
         if not task.reference_answer or not task.reference_answer.strip():
             return FinalScore(None, {**details, "missing": "missing_reference"})
         stimulus = Stimulus(
@@ -135,6 +149,7 @@ def judge_answer(
         manifest_provenance,
     )
 
+    selected_model = resolve_judge_model()
     env = capture_environment(strict=False)
     run = RunRecord(
         task_id=source.task_id, arm="final_evaluation", seed=source.seed, framework=source.framework,
@@ -148,7 +163,7 @@ def judge_answer(
             "seeds": [source.seed],
             **env,
             "policy": POLICY, "source_run_id": source.run_id, "output_id": output_id,
-            "model": JUDGE_MODEL, "rubric_sha256": RUBRIC_SHA256,
+            "model": selected_model, "rubric_sha256": RUBRIC_SHA256,
         },
     )
     # Use the source job's cache without adding a cell to the experimental matrix.
@@ -167,11 +182,11 @@ def judge_answer(
             spend=spend if source.mode == "live" else None, check_dispatch=check_dispatch,
         )
         response = gateway.call_supervision(
-            "final_judge", model=JUDGE_MODEL, messages=research_messages(stimulus), trigger_id=output_id,
+            "final_judge", model=selected_model, messages=research_messages(stimulus), trigger_id=output_id,
             seed=Opportunity(source.seed, source.task_id, "final_judge", 1).provider_seed("final_judge"),
         )
         details.update(call_id=response["_accounting"]["call_id"], prompt_sha=response["_prompt_sha"])
-        if response.get("model") != JUDGE_MODEL:
+        if response.get("model") != selected_model:
             raise ValueError("Unexpected judge model")
         grades = parse_research_judgment(response["content"])
         details.update(grades=grades.model_dump())

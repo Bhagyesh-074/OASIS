@@ -11,7 +11,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from oasis.bench.models import TaskDomain
-from oasis.rtpm.l2_judge import DIMENSIONS, _unique_fields
+from oasis.rtpm.l2_judge import DIMENSIONS, _unique_fields, strip_json_fence
 
 RUBRIC_PATH = Path(__file__).resolve().parents[3] / "config" / "rubric_r3.yaml"
 RUBRIC_SHA256: Final = "fc0b38b4d3f250364e006963ae4ae53e0e7113690a00a7dc39c5c0bea955c6cb"
@@ -139,4 +139,4 @@ def research_messages(stimulus: Stimulus) -> list[dict[str, str]]:
 
 def parse_research_judgment(response: str) -> Grades:
     """Reject missing fields, duplicates, booleans, decimals and off-scale values."""
-    return Grades.model_validate(json.loads(response, object_pairs_hook=_unique_fields))
+    return Grades.model_validate(json.loads(strip_json_fence(response), object_pairs_hook=_unique_fields))
