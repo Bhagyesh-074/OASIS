@@ -237,3 +237,13 @@ def test_resolve_judge_model_honors_pinned_env_override(monkeypatch: pytest.Monk
     monkeypatch.setenv("OASIS_MODEL_JUDGE", "gpt-4o-latest")
     with pytest.raises(ValueError):
         resolve_judge_model()
+
+
+def test_response_model_matches_gemini_prefix_stripped_only() -> None:
+    from oasis.eval.final_scoring import _response_model_matches
+
+    assert _response_model_matches("gemini/gemini-3.5-flash-lite", "gemini/gemini-3.5-flash-lite")
+    assert _response_model_matches("gemini-3.5-flash-lite", "gemini/gemini-3.5-flash-lite")
+    assert not _response_model_matches("gemini-2.5-flash", "gemini/gemini-3.5-flash-lite")
+    assert not _response_model_matches("gpt-4o-mini-2024-07-18", "gpt-4o-2024-11-20")
+    assert not _response_model_matches(None, "gemini/gemini-3.5-flash-lite")

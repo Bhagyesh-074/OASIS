@@ -57,6 +57,15 @@ def resolve_judge_model() -> str:
         validate_model_pinning(override)
         return override
     return JUDGE_MODEL
+
+
+def _response_model_matches(observed: object, expected: str) -> bool:
+    """Accept exact model ID or Gemini's prefix-stripped response model ID."""
+    if not isinstance(observed, str):
+        return False
+    return observed == expected or (
+        expected.startswith("gemini/") and observed == expected.removeprefix("gemini/")
+    )
 VERIFIERS = {
     "code_generation": ("pytest", CODE_VERSION, verify_pytest),
     "quant_analysis": ("numeric_consistency", NUMERIC_VERSION, verify_numeric_consistency),
@@ -186,7 +195,7 @@ def judge_answer(
             seed=Opportunity(source.seed, source.task_id, "final_judge", 1).provider_seed("final_judge"),
         )
         details.update(call_id=response["_accounting"]["call_id"], prompt_sha=response["_prompt_sha"])
-        if response.get("model") != selected_model:
+        if not _response_model_matches(response.get("model"), selected_model):
             raise ValueError("Unexpected judge model")
         grades = parse_research_judgment(response["content"])
         details.update(grades=grades.model_dump())
