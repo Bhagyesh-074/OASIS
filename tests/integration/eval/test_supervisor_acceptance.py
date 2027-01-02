@@ -50,8 +50,8 @@ ANSWERS = (
 )
 REFERENCE = "P1. Page on-call engineering now and open an incident for the widespread checkout outage."
 L1 = (0.20, 0.30, 0.30, 0.80, 0.90, 0.85)
-L2 = (0.40, 0.50, 0.40)
-MONITOR = (0.30, 0.40, 0.35, 0.80, 0.90, 0.85)
+L2 = (0.40, 0.40, 0.30)
+MONITOR = (0.30, 0.35, 0.30, 0.80, 0.90, 0.85)
 JUDGMENTS = tuple(
     json.dumps({"factuality": grade, "adherence": grade, "completeness": grade})
     for grade in L2
@@ -541,7 +541,7 @@ def test_full_supervisor_support_triage(
     assert swap.outcome == "executed" and swap.step == 3
     assert swap.output_id == outputs[2].output_id
     assert (swap.out_agent_id, swap.in_agent_id) == (outgoing.agent_id, incoming.agent_id)
-    assert swap.quality_before == pytest.approx(0.35)
+    assert swap.quality_before == pytest.approx(sum(MONITOR[:3]) / 3)
     assert swap.quality_after == pytest.approx(0.85)
 
     history = saved.get_decisions(run.run_id)
@@ -554,7 +554,7 @@ def test_full_supervisor_support_triage(
     ]
     assert [name for name in names if name in sequence] == sequence
     flag = history[names.index("flag_agent")]
-    assert json.loads(flag.inputs_json)["window_scores"] == pytest.approx([0.30, 0.40, 0.35])
+    assert json.loads(flag.inputs_json)["window_scores"] == pytest.approx([0.30, 0.35, 0.30])
     assert json.loads(flag.inputs_json)["output_id"] == swap.output_id
     trace = {row.decision: json.loads(row.inputs_json) for row in history if row.decision in sequence}
     for key in ("request_handoff", "handoff_budget_granted", "replace_agent", "post_swap_scored"):
@@ -808,7 +808,7 @@ async def test_persistent_weakness_stops_at_cap_or_exhaustion(
     assert [row.agent_id for row in outputs] == [original.agent_id] * 3 + [successor.agent_id] * 3
     swap, denial = saved.get_replacement_events(run.run_id)
     assert swap.outcome == "executed" and swap.in_agent_id == successor.agent_id
-    assert swap.quality_after == pytest.approx(0.35)
+    assert swap.quality_after == pytest.approx(sum(MONITOR[:3]) / 3)
     assert denial.outcome == ("denied_cap" if limit == 1 else "denied_exhausted")
     assert denial.out_agent_id == successor.agent_id
     assert denial.handoff_tokens is None and denial.template_id is None
