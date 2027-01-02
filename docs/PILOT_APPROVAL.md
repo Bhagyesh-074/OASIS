@@ -1,14 +1,17 @@
 # Step 53 — Capped Pilot Approval Record
 
-- **Status:** Deferred for offline-first execution (provider changed to **Gemini** free tier; **no credentials stored in this repository**)
-- **Date:** 2027-01-01
-- **Authorized by:** Repository owner (explicit decision in Step 53 review: complete offline packaging/rehearsal first, then use `GEMINI_API_KEY` for the live pilot)
+- **Status:** Closed after capped pilot execution (provider: **Gemini** free tier; **no credentials stored in this repository**; see [PILOT_REPORT.md](PILOT_REPORT.md) and [CALIBRATION_REPORT.md](CALIBRATION_REPORT.md))
+- **Date:** 2027-01-01 (updated 2027-01-02)
+- **Authorized by:** Repository owner (explicit approval for Gemini free-tier pilot and calibration batch)
 - **Plan references:** Step 53 · `V13` · `R08` · `NFR-3` · `NFR-5`
 - **Prerequisite evidence:**
   - Step 51 overhead protocol merged at `ae972c3` (PR #68)
   - Step 52 offline rehearsal merged at `d1499bc` (PR #69; 342-cell `factorial8` run `baselines-03/verify52-full`, `REHEARSAL_EXIT=0`, `NETWORK_ATTEMPTS=0`)
+  - Gemini provider support merged at `3251b5f` (PR #73), GA major.minor pinning at `3b188fc` (PR #75), env model routing / `seed` omission / `timeout=60` at `a49b6cf` (PR #76)
+  - Step 54 live Gemini pilot merged at `75b1498` (PR #77; `docs/PILOT_REPORT.md`, `50` cached calls, `secret_findings: 0`)
+  - Step 55 live Gemini calibration merged at `4bd1ab0` (PR #78; `docs/CALIBRATION_REPORT.md`, `37` cached calls, `eval_tasks_touched: 0`)
 
-> **Authority boundary:** Configuration files (`config/budget_profiles.yaml`, `.env.example`, etc.) are illustrative examples and grant **no** spending authority. All live calls remain disabled until Gemini provider support is added to `src/oasis/gateway/live.py`, pinned Gemini model IDs and free-tier terms/quotas are verified, and the owner explicitly starts Step 54.
+> **Authority boundary:** Configuration files (`config/budget_profiles.yaml`, `.env.example`, etc.) grant **no** spending authority. Any study-scale run beyond the capped pilot/calibration batches requires a separate Step 57 freeze and explicit owner authorization.
 
 ## 1. Authorized Pilot Scope
 
@@ -72,11 +75,12 @@ Stop the pilot immediately and investigate before resuming if any of the followi
 - Default execution mode remains `OASIS_MODE=replay` with `FakeLLM` and zero network access.
 - Complete all offline deliverables first: **Step 63** (package offline demo), **Step 64** (workflow & recovery rehearsal), offline claim traceability (**Step 66**), and offline release packaging (**Step 67**).
 
-## 8. Pre-flight Operator Checklist (Before Step 54)
+## 8. Pre-flight Operator Checklist (Step 53 -> Step 54)
 
-- [ ] Add tested fail-closed Gemini provider support (`GEMINI_API_KEY`) to `src/oasis/gateway/live.py`.
-- [ ] Pin exact Gemini model IDs (no aliases) and verify free-tier RPM/RPD quotas and data-use terms.
-- [ ] Confirm `OASIS_LIVE_MAX_USD_PER_MILLION_TOKENS`, `OASIS_SPEND_CEILING_USD`, and `OASIS_PER_RUN_MAX_COST_USD` before enabling `OASIS_MODE=live`.
-- [ ] Export `GEMINI_API_KEY`, `OASIS_MODE=live`, and approved limits in the local shell only (never commit or paste keys).
-- [ ] Back up SQLite DB and verify migrations (`python -m oasis.db.migrate`).
-- [ ] Run the single-task `single_agent` smoke check first and compare projected vs actual usage before starting the 40-run pilot matrix.
+- [x] Add tested fail-closed Gemini provider support (`GEMINI_API_KEY`) to `src/oasis/gateway/live.py` (PR #73, PR #75, PR #76).
+- [x] Pin exact Gemini model ID (`gemini/gemini-3.5-flash-lite`, no aliases) and verify free-tier RPM behavior (`4.5s` min inter-call gap avoids HTTP `429`; `gemini/gemini-3.8-flash` timed out, `gemini/gemini-3.7-flash` returned HTTP `503`).
+- [ ] Operator review: confirm Google AI Studio / Gemini API free-tier data-retention and training terms in your account console before sending any non-public prompts or starting the full Step 58–61 study.
+- [x] Confirm `OASIS_LIVE_MAX_USD_PER_MILLION_TOKENS=0.0`, `OASIS_SPEND_CEILING_USD=0.50`, and `OASIS_PER_RUN_MAX_COST_USD=0.75` for the capped pilot (`SpendLedger` enforces LiteLLM nominal USD even on free tier).
+- [x] Export `GEMINI_API_KEY`, `OASIS_MODE=live`, and approved limits in the local gitignored `.env` only (never committed or logged).
+- [x] Use isolated migrated SQLite DBs (`apply_migrations`) separate from `integration/data/oasis.db`.
+- [x] Run the single-task `single_agent` smoke check first and compare projected vs actual usage in [PILOT_REPORT.md](PILOT_REPORT.md).
