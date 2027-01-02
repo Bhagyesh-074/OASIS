@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 
@@ -16,6 +17,13 @@ DEFAULT_JUDGE_MODEL = "gpt-4o-2024-11-20"
 RUBRIC_VERSION = "support-triage-v0"
 DIMENSIONS = ("factuality", "adherence", "completeness")
 GRADES = frozenset(Decimal(i) / 10 for i in range(11))
+_JSON_FENCE_RE = re.compile(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n```", re.DOTALL | re.IGNORECASE)
+
+
+def strip_json_fence(response: str) -> str:
+    """Unwrap one outer markdown JSON code fence without permitting surrounding prose."""
+    match = _JSON_FENCE_RE.fullmatch(response.strip())
+    return match.group(1).strip() if match is not None else response
 
 
 def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -56,7 +64,12 @@ def parse_judgment(response: str | None) -> JudgeGrades:
     if not isinstance(response, str) or not response.strip():
         raise ValueError("Missing judge response")
     try:
-        fields = json.loads(response, object_pairs_hook=_unique_fields, parse_float=Decimal, parse_int=Decimal)
+        fields = json.loads(
+            strip_json_fence(response),
+            object_pairs_hook=_unique_fields,
+            parse_float=Decimal,
+            parse_int=Decimal,
+        )
     except (json.JSONDecodeError, InvalidOperation, RecursionError) as exc:
         raise ValueError("Malformed judge response") from exc
     if not isinstance(fields, dict) or fields.keys() != set(DIMENSIONS):

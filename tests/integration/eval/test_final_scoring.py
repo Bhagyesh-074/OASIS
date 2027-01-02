@@ -225,3 +225,15 @@ async def test_judge_refuses_changed_model_or_context(
     event, = db.get_budget_events(result["evaluation_run_id"])
     assert event.action == "halt" and event.model_before == event.model_after == JUDGE_MODEL
     assert llm.call_count == 1
+
+
+def test_resolve_judge_model_honors_pinned_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    from oasis.eval.final_scoring import resolve_judge_model
+
+    monkeypatch.delenv("OASIS_MODEL_JUDGE", raising=False)
+    assert resolve_judge_model() == JUDGE_MODEL
+    monkeypatch.setenv("OASIS_MODEL_JUDGE", "gemini/gemini-3.5-flash-lite")
+    assert resolve_judge_model() == "gemini/gemini-3.5-flash-lite"
+    monkeypatch.setenv("OASIS_MODEL_JUDGE", "gpt-4o-latest")
+    with pytest.raises(ValueError):
+        resolve_judge_model()

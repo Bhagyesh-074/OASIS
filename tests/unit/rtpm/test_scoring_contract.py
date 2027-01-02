@@ -9,6 +9,7 @@ from oasis.eval.fixture_quality import reference_quality
 from oasis.rtpm.config import load_rtpm_config
 from oasis.rtpm.escalation import should_escalate
 from oasis.rtpm.l2_judge import JudgeGrades, parse_judgment
+from oasis.rtpm.rubric_r3 import Grades, parse_research_judgment
 from oasis.rtpm.scores import ScoreRecord
 from oasis.rtpm.scoring import monitor_composite
 from oasis.xai.decision_log import DecisionLog, InMemorySink
@@ -80,3 +81,25 @@ def test_missing_final_answer_cannot_receive_quality(answer: str | None) -> None
         reference_quality("P1", reference=" ")
     assert reference_quality(" p1  NOW ", reference="P1 now") == 1
     assert reference_quality("P1 later", reference="P1 now") == 0
+
+
+def test_judge_parsers_accept_only_pure_json_code_fence() -> None:
+    fenced_l2 = f"```json\n{VALID}\n```"
+    assert parse_judgment(fenced_l2) == JudgeGrades(0, 0.5, 1)
+    assert parse_judgment(f"```\n{VALID}\n```") == JudgeGrades(0, 0.5, 1)
+    r3_json = '{"factuality":4,"adherence":3,"completeness":2}'
+    assert parse_research_judgment(f"```json\n{r3_json}\n```") == Grades(
+        factuality=4, adherence=3, completeness=2,
+    )
+    for bad in (
+        f"Score:\n{fenced_l2}",
+        f"{fenced_l2}\nDone.",
+        "```json\n   \n```",
+        '```json\n{"factuality":0.15,"adherence":0.5,"completeness":1}\n```',
+        '```json\n{"factuality":0,"factuality":1,"adherence":0.5,"completeness":1}\n```',
+        '```json\n{"factuality":0,"adherence":0.5}\n```',
+    ):
+        with pytest.raises(ValueError):
+            parse_judgment(bad)
+    with pytest.raises(ValueError):
+        parse_research_judgment(f"Result:\n```json\n{r3_json}\n```")
