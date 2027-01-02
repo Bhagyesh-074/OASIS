@@ -200,6 +200,13 @@ def _seed_control(llm: Any, seed: int | None) -> dict[str, Any]:
     if seed is not None and (type(seed) is not int or not 0 <= seed <= 0x7FFFFFFF):
         raise ValueError("Provider seed must be an integer in [0, 2^31 - 1]")
     if isinstance(llm, LiveBackend):
+        if llm.live_settings.provider == "gemini":
+            return {
+                "requested": seed,
+                "supported": False,
+                "applied": False,
+                "reason": "provider_unsupported",
+            }
         return {
             "requested": seed,
             "supported": True,

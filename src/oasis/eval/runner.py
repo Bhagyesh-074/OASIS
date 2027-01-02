@@ -313,7 +313,7 @@ class BenchmarkRunner:
             roles = [{
                 "role": "generalist",
                 "template_id": "fast_cheap",
-                "model": "gpt-4o-mini-2024-07-18",
+                "model": os.environ.get("OASIS_MODEL_DEFAULT", "gpt-4o-mini-2024-07-18"),
                 "temperature": 0.2,
                 "est_tokens": 10000,
                 "est_cost_usd": 0.02,
@@ -338,7 +338,7 @@ class BenchmarkRunner:
                 roles.append({
                     "role": r,
                     "template_id": "fast_cheap",
-                    "model": "gpt-4o-mini-2024-07-18",
+                    "model": os.environ.get("OASIS_MODEL_DEFAULT", "gpt-4o-mini-2024-07-18"),
                     "temperature": 0.2,
                     "est_tokens": 15000,
                     "est_wall_seconds": 20.0,
@@ -1021,7 +1021,7 @@ class BenchmarkRunner:
                 role=r["role"],
                 role_slot=r["role"],
                 template_id=r.get("template_id", "fast_cheap"),
-                model=r.get("model", "gpt-4o-mini-2024-07-18"),
+                model=r.get("model", os.environ.get("OASIS_MODEL_DEFAULT", "gpt-4o-mini-2024-07-18")),
                 temperature=r.get("temperature", 0.2),
                 active_from_step=1,
             )

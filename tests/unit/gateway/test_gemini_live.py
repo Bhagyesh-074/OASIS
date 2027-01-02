@@ -137,9 +137,24 @@ def test_live_backend_gemini_uses_conservative_cost_fallback_offline(
     )
     assert captured_kwargs["num_retries"] == 0
     assert captured_kwargs["max_tokens"] == 1024
-    assert captured_kwargs["seed"] == 7
+    assert "seed" not in captured_kwargs
     assert out["content"] == "ok"
     assert out["usage"] == {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150}
     # Never silently charges $0 when max_usd_per_million > 0.
     assert out["cost_usd"] == pytest.approx(150 * 2.0 / 1_000_000)
     spend.claim.assert_called_once()
+
+
+def test_template_library_respects_env_model_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    from oasis.gateway.litellm_hooks import UnpinnedModelError
+    from oasis.replacement.templates import load_template_library
+
+    monkeypatch.setenv("OASIS_MODEL_CHEAP", "gemini/gemini-3.5-flash-lite")
+    monkeypatch.setenv("OASIS_MODEL_STRONG", "gemini/gemini-3.8-flash")
+    lib = load_template_library()
+    assert lib.get("fast_cheap").model == "gemini/gemini-3.5-flash-lite"
+    assert lib.get("accurate_slow").model == "gemini/gemini-3.8-flash"
+
+    monkeypatch.setenv("OASIS_MODEL_CHEAP", "gemini/gemini-flash-latest")
+    with pytest.raises(UnpinnedModelError):
+        load_template_library()
