@@ -28,8 +28,7 @@ import yaml
 
 from oasis.adapters.autogen_adapter import AutoGenAdapter
 from oasis.adapters.base import AdapterBase
-from oasis.adapters.captainagent import MODEL as CAPTAIN_MODEL
-from oasis.adapters.captainagent import CaptainSession
+from oasis.adapters.captainagent import CaptainSession, resolve_captain_model
 from oasis.adapters.crewai_stub import CrewAIStub
 from oasis.adapters.langgraph_adapter import LangGraphAdapter
 from oasis.api.routes_runs import ReplacementEventWriter, broadcast_run_event
@@ -1036,17 +1035,18 @@ class BenchmarkRunner:
         """Persist the native roster and each productive message as AG2 generates it."""
         turns: TurnSession | None = None
         agents_by_name: dict[str, AgentInstanceRecord] = {}
+        captain_model = resolve_captain_model()
 
         def register_team(experts: list[Any]) -> None:
             nonlocal turns
             context.control.check_dispatch()
             roles = [
-                {"role": name, "template_id": "captainagent", "model": CAPTAIN_MODEL, "temperature": 0.2}
+                {"role": name, "template_id": "captainagent", "model": captain_model, "temperature": 0.2}
                 for name in ["captain", *(expert.name for expert in experts)]
             ]
             context.decision_log.record(
                 "ASL", "captain_team",
-                {"experts": [expert.name for expert in experts], "model": CAPTAIN_MODEL,
+                {"experts": [expert.name for expert in experts], "model": captain_model,
                  "framework": "autogen", "builder": "AgentBuilder"},
                 "AG2 CaptainAgent delegated the task to its dynamically assembled expert group.",
             )
@@ -1073,7 +1073,7 @@ class BenchmarkRunner:
 
         CaptainSession(
             context.gateway, register_team, respond,
-            seed=context.run.seed, task_id=context.task.task_id,
+            seed=context.run.seed, task_id=context.task.task_id, model=captain_model,
         ).run(context.task.statement)
 
     def _replacement_engine(

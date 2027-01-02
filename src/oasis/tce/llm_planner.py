@@ -142,7 +142,12 @@ def estimate(
     instruction, context = split_statement(statement, cfg.context_marker)
     trigger_id = str(uuid4())
     response = gateway.call_supervision(
-        "planning", model=model if model is not None else os.environ.get("OASIS_MODEL_CHEAP", DEFAULT_MODEL),
+        "planning",
+        model=(
+            model
+            if model is not None
+            else (os.environ.get("OASIS_MODEL_CHEAP", "").strip() or DEFAULT_MODEL)
+        ),
         messages=build_planner_messages(instruction, domain), trigger_id=trigger_id, seed=seed,
     )
     accounting = response["_accounting"]

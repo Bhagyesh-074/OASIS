@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections.abc import Callable
 from copy import deepcopy
@@ -20,11 +21,20 @@ from autogen import (
 from autogen.agentchat.contrib.captainagent import AgentBuilder, CaptainAgent
 from pydantic import BaseModel, ConfigDict, Field
 
-from oasis.gateway.litellm_hooks import Gateway
+from oasis.gateway.litellm_hooks import Gateway, validate_model_pinning
 from oasis.opportunities import Opportunity
 
 MODEL: Final = "gpt-4o-mini-2024-07-18"
 MAX_EXPERTS: Final = 3
+
+
+def resolve_captain_model() -> str:
+    """Return the pinned CaptainAgent model, honoring OASIS_MODEL_DEFAULT."""
+    override = os.environ.get("OASIS_MODEL_DEFAULT", "").strip()
+    if override:
+        validate_model_pinning(override)
+        return override
+    return MODEL
 
 
 class Delegation(BaseModel):
@@ -37,12 +47,12 @@ class Delegation(BaseModel):
 class _Captain(CaptainAgent):
     """AG2 0.11.5 merges nested settings in place. Give each run its own copy."""
 
-    def __init__(self, config: LLMConfig) -> None:
+    def __init__(self, config: LLMConfig, model: str) -> None:
         self.DEFAULT_NESTED_CONFIG = deepcopy(CaptainAgent.DEFAULT_NESTED_CONFIG)
         super().__init__(
             name="captain", llm_config=config, human_input_mode="NEVER", code_execution_config=False,
             nested_config={
-                "autobuild_init_config": {"llm_config": config, "builder_model": MODEL, "agent_model": MODEL},
+                "autobuild_init_config": {"llm_config": config, "builder_model": model, "agent_model": model},
                 "autobuild_build_config": {"coding": False, "code_execution_config": False},
                 "group_chat_llm_config": False, "group_chat_config": {"speaker_selection_method": "round_robin"},
                 "max_turns": 2,
@@ -80,6 +90,7 @@ class CaptainSession:
         *,
         seed: int | None = None,
         task_id: str | None = None,
+        model: str | None = None,
     ) -> None:
         self.gateway = gateway
         self.register_team = register_team
@@ -88,10 +99,12 @@ class CaptainSession:
             raise ValueError("CaptainAgent seed and task_id must both be provided")
         self._seed = seed
         self._task_id = task_id
+        self.model = model if model is not None else resolve_captain_model()
+        validate_model_pinning(self.model)
         self._plan_count = 0
         # A placeholder prevents AG2 from constructing an independent provider client.
-        self.config = LLMConfig({"model": MODEL, "model_client_cls": "OasisGatewayOnly"})
-        self.captain = _Captain(self.config)
+        self.config = LLMConfig({"model": self.model, "model_client_cls": "OasisGatewayOnly"})
+        self.captain = _Captain(self.config, self.model)
         self.error: Exception | None = None
         self.answer: str | None = None
         self.task = ""
@@ -112,7 +125,7 @@ class CaptainSession:
             else None
         )
         response = self.gateway.call_supervision(
-            "planning", model=MODEL, messages=[{"role": "user", "content": prompt}],
+            "planning", model=self.model, messages=[{"role": "user", "content": prompt}],
             trigger_id=self.gateway.decision_log.run_id, seed=seed,
         )
         text = response["content"]
@@ -152,7 +165,7 @@ class CaptainSession:
     def _delegate(self, group_name: str, execution_task: str, building_task: str) -> str:
         try:
             builder = AgentBuilder(
-                llm_config=self.config, builder_model=MODEL, agent_model=MODEL, max_agents=MAX_EXPERTS,
+                llm_config=self.config, builder_model=self.model, agent_model=self.model, max_agents=MAX_EXPERTS,
             )
             builder.builder_model = _BuilderClient(self._plan)  # type: ignore[assignment]
             experts, config = builder.build(
