@@ -35,7 +35,7 @@
 
 | Control | Pilot Value | Enforcement |
 |---|---|---|
-| `OASIS_SPEND_CEILING_USD` (cumulative cap) | **`$0.00` (free tier) / hard stop `$5.00` if paid fallback approved** | `SpendLedger` blocks new calls at ceiling |
+| `OASIS_SPEND_CEILING_USD` (cumulative cap) | **`$0.01` minimum (free tier) / hard stop `$5.00` if paid fallback approved** | `SpendLedger` requires strictly positive ceiling and blocks new calls at ceiling |
 | `OASIS_SPEND_KILL_MULTIPLIER` | **`1.2`** | Worker exits with code `70` |
 | `OASIS_PER_RUN_MAX_COST_USD` | **`$0.75`** | Terminates single run regardless of declared budget |
 | `OASIS_LIVE_MAX_OUTPUT_TOKENS` | **`1024`** | Passed as `max_tokens` on every live request |

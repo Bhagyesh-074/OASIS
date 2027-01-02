@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -166,4 +167,25 @@ def load_template_library(path: str | Path | None = None) -> TemplateLibrary:
             f"Expected top-level mapping in {tpl_path}, got {type(data).__name__}"
         )
 
-    return TemplateLibrary.from_mapping(data)
+    library = TemplateLibrary.from_mapping(data)
+    overrides = {
+        "fast_cheap": os.environ.get("OASIS_MODEL_CHEAP", "").strip(),
+        "accurate_slow": os.environ.get("OASIS_MODEL_STRONG", "").strip(),
+    }
+    if not any(overrides.values()):
+        return library
+    updated: dict[str, AgentTemplate] = {}
+    for tid in library:
+        tpl = library.get(tid)
+        override = overrides.get(tid, "")
+        if override:
+            validate_model_pinning(override)
+            updated[tid] = AgentTemplate(
+                template_id=tid,
+                model=override,
+                temperature=tpl.temperature,
+                system_prompt=tpl.system_prompt,
+            )
+        else:
+            updated[tid] = tpl
+    return TemplateLibrary(updated)

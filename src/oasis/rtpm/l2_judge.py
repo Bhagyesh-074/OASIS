@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 
@@ -94,9 +95,11 @@ def judge_messages(task: str, output: str) -> list[dict[str, str]]:
 
 def judge_output(
     gateway: Gateway, *, task: str, output: str, output_id: str, agent_id: str,
-    model: str = DEFAULT_JUDGE_MODEL, seed: int | None = None,
+    model: str | None = None, seed: int | None = None,
 ) -> ScoreRecord:
     """Request one L2 judgment. The caller persists the returned layer alongside L1."""
+    if model is None:
+        model = os.environ.get("OASIS_MODEL_JUDGE", "").strip() or DEFAULT_JUDGE_MODEL
     if not agent_id.strip():
         raise ValueError("A judgment requires the producing agent ID")
     response = gateway.call_supervision(
