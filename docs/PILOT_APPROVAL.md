@@ -27,8 +27,8 @@
 ## 2. Planned Provider & Model Pinning (`src/oasis/gateway/live.py`, NFR-5)
 
 - **Planned provider:** Google Gemini API via `GEMINI_API_KEY` (free tier selected by owner; `num_retries=0`, plain-text messages only, `tool_schema` disabled, aliases prohibited).
-- **Gateway support status:** `src/oasis/gateway/live.py` now supports both `OASIS_LLM_PROVIDER=openai` (`OPENAI_API_KEY`, pinned `gpt-4o-*`) and fail-closed `OASIS_LLM_PROVIDER=gemini` (`GEMINI_API_KEY`, pinned `gemini/` model IDs only, `num_retries=0`, `tool_schema` disabled).
-- **Remaining before Step 54 live calls:** Pin exact non-aliased Gemini model identifiers (`OASIS_MODEL_DEFAULT`, `CHEAP`, `JUDGE`, `STRONG`) currently active on the owner's Google AI Studio account (note: unpinned `gemini-2.5-flash` is deprecated/auto-routed and rejected by `is_pinned_model`).
+- **Gateway support status:** `src/oasis/gateway/live.py` supports both `OASIS_LLM_PROVIDER=openai` (`OPENAI_API_KEY`, pinned `gpt-4o-*`) and fail-closed `OASIS_LLM_PROVIDER=gemini` (`GEMINI_API_KEY`, `gemini/` prefix required, `num_retries=0`, `tool_schema` disabled).
+- **Verified Google AI Studio endpoint note (read-only `models.list` probe, 0 tokens):** Google AI Studio returns HTTP 404 on dated/numbered suffixes (e.g. `gemini-3.5-flash-lite-07-2026`, `gemini-2.5-flash-001`) and serves explicit major.minor GA endpoints (`gemini/gemini-3.8-flash`, `gemini/gemini-3.5-flash-lite`). `is_pinned_model()` accepts those major.minor IDs while still rejecting `-latest` aliases and missing `gemini/` prefixes. For full reproducibility (`ADR-015`), record the API response `model` version and JSONL replay cache alongside every run.
 - **Note on free-tier data terms:** Verify Google AI Studio / Gemini API free-tier data-retention and training terms before sending any task prompts, and confirm no sensitive or private content is included.
 
 ## 3. Spend Caps, Free-Tier Quotas & Cost Controls

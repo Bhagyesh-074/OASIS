@@ -35,6 +35,9 @@ def _set_base_env(monkeypatch: pytest.MonkeyPatch, *, provider: str, key_var: st
 
 def test_gemini_model_pinning_accepts_pinned_and_rejects_aliases() -> None:
     for valid in (
+        "gemini/gemini-3.8-flash",
+        "gemini/gemini-3.5-flash-lite",
+        "gemini/gemini-2.5-pro",
         "gemini/gemini-2.0-flash-001",
         "gemini/gemini-2.5-flash-preview-09-2025",
         "gemini/gemini-2.5-flash-preview-05-20",
@@ -43,8 +46,10 @@ def test_gemini_model_pinning_accepts_pinned_and_rejects_aliases() -> None:
         assert is_pinned_model(valid) is True, valid
 
     for invalid in (
-        "gemini/gemini-2.5-flash",
+        "gemini-3.8-flash",
         "gemini/gemini-flash-latest",
+        "gemini/gemini-flash-lite-latest",
+        "gemini/gemini-pro-latest",
         "gemini/gemini-2.5-flash-preview-13-2025",
         "gemini/gemini-2.5-flash-preview-02-30",
         "gemini-2.0-flash-001",
@@ -87,7 +92,7 @@ def test_live_settings_fail_closed_for_openai_and_gemini(monkeypatch: pytest.Mon
     assert req["projected_tokens"] > 1024
     assert req["projected_cost_usd"] == 0.0
 
-    for bad_model in ("gpt-4o-mini-2024-07-18", "gemini/gemini-2.5-flash", "gemini/gemini-flash-latest"):
+    for bad_model in ("gpt-4o-mini-2024-07-18", "gemini-3.8-flash", "gemini/gemini-flash-latest"):
         with pytest.raises(ValueError, match="pinned 'gemini/'"):
             gem_free.project({"model": bad_model, "messages": [{"role": "user", "content": "hi"}]})
 
