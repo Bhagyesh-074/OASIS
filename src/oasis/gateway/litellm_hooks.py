@@ -127,7 +127,15 @@ def is_pinned_model(model: str) -> bool:
         except ValueError:
             return False
         return True
-    return False
+    # Google AI Studio GA endpoints use explicit major.minor IDs rather than dated
+    # snapshots (dated suffixes return HTTP 404); aliases such as '-latest' remain rejected.
+    return (
+        re.fullmatch(
+            r"gemini/gemini-\d+\.\d+-(?:flash|flash-lite|pro)",
+            model,
+        )
+        is not None
+    )
 
 
 def validate_model_pinning(model: str) -> None:
