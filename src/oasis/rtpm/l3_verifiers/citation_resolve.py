@@ -119,7 +119,7 @@ def _extract(text: str, evidence: Evidence) -> tuple[str, list[str]]:
     if source:
         for title in re.split(r"[;\n]", remaining[source.end():]):
             title = title.strip(" \t,")
-            if citations and title.casefold() in {"and", "&", "."}:
+            if citations and title.casefold() in {"and", "&", ".", "-", "*", "•"}:
                 continue
             if title and _key(title) in evidence.paragraphs:
                 citations.append(title)

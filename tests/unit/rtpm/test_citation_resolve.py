@@ -49,6 +49,9 @@ def check(task: TaskRecord, text: str) -> dict:
     "yes [P01] [p2]", "Yes. Sources: [Scott Derrickson] and [Ed Wood]",
     "Yes [Scott Derrickson], [Ed Wood]", "yes\nSources: Scott Derrickson, Ed Wood",
     "yes\nSources: Scott Derrickson; Ed Wood", "yes [SCOTT   DERRICKSON] [ed wood] [Ed Wood]",
+    "Yes.\n\nCitations:\n- [Scott Derrickson]\n- [Ed Wood]",
+    "Yes.\n\nCitations:\n* [Scott Derrickson]\n* [Ed Wood]",
+    "Yes.\n\nCitations:\n• [Scott Derrickson]\n• [Ed Wood]",
 ])
 def test_support_requires_both_paragraphs(task: TaskRecord, text: str) -> None:
     details = check(task, text)
@@ -69,6 +72,8 @@ def test_support_requires_both_paragraphs(task: TaskRecord, text: str) -> None:
     ("Yes [another_task#p01]", "fabricated", False, False),
     ("No [P1] [P2]", "wrong_answer", True, True),
     ("Yes [P1] [P2] [Nonexistent]", "fabricated", False, True),
+    ("Yes.\n\nCitations:\n- [Scott Derrickson]\n- Fake Source", "fabricated", False, False),
+    ("Yes.\n\nCitations:\n-", "fabricated", False, False),
 ])
 def test_presence_resolution_and_support_are_independent(
     task: TaskRecord, text: str, outcome: str, resolved: bool, supported: bool,
