@@ -16,7 +16,7 @@ class TestLoadCMConfig:
     def test_loads_repo_cm_config_and_sha256(self) -> None:
         cfg = load_cm_config()
         assert cfg.k == 3
-        assert cfg.similarity_floor == pytest.approx(0.75)
+        assert cfg.similarity_floor == pytest.approx(0.35)
         assert cfg.write_quality_threshold == pytest.approx(0.7)
         assert len(cfg.sha256) == 64
         assert cfg.sha256 == compute_cm_config_hash()

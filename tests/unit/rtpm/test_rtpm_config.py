@@ -22,8 +22,8 @@ class TestLoadRTPMConfig:
     def test_loads_default_repo_config_and_hash(self) -> None:
         cfg = load_rtpm_config()
         assert cfg.window_size == 3
-        assert cfg.flag_threshold == 0.5
-        assert cfg.escalation_floor == 0.5
+        assert cfg.flag_threshold == 0.4
+        assert cfg.escalation_floor == 0.4
         assert cfg.audit_fraction == 0.1
         assert cfg.task_weight == 0.5
         assert cfg.composite_policy == "mean"
